@@ -12,6 +12,23 @@ Or install a ready-made wheel. The "Build and test" workflow attaches them to ea
 
 Needs Python 3.11 or later and `pyarrow` 27. The compiled part links to the Arrow library inside pyarrow, so each new pyarrow major version needs a new wheel.
 
+## Handles: rows out of band
+
+`DataPlane` and `DataClient` keep MCP in ordinary JSON and move tables through sealed shared memory or Arrow Flight tickets. The model sees a short summary and a handle. See [docs/data-plane.md](../docs/data-plane.md), and run `examples/data_client.py`.
+
+```python
+plane = DataPlane()
+server = MCPServer("search", extensions=[plane])
+
+@server.tool()
+async def search(query: str, ctx: Context) -> CallToolResult:
+    return plane.result(ctx, find(query))
+
+@server.tool()
+async def rerank(handle: str, keep: int, ctx: Context) -> CallToolResult:
+    return plane.result(ctx, best(plane.table(ctx, handle), keep))
+```
+
 ## Tools that take and return tables
 
 ```python

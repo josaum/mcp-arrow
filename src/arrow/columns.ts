@@ -8,7 +8,7 @@
  * When either side cannot use Arrow, the same code sends ordinary rows instead.
  */
 import type { CallToolResult, Client } from '@modelcontextprotocol/client';
-import { DataType, type Table } from 'apache-arrow';
+import { DataType, tableFromJSON, type Table } from 'apache-arrow';
 import { rowsFromTable, tableFromRows } from './codec';
 import { bridgeFor, COLUMNS_META, randomId, type Call, type ColumnBridge } from './bridge';
 import { ArrowTransport } from './transport';
@@ -72,7 +72,7 @@ export type ColumnCall = {
  */
 export async function callToolWithColumns(
   client: Client,
-  params: { name: string; arguments?: Record<string, unknown> },
+  params: { name: string; arguments?: Record<string, unknown>; _meta?: Record<string, unknown> },
   { key, input, expect = {} }: ColumnCall,
   options?: Parameters<Client['callTool']>[1],
 ): Promise<{ result: CallToolResult; table: Table | null; native: boolean }> {
@@ -89,7 +89,7 @@ export async function callToolWithColumns(
   bridge.outgoing.set(ref, call);
   try {
     const args = input ? { ...params.arguments, [input.key]: [] } : params.arguments;
-    const request = { ...params, arguments: args, _meta: { [COLUMNS_META]: { ref, result: key !== undefined } } };
+    const request = { ...params, arguments: args, _meta: { ...params._meta, [COLUMNS_META]: { ref, result: key !== undefined } } };
     const result = await client.callTool(request, options) as CallToolResult;
     const table = call.output?.table ?? tableIn(result, key);
     return { result, table: table && checkColumns(table, expect), native: call.output !== undefined };
@@ -98,7 +98,12 @@ export async function callToolWithColumns(
   }
 }
 
-function tableIn(result: CallToolResult, key?: string): Table | null {
+export function tableIn(result: CallToolResult, key?: string): Table | null {
   const rows = key === undefined ? undefined : (result.structuredContent as any)?.[key];
-  return Array.isArray(rows) && rows.length ? tableFromRows(rows) : null;
+  if (!Array.isArray(rows) || !rows.length) return null;
+  try {
+    return tableFromRows(rows);
+  } catch { // nested or uneven rows: let Arrow work out the types as best it can
+    return tableFromJSON(rows);
+  }
 }

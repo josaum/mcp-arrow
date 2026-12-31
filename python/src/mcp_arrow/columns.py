@@ -139,4 +139,12 @@ def _checked(table: pa.Table | None, expect: Mapping[str, ColumnKind] | None) ->
 def _table_in(result: CallToolResult, key: str | None) -> pa.Table | None:
     content = result.structured_content
     rows = content.get(key) if key is not None and isinstance(content, dict) else None
-    return table_from_rows(rows) if isinstance(rows, list) and rows else None
+    if not isinstance(rows, list) or not rows:
+        return None
+    try:
+        return table_from_rows(rows)
+    except ValueError:  # nested or uneven rows: let Arrow work out the types as best it can
+        try:
+            return pa.Table.from_pylist(rows)
+        except (pa.ArrowException, TypeError, AttributeError) as error:
+            raise ValueError("These rows cannot become a table") from error

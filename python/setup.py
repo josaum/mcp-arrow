@@ -14,7 +14,8 @@ elif sys.platform == "darwin":
     link = {"extra_link_args": [f"-larrow.{major}00", f"-larrow_python.{major}00", "-Wl,-rpath,@loader_path/../pyarrow"]}
     flags = ["-O3", "-Wall"]
 else:
-    link = {"extra_link_args": [f"-l:libarrow.so.{major}00", f"-l:libarrow_python.so.{major}00", "-Wl,-rpath,$ORIGIN/../pyarrow"]}
+    # librt holds shm_open on the older glibc that manylinux wheels are built against.
+    link = {"extra_link_args": [f"-l:libarrow.so.{major}00", f"-l:libarrow_python.so.{major}00", "-lrt", "-Wl,-rpath,$ORIGIN/../pyarrow"]}
     flags = ["-O3", "-Wall", "-g0"]
 
 core = Pybind11Extension(

@@ -107,7 +107,8 @@ export class FlightClient {
 
   /** `grpc+tls://` addresses use TLS with the system's certificates, unless `credentials` says otherwise. */
   constructor(location: string, options: { credentials?: grpc.ChannelCredentials; headers?: Record<string, string>; compression?: Compression } = {}) {
-    const [, scheme, address] = /^(grpc|grpc\+tcp|grpc\+tls):\/\/(.+)$/.exec(location) ?? [];
+    const [, scheme, rest] = /^(grpc|grpc\+tcp|grpc\+tls|grpc\+unix):\/\/(.+)$/.exec(location) ?? [];
+    const address = scheme === 'grpc+unix' ? `unix://${rest}` : rest;
     if (!address) throw new Error('Expected an address such as grpc://localhost:8815');
     const credentials = options.credentials ?? (scheme === 'grpc+tls' ? grpc.credentials.createSsl() : grpc.credentials.createInsecure());
     this.stub = new Service(address, credentials, { 'grpc.max_receive_message_length': -1, 'grpc.max_send_message_length': -1 });
@@ -152,9 +153,20 @@ export class FlightClient {
     });
   }
 
-  /** A tool's result as a table. */
-  async doGet(what: ToolCommand | Uint8Array): Promise<Table> {
-    return fromFlightData(await collect(this.stub.doGet({ ticket: what instanceof Uint8Array ? what : json(what) }, this.metadata)));
+  /** A tool's result as a table, or whatever a ticket stands for. `maxBytes` stops a stream that grows past it. */
+  async doGet(what: ToolCommand | Uint8Array, maxBytes = Infinity): Promise<Table> {
+    const call = this.stub.doGet({ ticket: what instanceof Uint8Array ? what : json(what) }, this.metadata);
+    const parts: FlightData[] = [];
+    let size = 0;
+    for await (const part of call as AsyncIterable<FlightData>) {
+      size += part.data_body.length + part.data_header.length;
+      if (size > maxBytes) {
+        call.cancel();
+        throw new Error('The stream is larger than this program accepts');
+      }
+      parts.push(part);
+    }
+    return fromFlightData(parts);
   }
 
   /** Sends a table to a tool. Returns the tool's reply. */

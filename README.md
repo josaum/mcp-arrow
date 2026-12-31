@@ -1,6 +1,11 @@
 # MCP over Arrow IPC
 
-MCP carried as Apache Arrow, in TypeScript and in Python with a C++ core, over stdio, sockets, HTTP and Arrow Flight. Plus an app that shows you the bytes.
+MCP and Apache Arrow together, in TypeScript and in Python with a C++ core. Two ways to use it:
+
+- **Out of band.** MCP stays ordinary JSON. Tools answer with a handle, and the rows wait in sealed shared memory or behind an Arrow Flight ticket. The model sees a summary, never the rows. See [docs/data-plane.md](docs/data-plane.md).
+- **In band.** Every MCP message is an Arrow IPC stream, over stdio, sockets, HTTP or Flight, and tools read and return tables directly.
+
+Plus an app that shows you the bytes.
 
 Uses MCP 2026-07-28 (and the 2025 handshake for older peers), the official TypeScript SDK 2.6, and Apache Arrow JS 21.2.
 
@@ -28,6 +33,26 @@ PYTHON=python npm test                                   # also tests against th
 ```
 
 The Python package is in [`python/`](python/README.md).
+
+## Handles: large tables without large messages
+
+```python
+plane = DataPlane()
+server = MCPServer("search", extensions=[plane])
+
+@server.tool()
+async def search(query: str, ctx: Context) -> CallToolResult:
+    return plane.result(ctx, find(query))      # a summary and a handle; rows for clients without the extension
+```
+
+```python
+arrow = DataClient()
+async with Client(server, extensions=[arrow]) as client:
+    found = await arrow.call_tool(client, "search", {"query": "..."})
+    table = await found.table()                # mapped in place from sealed shared memory, or fetched over Flight
+```
+
+With 50,000 embeddings (206 MB) on one Linux machine, the model sees 866 characters and the client maps the table in 0.6 ms. The wire format, the checks a reader makes, the limits and the measurements are in [docs/data-plane.md](docs/data-plane.md). `src/arrow/dataplane.ts` has the Node version.
 
 ## Use the transport
 
@@ -97,6 +122,7 @@ Columns are Int32, Float64, Bool, Dictionary (repetitive text) or Utf8View (othe
 
 ## Good to know
 
+- **In-band limit:** a message may be 64 MiB unless you raise `maxFrameBytes` / `max_frame_bytes`. Larger tables belong on the data plane.
 - **Size:** small messages are larger in Arrow, because each one carries its schema. With the sample orders table, Arrow becomes smaller at about 23 rows. Gzip removes most of the difference.
 - **Speed:** fetching 10,000 sample orders and adding up one column took about 23 ms as JSON, 40 ms as Arrow turned back into rows, and 1.7 ms as columns (Node 22, one machine; the app measures yours). So Arrow without the column helpers is slower than JSON. At 100 rows JSON was fastest.
 - **Compression:** `lz4` or `zstd`, for tables. Both are always readable. Sending `zstd` from Node needs `enableZstd()`; browsers can only send `lz4`.

@@ -16,6 +16,14 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -331,14 +339,27 @@ Cells MapValues(const arrow::Array& array) {
   });
 }
 
+/// The stretch of child values that these lists use. A slice of a long array needs only a little of its child.
+template <typename ArrayT>
+std::pair<int64_t, int64_t> ChildRange(const ArrayT& lists) {
+  int64_t first = std::numeric_limits<int64_t>::max(), last = 0;
+  for (int64_t i = 0; i < lists.length(); ++i) {
+    if (lists.IsNull(i) || lists.value_length(i) == 0) continue;
+    first = std::min<int64_t>(first, lists.value_offset(i));
+    last = std::max<int64_t>(last, lists.value_offset(i) + lists.value_length(i));
+  }
+  return last == 0 ? std::pair<int64_t, int64_t>{0, 0} : std::pair<int64_t, int64_t>{first, last - first};
+}
+
 template <typename ArrayT>
 Cells MapLists(const arrow::Array& array) {
   const auto& lists = static_cast<const ArrayT&>(array);
-  const Cells items = ToCells(*lists.values());
-  return Map<ArrayT>(array, [&](const ArrayT& a, int64_t i) -> py::object {
+  const auto [first, count] = ChildRange(lists);
+  const Cells items = ToCells(*lists.values()->Slice(first, count));
+  return Map<ArrayT>(array, [&, first = first](const ArrayT& a, int64_t i) -> py::object {
     SpendRows(a.value_length(i) + 8, 8);  // list views may overlap
     py::list out(a.value_length(i));
-    for (int64_t j = 0; j < a.value_length(i); ++j) out[j] = items[static_cast<size_t>(a.value_offset(i) + j)];
+    for (int64_t j = 0; j < a.value_length(i); ++j) out[j] = items[static_cast<size_t>(a.value_offset(i) + j - first)];
     return out;
   });
 }
@@ -455,12 +476,13 @@ Cells ToCells(const arrow::Array& array) {
     case T::LARGE_LIST_VIEW: return MapLists<arrow::LargeListViewArray>(array);
     case T::MAP: {  // an object, with keys as text
       const auto& maps = static_cast<const arrow::MapArray&>(array);
-      const Cells keys = ToCells(*maps.keys());
-      const Cells items = ToCells(*maps.items());
-      return Map<arrow::MapArray>(array, [&](const auto& a, int64_t i) -> py::object {
+      const auto [first, count] = ChildRange(maps);
+      const Cells keys = ToCells(*maps.keys()->Slice(first, count));
+      const Cells items = ToCells(*maps.items()->Slice(first, count));
+      return Map<arrow::MapArray>(array, [&, first = first](const auto& a, int64_t i) -> py::object {
         py::dict out;
         SpendRows(a.value_length(i) + 1, 100);
-        for (int64_t j = a.value_offset(i); j < a.value_offset(i) + a.value_length(i); ++j) {
+        for (int64_t j = a.value_offset(i) - first; j < a.value_offset(i) - first + a.value_length(i); ++j) {
           out[py::str(keys[static_cast<size_t>(j)])] = items[static_cast<size_t>(j)];
         }
         return out;
@@ -693,6 +715,130 @@ py::tuple Decode(py::handle data, int64_t max_memory) {
   return py::make_tuple(envelope, Wrap(clean), arguments ? "arguments" : "result", key ? py::object(PlainText(*key)) : py::none());
 }
 
+// ---------------------------------------------------------------- shared memory (the out-of-band data plane)
+
+/// Reads an Arrow IPC *file* held in any Python buffer, such as a memory map, without copying it.
+/// The arrays point into that buffer and keep it alive. Only decompression allocates, within the budget.
+Result<std::shared_ptr<arrow::Table>> ReadArrowFile(std::shared_ptr<arrow::Buffer> data, int64_t max_memory, bool full) {
+  BudgetScope scope(max_memory);
+  auto options = arrow::ipc::IpcReadOptions::Defaults();
+  options.memory_pool = DecodePool::Instance();
+  options.use_threads = false;  // the budget is per thread
+  ARROW_ASSIGN_OR_RAISE(auto reader, arrow::ipc::RecordBatchFileReader::Open(std::make_shared<arrow::io::BufferReader>(std::move(data)), options));
+  ARROW_ASSIGN_OR_RAISE(auto table, reader->ToTable());
+  ARROW_RETURN_NOT_OK(full ? table->ValidateFull() : table->Validate());
+  return table;
+}
+
+py::object ReadIpcFile(py::handle data, int64_t max_memory, bool full) {
+  auto buffer = Get(arrow::py::PyBuffer::FromPyObject(data.ptr()));
+  Result<std::shared_ptr<arrow::Table>> read;
+  {
+    py::gil_scoped_release release;
+    read = ReadArrowFile(std::move(buffer), max_memory, full);
+  }
+  return Wrap(Get(std::move(read)));
+}
+
+Result<int64_t> WriteArrowFile(const arrow::Table& table, const std::shared_ptr<arrow::io::OutputStream>& sink, int32_t alignment) {
+  auto options = arrow::ipc::IpcWriteOptions::Defaults();
+  options.alignment = alignment;
+  ARROW_ASSIGN_OR_RAISE(auto writer, arrow::ipc::MakeFileWriter(sink, table.schema(), options));
+  ARROW_RETURN_NOT_OK(writer->WriteTable(table));
+  ARROW_RETURN_NOT_OK(writer->Close());
+  return sink->Tell();
+}
+
+#ifndef _WIN32
+[[noreturn]] void ThrowErrno() {
+  PyErr_SetFromErrno(PyExc_OSError);
+  throw py::error_already_set();
+}
+
+/// Writes the table as an Arrow IPC file straight into the shared pages behind `fd`: one pass to learn
+/// the size, one to write through a mapping. Works for memfd and for POSIX shared memory, which on
+/// macOS cannot be written with write(). The mapping is gone when this returns, so the fd can be sealed.
+Result<int64_t> WriteShared(std::shared_ptr<arrow::Table> table, int fd, int32_t alignment) {
+  // The file format cannot replace a dictionary between batches.
+  if (auto unified = arrow::DictionaryUnifier::UnifyTable(*table); unified.ok()) table = std::move(unified).ValueUnsafe();
+  ARROW_ASSIGN_OR_RAISE(const int64_t size, WriteArrowFile(*table, std::make_shared<arrow::io::MockOutputStream>(), alignment));
+  if (ftruncate(fd, size) != 0) return Status::IOError("Could not size the shared memory: ", std::strerror(errno));
+#ifdef __linux__
+  // Reserve the pages now. Without this, a full /dev/shm (64 MiB by default in containers) would not fail
+  // here but kill the process with SIGBUS at the first write into the mapping.
+  if (const int error = posix_fallocate(fd, 0, size); error != 0) {
+    return Status::IOError("Not enough shared memory for ", size, " bytes: ", std::strerror(error));
+  }
+#endif
+  void* memory = mmap(nullptr, static_cast<size_t>(size), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (memory == MAP_FAILED) return Status::IOError("Could not map the shared memory: ", std::strerror(errno));
+  auto buffer = std::make_shared<arrow::MutableBuffer>(static_cast<uint8_t*>(memory), size);
+  auto written = WriteArrowFile(*table, std::make_shared<arrow::io::FixedSizeBufferWriter>(buffer), alignment);
+  munmap(memory, static_cast<size_t>(size));
+  ARROW_RETURN_NOT_OK(written.status());
+  if (*written != size) return Status::Invalid("The table changed size while it was written");
+  return size;
+}
+
+int64_t WriteIpcFileShared(py::handle table, int fd, int32_t alignment) {
+  auto unwrapped = Unwrap(table);
+  Result<int64_t> size;
+  {
+    py::gil_scoped_release release;
+    size = WriteShared(std::move(unwrapped), fd, alignment);
+  }
+  return Get(std::move(size));
+}
+
+int ShmOpen(const std::string& name, bool create) {
+  const int fd = ::shm_open(name.c_str(), create ? (O_CREAT | O_EXCL | O_RDWR) : O_RDONLY, 0600);
+  if (fd < 0) ThrowErrno();
+  return fd;
+}
+
+void ShmUnlink(const std::string& name) {
+  if (::shm_unlink(name.c_str()) != 0 && errno != ENOENT) ThrowErrno();
+}
+#endif
+
+#ifdef __linux__
+#ifndef F_ADD_SEALS
+#define F_ADD_SEALS 1033
+#define F_GET_SEALS 1034
+#define F_SEAL_SEAL 0x0001
+#define F_SEAL_SHRINK 0x0002
+#define F_SEAL_GROW 0x0004
+#define F_SEAL_WRITE 0x0008
+#endif
+#ifndef MFD_NOEXEC_SEAL
+#define MFD_NOEXEC_SEAL 0x0008U
+#endif
+
+/// An anonymous, sealable piece of RAM. It has no name, so the kernel frees it when the last holder goes.
+int MemfdCreate(const std::string& name) {
+  int fd = ::memfd_create(name.c_str(), MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL);
+  if (fd < 0 && errno == EINVAL) fd = ::memfd_create(name.c_str(), MFD_CLOEXEC | MFD_ALLOW_SEALING);  // kernels before 6.3
+  if (fd < 0) ThrowErrno();
+  return fd;
+}
+
+/// Makes the memory immutable for every holder, this process included, and for good.
+void Seal(int fd) {
+  if (::fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL) != 0) ThrowErrno();
+}
+
+py::list Seals(int fd) {
+  const int seals = ::fcntl(fd, F_GET_SEALS);
+  if (seals < 0) ThrowErrno();  // EINVAL: this file cannot be sealed, so it is not a memfd
+  py::list names;
+  if (seals & F_SEAL_WRITE) names.append("F_SEAL_WRITE");
+  if (seals & F_SEAL_SHRINK) names.append("F_SEAL_SHRINK");
+  if (seals & F_SEAL_GROW) names.append("F_SEAL_GROW");
+  if (seals & F_SEAL_SEAL) names.append("F_SEAL_SEAL");
+  return names;
+}
+#endif
+
 /// Splits a byte stream into complete Arrow IPC streams, whatever the chunk boundaries.
 class FrameReader {
  public:
@@ -774,6 +920,19 @@ PYBIND11_MODULE(_core, m) {
         "A table holding these rows exactly, or None when they are not flat, uniform records.");
   m.def("rows_from_table", [](py::handle table, std::optional<int64_t> max_memory) { return RowsFromTable(*Unwrap(table), max_memory); },
         py::arg("table"), py::arg("max_memory") = py::none());
+  m.def("read_ipc_file", &ReadIpcFile, py::arg("data"), py::arg("max_memory"), py::arg("full") = true,
+        "An Arrow IPC file in any buffer, as a table that points into that buffer. Validated before it is returned.");
+#ifndef _WIN32
+  m.def("write_ipc_file_shared", &WriteIpcFileShared, py::arg("table"), py::arg("fd"), py::arg("alignment") = 64,
+        "Sizes the shared memory behind fd and writes the table into it as an Arrow IPC file. Returns the length.");
+  m.def("shm_open", &ShmOpen, py::arg("name"), py::arg("create"));
+  m.def("shm_unlink", &ShmUnlink, py::arg("name"));
+#endif
+#ifdef __linux__
+  m.def("memfd_create", &MemfdCreate, py::arg("name"));
+  m.def("seal", &Seal, py::arg("fd"));
+  m.def("seals", &Seals, py::arg("fd"));
+#endif
   py::class_<FrameReader>(m, "FrameReader")
       .def(py::init<int64_t>(), py::arg("max_frame_bytes") = int64_t{64} * 1024 * 1024)
       .def("push", &FrameReader::Push, py::arg("chunk"),

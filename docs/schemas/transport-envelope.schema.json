@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/josaum/mcp-arrow/main/docs/schemas/transport-envelope.schema.json",
+  "title": "MCP Arrow data-plane descriptor",
+  "description": "Where the bytes behind an Arrow handle are, and how to fetch them. Carried in a tool result's _meta under io.github.josaum/arrow.",
+  "type": "object",
+  "required": ["version", "handleId", "format", "lease", "transport"],
+  "additionalProperties": false,
+  "properties": {
+    "version": { "type": "string", "pattern": "^1\\.[0-9]+\\.[0-9]+$" },
+    "handleId": {
+      "type": "string",
+      "pattern": "^hdl_[0-9A-HJKMNP-TV-Z]{26}$",
+      "description": "An opaque reference: hdl_ and a ULID. The model passes it to other tools."
+    },
+    "format": {
+      "type": "object",
+      "required": ["ipcFraming", "metadataVersion", "compression"],
+      "additionalProperties": false,
+      "properties": {
+        "ipcFraming": { "enum": ["file", "stream"], "description": "file for shared memory, which is read in place; stream for Flight." },
+        "metadataVersion": { "const": "V5" },
+        "compression": { "enum": ["none", "zstd", "lz4_frame"] },
+        "dictionaryDelta": { "type": "boolean", "default": false },
+        "schemaIpcBase64": { "type": "string", "contentEncoding": "base64", "description": "The Arrow schema as an IPC message, so a client knows the types before it fetches." }
+      }
+    },
+    "stats": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "numRows": { "type": "integer", "minimum": 0 },
+        "numBatches": { "type": "integer", "minimum": 0 },
+        "totalBytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "lease": {
+      "type": "object",
+      "required": ["issuedAt", "expiresAt", "releasePolicy"],
+      "additionalProperties": false,
+      "properties": {
+        "issuedAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "releasePolicy": { "enum": ["explicit_or_ttl", "consume_once"], "description": "consume_once frees the data after its first fetch." }
+      }
+    },
+    "integrity": {
+      "type": "object",
+      "required": ["algorithm", "footerDigestHex"],
+      "additionalProperties": false,
+      "properties": {
+        "algorithm": { "const": "sha256" },
+        "footerDigestHex": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Digest of the whole payload when it is at most 1 MiB; otherwise of the last footerLength + 10 bytes (the Arrow file footer, its length and the closing magic)."
+        }
+      }
+    },
+    "transport": {
+      "oneOf": [
+        { "$ref": "#/$defs/ShmMemfdLocator" },
+        { "$ref": "#/$defs/ShmPosixLocator" },
+        { "$ref": "#/$defs/FlightLocator" }
+      ]
+    }
+  },
+  "$defs": {
+    "ShmMemfdLocator": {
+      "type": "object",
+      "required": ["kind", "udsAncillaryPath", "transferToken", "offsetBytes", "lengthBytes", "seals"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "shm-memfd" },
+        "udsAncillaryPath": { "type": "string", "description": "A Unix socket. Send the 16 token bytes; receive one status byte (0 is success) with the file descriptor attached (SCM_RIGHTS)." },
+        "transferToken": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+        "offsetBytes": { "type": "integer", "minimum": 0, "multipleOf": 64 },
+        "lengthBytes": { "type": "integer", "minimum": 1 },
+        "seals": { "type": "array", "items": { "enum": ["F_SEAL_SEAL", "F_SEAL_SHRINK", "F_SEAL_GROW", "F_SEAL_WRITE", "F_SEAL_FUTURE_WRITE"] } }
+      }
+    },
+    "ShmPosixLocator": {
+      "type": "object",
+      "required": ["kind", "shmName", "offsetBytes", "lengthBytes", "unlinkOnAck"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "shm-posix" },
+        "shmName": { "type": "string", "pattern": "^/[A-Za-z0-9_.-]{1,250}$", "description": "A shm_open name. Keep it within 31 characters for macOS." },
+        "offsetBytes": { "type": "integer", "minimum": 0, "multipleOf": 64 },
+        "lengthBytes": { "type": "integer", "minimum": 1 },
+        "modeOctal": { "const": "0600" },
+        "unlinkOnAck": { "type": "boolean", "description": "The producer unlinks the name when the handle is released or its lease ends." }
+      }
+    },
+    "FlightLocator": {
+      "type": "object",
+      "required": ["kind", "endpoints", "ordered"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "flight" },
+        "descriptor": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": { "enum": ["PATH", "CMD"] },
+            "path": { "type": "array", "items": { "type": "string" } },
+            "cmdBase64": { "type": "string", "contentEncoding": "base64" }
+          }
+        },
+        "ordered": { "type": "boolean", "description": "Whether the endpoints' rows must be put together in the order listed." },
+        "authHeaderRef": { "type": "string" },
+        "endpoints": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["ticketBase64", "locations"],
+            "additionalProperties": false,
+            "properties": {
+              "ticketBase64": { "type": "string", "contentEncoding": "base64" },
+              "locations": { "type": "array", "minItems": 1, "items": { "type": "string", "format": "uri" } },
+              "expirationTime": { "type": "string", "format": "date-time" }
+            }
+          }
+        }
+      }
+    }
+  }
+}
