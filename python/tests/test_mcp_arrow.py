@@ -306,8 +306,8 @@ async def test_typescript_server(mode):
 
 async def test_stray_output_does_not_break_the_stream():
     code = (
-        "import os,subprocess\nfrom mcp.server.mcpserver import MCPServer\nfrom mcp_arrow import serve_stdio\ns=MCPServer('noisy')\n"
-        "@s.tool()\ndef shout()->str:\n    print('stray', flush=True); os.write(1,b'raw'); subprocess.run(['echo','child']); return 'ok'\n"
+        "import os,subprocess,sys\nfrom mcp.server.mcpserver import MCPServer\nfrom mcp_arrow import serve_stdio\ns=MCPServer('noisy')\n"
+        "@s.tool()\ndef shout()->str:\n    print('stray', flush=True); os.write(1,b'raw'); subprocess.run([sys.executable,'-c','print(1)']); return 'ok'\n"
         "serve_stdio(s)"
     )
     async with Client(ArrowTransport(process_channel([sys.executable, "-c", code]))) as client:

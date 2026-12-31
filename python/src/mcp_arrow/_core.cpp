@@ -82,7 +82,9 @@ class DecodePool : public arrow::MemoryPool {
     return base_->Allocate(size, alignment, out);
   }
   Status Reallocate(int64_t old_size, int64_t new_size, int64_t alignment, uint8_t** ptr) override {
-    if (new_size > old_size) ARROW_RETURN_NOT_OK(Spend(new_size - old_size));
+    if (new_size > old_size) {
+      ARROW_RETURN_NOT_OK(Spend(new_size - old_size));
+    }
     return base_->Reallocate(old_size, new_size, alignment, ptr);
   }
   void Free(uint8_t* buffer, int64_t size, int64_t alignment) override { base_->Free(buffer, size, alignment); }
@@ -569,7 +571,9 @@ Result<std::shared_ptr<arrow::Buffer>> Write(std::shared_ptr<arrow::Table> table
   metadata.insert(metadata.end(), ours.begin(), ours.end());
   table = table->ReplaceSchemaMetadata(MakeMetadata(metadata));
   auto options = arrow::ipc::IpcWriteOptions::Defaults();
-  if (compression != arrow::Compression::UNCOMPRESSED) ARROW_ASSIGN_OR_RAISE(options.codec, arrow::util::Codec::Create(compression));
+  if (compression != arrow::Compression::UNCOMPRESSED) {
+    ARROW_ASSIGN_OR_RAISE(options.codec, arrow::util::Codec::Create(compression));
+  }
   ARROW_ASSIGN_OR_RAISE(auto sink, arrow::io::BufferOutputStream::Create());
   ARROW_ASSIGN_OR_RAISE(auto writer, arrow::ipc::MakeStreamWriter(sink, table->schema(), options));
   ARROW_RETURN_NOT_OK(writer->WriteTable(*table));
