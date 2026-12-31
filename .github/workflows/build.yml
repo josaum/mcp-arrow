@@ -57,15 +57,25 @@ jobs:
           mkdir -p "$ADBC_DRIVER_PATH"
           # Drivers change what they say and which types they take, and the tests look at both.
           for driver in sqlite=1.13.0 duckdb=2.0.1 postgresql=1.13.0 flightsql=1.13.2 mysql=0.9.0; do "$RUNNER_TEMP/dbc/dbc" install "$driver"; done
+          # An older one, for the last step.
+          mkdir "$RUNNER_TEMP/older"
+          ADBC_DRIVER_PATH="$RUNNER_TEMP/older" "$RUNNER_TEMP/dbc/dbc" install postgresql=1.12.0
       - run: pip install "./python[dev]" -r cpp/tests/requirements.txt
       - run: npm install --global azurite@3.38.0
       - run: sudo systemctl start mysql  # it comes with the runner, with this user and password
       # The tests start the server as a process, and bring up PostgreSQL and the S3 and Azure emulators themselves.
-      # Elsewhere they skip what is not installed. Here everything is, so a skip is a failure.
-      - run: python -m pytest cpp/tests
+      # Elsewhere they skip what is not installed. Here everything is, so a skip is a failure. A test that hangs ends the run
+      # after five minutes, and the log says which one it was.
+      - run: python -m pytest cpp/tests -o faulthandler_timeout=300 -o faulthandler_exit_on_timeout=true
         env:
           ARROW_MCP_TESTS_NO_SKIPS: "1"
           ARROW_MCP_TEST_MYSQL: mysql://root:root@127.0.0.1:3306
+      # This driver begins no transaction on a connection that has answered a question, and does not say so. What a load that
+      # fails leaves behind shows whether the server has asked one there.
+      - name: A load that fails, with an older driver
+        run: ADBC_DRIVER_PATH="$RUNNER_TEMP/older:$ADBC_DRIVER_PATH" python -m pytest cpp/tests/test_ingest.py -k nothing_behind
+        env:
+          ARROW_MCP_TESTS_NO_SKIPS: "1"
 
   wheels:
     strategy:

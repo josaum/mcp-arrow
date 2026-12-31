@@ -105,7 +105,7 @@ Socket paths, tokens and tickets appear only in the envelope, so they stay out o
 The extension id is `io.github.josaum/arrow`. A client states what it can receive in two places:
 
 - On each `tools/call`, in `params._meta["io.github.josaum/arrow"]`. This always works, including on stateless HTTP.
-- In `capabilities.extensions["io.github.josaum/arrow"]`, for discovery. The Python server also uses it to answer calls that carry no offer.
+- In `capabilities.extensions["io.github.josaum/arrow"]`, for discovery. The Python and the C++ server also use it to answer calls that carry no offer.
 
 ```json
 { "version": "1.0.0", "transports": ["shm-memfd", "shm-posix", "flight-uds", "flight-grpc"],
@@ -127,7 +127,7 @@ Flight tickets are signed by the server (HMAC-SHA256) and are good for as long a
 
 ### Leases
 
-A handle lives for `defaultLeaseTtlMs` (two minutes unless configured). Two requests manage it:
+A handle lives for `defaultLeaseTtlMs`: two minutes unless configured, and three on the C++ server. Two requests manage it:
 
 | Method | Params | Result |
 |---|---|---|
@@ -161,7 +161,7 @@ Limits to know:
 - On macOS a hostile producer can still crash a reader of `shm-posix`, because that memory can only be mapped. Use it with servers you trust.
 - A Flight stream is checked batch by batch; one compressed batch is bounded only by the gRPC message size.
 - Handles are bearer references: any client of a server that knows a handle id can use it. Ids have 80 random bits.
-- After a kill signal, `shm-memfd` leaves nothing behind. `shm-posix` leaves a name in `/dev/shm`, which the next `DataPlane` of the same user removes on Linux.
+- After a kill signal, the memory of `shm-memfd` is free again, and the directory of its socket (`mcpa-…`) stays in `$XDG_RUNTIME_DIR` or the temporary directory. `shm-posix` leaves a name in `/dev/shm`, which the next `DataPlane` of the same user removes on Linux.
 
 ## Measured
 
