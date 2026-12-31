@@ -48,9 +48,10 @@ jobs:
           for driver in sqlite duckdb postgresql flightsql; do "$RUNNER_TEMP/dbc/dbc" install "$driver"; done
       - run: pip install "./python[dev]" pyld "moto[server]" azure-storage-blob adbc-driver-postgresql
       - run: npm install --global azurite
-      # The tests start the server as a process. They bring up PostgreSQL and the S3 and Azure emulators themselves,
-      # and skip what is not installed; the summary shows any that were.
-      - run: python -m pytest cpp/tests -rs
+      # The tests start the server as a process, and bring up PostgreSQL and the S3 and Azure emulators themselves.
+      # Elsewhere they skip what is not installed. Here everything is, so a skip is a failure.
+      - run: python -m pytest cpp/tests
+        env: { ARROW_MCP_TESTS_NO_SKIPS: "1" }
 
   wheels:
     strategy:

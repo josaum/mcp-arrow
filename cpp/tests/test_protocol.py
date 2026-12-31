@@ -59,7 +59,8 @@ def test_the_2025_handshake(server, asked, answered):
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["2026-07-28", "legacy"])
 async def test_the_official_client_in_both_eras(mode):
-    async with Client(StdioServerParameters(command=str(BINARY)), mode=mode) as client:
+    # The SDK starts a server with a handful of variables only, and ADBC_DRIVER_PATH is not one of them: the server is given all of them.
+    async with Client(StdioServerParameters(command=str(BINARY), env=dict(os.environ)), mode=mode) as client:
         assert [tool.name for tool in (await client.list_tools()).tools] == TOOLS
         result = await client.call_tool("query_database", {"uri": "sqlite://", "sql": "select 7 as n, 'x' as s union all select 8, null"})
         assert not result.is_error and result.structured_content["rowCount"] == 2

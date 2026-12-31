@@ -2,7 +2,8 @@
 
 The server is found at $ARROW_MCP_SERVER, or else at cpp/build/arrow_mcp_server. Drivers are found as the
 server finds them: installed libraries, and manifests in $ADBC_DRIVER_PATH (`dbc install duckdb flightsql`).
-A test whose database or driver is not there is skipped, and says which.
+A test whose database or driver is not there is skipped, and says which. Where everything is promised to be
+there, as in CI, ARROW_MCP_TESTS_NO_SKIPS=1 turns every skip into a failure, so that a missing piece is seen.
 """
 
 import json
@@ -27,6 +28,7 @@ EXT = "io.github.josaum/arrow"
 INPUTS = EXT + "-inputs"
 MODERN = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}
 SERVER_INFO = "io.modelcontextprotocol/serverInfo"
+NO_SKIPS = os.environ.get("ARROW_MCP_TESTS_NO_SKIPS") == "1"
 
 
 def pytest_collection_modifyitems(config, items):
@@ -35,6 +37,23 @@ def pytest_collection_modifyitems(config, items):
     skip = pytest.mark.skip(reason=f"the server is not built: {BINARY} (cmake -S cpp -B cpp/build && cmake --build cpp/build)")
     for item in items:
         item.add_marker(skip)
+
+
+def _no_skips(report):
+    if NO_SKIPS and report.skipped:
+        why = report.longrepr[2] if isinstance(report.longrepr, tuple) else str(report.longrepr)
+        report.outcome = "failed"
+        report.longrepr = f"ARROW_MCP_TESTS_NO_SKIPS=1, and this would have been skipped: {why}"
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    _no_skips((yield).get_result())
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_make_collect_report(collector):
+    _no_skips((yield).get_result())
 
 
 @pytest.fixture
