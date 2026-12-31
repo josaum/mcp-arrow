@@ -173,7 +173,7 @@ export async function fetchTable(value: unknown, policy: FetchPolicy = {}): Prom
 
 // ---------------------------------------------------------------- client
 
-/** A tool call's answer. `handle` is null when the rows came in the message itself. */
+/** A tool call's answer. `handle` is null when the server gave none: the rows are in the message then. */
 export type DataResult = {
   result: CallToolResult;
   handle: string | null;
@@ -224,8 +224,8 @@ export class DataClient {
     const envelope = checkEnvelope(raw);
     if (this.known.size > 4096) for (const old of [...this.known.keys()].slice(0, 1024)) this.known.delete(old);
     this.known.set(envelope.handleId, { envelope, client: new WeakRef(client) });
-    let fetched: Promise<Table> | undefined;
-    return { result: answer.result, handle: envelope.handleId, envelope, table: () => (fetched ??= fetchTable(envelope, this.options)) };
+    let table: Promise<Table | null> | undefined;
+    return { result: answer.result, handle: envelope.handleId, envelope, table: () => (table ??= this.fetched(answer.result, envelope, key)) };
   }
 
   /** The rows of any tool result: fetched when it carries a handle, built from its inline rows otherwise. */
@@ -233,7 +233,7 @@ export class DataClient {
     if (typeof source === 'object' && 'table' in source && typeof source.table === 'function') return source.table();
     if (typeof source === 'string') return fetchTable(this.known.get(source)?.envelope, this.options);
     const meta = (source as any)._meta?.[EXT];
-    if (meta !== undefined) return fetchTable(meta, this.options);
+    if (meta !== undefined) return this.fetched(source as CallToolResult, meta, key);
     return 'transport' in source ? fetchTable(source, this.options) : tableIn(source as CallToolResult, key);
   }
 
@@ -252,6 +252,20 @@ export class DataClient {
     const seen = this.known.get(params.handleId);
     if (seen) seen.envelope.lease.expiresAt = answer.expiresAt;
     return answer.expiresAt;
+  }
+
+  /**
+   * The table behind a result's envelope. A small result can have its rows in the message as well. They are less exact,
+   * as JSON has fewer types, but they are there when the handle is gone or out of reach, or when it has a column that
+   * Arrow's JavaScript library cannot read.
+   */
+  private async fetched(result: CallToolResult, envelope: unknown, key: string): Promise<Table | null> {
+    try {
+      return await fetchTable(envelope, this.options);
+    } catch (error) {
+      if (!Array.isArray((result.structuredContent as any)?.[key])) throw error;
+      return tableIn(result, key);
+    }
   }
 
   private handleOf(source: DataResult | string): string {

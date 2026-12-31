@@ -34,6 +34,8 @@ PYTHON=python npm test                                   # also tests against th
 
 The Python package is in [`python/`](python/README.md).
 
+[`cpp/`](cpp/README.md) has a server in C++ that puts databases and object storage behind the same handles: SQL through Arrow ADBC, Parquet, Arrow IPC and CSV from S3, Azure and disk, and writes into database tables, all without the rows passing through the model.
+
 ## Handles: large tables without large messages
 
 ```python
@@ -127,4 +129,4 @@ Columns are Int32, Float64, Bool, Dictionary (repetitive text) or Utf8View (othe
 - **Speed:** fetching 10,000 sample orders and adding up one column took about 23 ms as JSON, 40 ms as Arrow turned back into rows, and 1.7 ms as columns (Node 22, one machine; the app measures yours). So Arrow without the column helpers is slower than JSON. At 100 rows JSON was fastest.
 - **Compression:** `lz4` or `zstd`, for tables. Both are always readable. Sending `zstd` from Node needs `enableZstd()`; browsers can only send `lz4`.
 - **Limits:** messages from other programs are bounded in wire size, in decompressed size, and in the size of the rows they turn into.
-- **Upstream bugs worked around:** apache-arrow (JS) 21.2.0 writes the compressed length where the format requires the uncompressed length, and PyArrow rejects the result (`src/arrow/compression.ts`). Arrow C++ 27's list-view to list cast writes one offset too few (`python/src/mcp_arrow/codec.py`). `toNodeHandler` in the MCP SDK reads bodies as text, which destroys binary requests (`src/arrow/node.ts`).
+- **Upstream bugs worked around:** apache-arrow (JS) 21.2.0 writes the compressed length where the format requires the uncompressed length, and PyArrow rejects the result (`src/arrow/compression.ts`). Arrow C++ 27's list-view to list cast writes one offset too few, and PyArrow 27's `nbytes` ends the process at a union without rows that was read from a file or a stream (`python/src/mcp_arrow/codec.py`). `toNodeHandler` in the MCP SDK reads bodies as text, which destroys binary requests (`src/arrow/node.ts`).

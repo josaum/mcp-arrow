@@ -1,0 +1,220 @@
+# arrow_mcp_server: databases and object storage behind Arrow handles
+
+One C++ program that is an MCP server on stdin and stdout. It runs SQL through Arrow ADBC, reads Parquet, Arrow IPC and CSV from S3, Azure and local disk, and writes either into a database table. Tools answer with a summary and a handle. The rows stay in the server, in sealed shared memory and behind Arrow Flight, and move from tool to tool without passing through the model.
+
+It speaks MCP 2026-07-28, and the 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05 handshake for older clients. JSON-RPC batches are accepted after a handshake on 2025-03-26, the one version that has them. Handles follow this repository's data plane ([docs/data-plane.md](../docs/data-plane.md)), so the Python `DataClient` and `DataPlane` work with it in both directions.
+
+Built against Apache Arrow C++ 27.0.0 and the ADBC 25 driver manager (1.13.0), as C++23. Linux only for now.
+
+## Build
+
+```bash
+# Arrow and ADBC from the Apache APT repository (Ubuntu 24.04 shown)
+wget https://packages.apache.org/artifactory/arrow/ubuntu/apache-arrow-apt-source-latest-noble.deb
+sudo apt install -y ./apache-arrow-apt-source-latest-noble.deb
+# The repository moves on to later releases. This builds with Arrow 27 and ADBC 25.
+printf 'Package: libarrow* libparquet*\nPin: version 27.0.0-*\nPin-Priority: 1001\n\nPackage: libadbc*\nPin: version 25-*\nPin-Priority: 1001\n' \
+  | sudo tee /etc/apt/preferences.d/arrow
+sudo apt update
+sudo apt install -y cmake ninja-build g++ libssl-dev libsimdjson-dev libadbc-driver-manager-dev \
+  libarrow-dev libarrow-compute-dev libarrow-dataset-dev libarrow-flight-dev libparquet-dev \
+  libarrow-s3-dev libarrow-azure-dev        # the last two only for s3:// and abfss://
+
+cmake -S cpp -B cpp/build -G Ninja
+cmake --build cpp/build
+ctest --test-dir cpp/build                 # three unit tests. The others are under "Tested" below
+```
+
+GCC 13 and Clang 18 both build it without warnings. C++26 is used where CMake lists it for the compiler, which takes a CMake newer than 3.28 and Clang 17 or GCC 14 at least; `-DCMAKE_CXX_STANDARD=23` keeps it off. `-DARROW_MCP_SANITIZE=ON` builds with AddressSanitizer and UBSan.
+
+Two more options are off by default. `-DARROW_MCP_NATIVE=ON` tunes the program for the CPU it is built on, and it may then not run on another. `-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON` turns on link-time optimization, and the build takes longer. Both work, and neither makes much of a difference: the heavy work is done in Arrow's libraries and the drivers, which these options do not reach.
+
+## Drivers and connections
+
+A database is reached through an ADBC driver that is installed on the machine. [`dbc`](https://docs.columnar.tech/dbc/) installs them:
+
+```bash
+export ADBC_DRIVER_PATH=$HOME/.local/share/adbc-drivers     # any directory; the server must see the same variable
+for driver in postgresql mssql mysql databricks duckdb sqlite flightsql; do dbc install $driver; done
+```
+
+The tests run with the versions that [build.yml](../.github/workflows/build.yml) installs. Take those or newer ones: older drivers do less, and have faults that this program cannot see. PostgreSQL's 1.12 does not say which column is a `numeric`, and writes a null inside an array as 0. DuckDB's before 2.0 are refused: with them, a load that fails can leave a part of its rows in the table.
+
+A tool call names its database by URI. The scheme picks the driver by name; nothing in a call can name a library by path.
+
+| URI | Driver |
+|---|---|
+| `postgresql://user@host/db` | `postgresql` |
+| `mssql://…`, `mysql://…`, `databricks://…` | `mssql`, `mysql`, `databricks`. The `mysql` driver (0.9.0) does not work with MariaDB: it asks for a variable that only MySQL has. |
+| `duckdb:///path/to/file.db`, with `?access_mode=read_only` if wanted, or `duckdb://` | `duckdb` |
+| `sqlite:///path/to/file.db`, or `sqlite://` | `sqlite` |
+| `flightsql://host:port`, `flightsql+tls://host:port` | `flightsql` |
+| `profile://name` | Whatever the profile says |
+| any other `scheme://…` | Passed to the driver manager, which looks for a driver of that name |
+
+`duckdb://` and `sqlite://` without a file are databases in memory. They last for one call.
+
+**`GODEBUG`.** Drivers that are written in Go, such as `flightsql`, can stand still for one or two minutes: to collect garbage, Go's runtime waits for a thread that has left the driver already, and what would notice that sleeps for a minute at a time. With `GODEBUG=schedtrace=2147483647` in the environment it does not sleep. Go only looks at the environment that a process began with, so on Linux the server starts itself over once with that setting, as the same process. It takes 0.2% of a CPU, and prints a line to stderr, `SCHED …`, once the machine has been up for 24 days. A `schedtrace` of your own is left as it is, and `GODEBUG=schedtrace=0` turns this off.
+
+A **profile** keeps the address and the secrets out of the conversation. It is a TOML file, `name.toml`, in `~/.config/adbc/profiles/` or a directory listed in `ADBC_PROFILE_PATH`:
+
+```toml
+profile_version = 1
+driver = "postgresql"
+
+[Options]
+uri = "postgresql://reporting:{{ env_var(WAREHOUSE_PASSWORD) }}@db.internal:5432/sales"
+```
+
+The model then only ever writes `profile://warehouse`. The driver manager puts the value of the variable into the URI as it is, so a `/`, `@`, `?` or `%` in the password has to be percent-encoded there. When the connection fails, the answer says no more than that and the database's error code. What the driver said is on stderr, because drivers quote the address and pieces of the password. If the driver that a profile names is not installed, the answer says which one that is.
+
+## Connect a client
+
+```json
+{
+  "mcpServers": {
+    "arrow": {
+      "command": "/path/to/arrow_mcp_server",
+      "args": ["--allow", "profile://", "--allow", "s3://reports/"],
+      "env": { "ADBC_DRIVER_PATH": "/home/me/.local/share/adbc-drivers", "WAREHOUSE_PASSWORD": "…" }
+    }
+  }
+}
+```
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `query_database` | Runs one SQL statement and keeps the result as an Arrow table. Partitioned results (Flight SQL, Databricks) are read side by side. |
+| `scan_object_storage` | Reads one file, or every file under a prefix as one dataset; `key=value` directories become columns. `filter` chooses the rows. |
+| `ingest_arrow_handle` | Writes the table behind a handle into a database table with `AdbcStatementBindStream`. |
+| `export_handle_jsonld` | Returns the first rows behind a handle as a JSON-LD 1.1 document. |
+
+An argument that a tool does not have is refused, and the answer lists the ones it has.
+
+An answer looks like this. The model sees the text; `structuredContent` says the same as JSON-LD (`dcat:Dataset`, `prov:Entity`, with the source, the time and the lease).
+
+```
+2 rows in 3 columns (71 bytes), held as Arrow handle hdl_01MB5XRNH6F174AYGST7ZABE0G until 2026-12-31T11:32:04.550Z.
+Schema: [id: int32, price: decimal128(3, 2), item: string]
+All 2 rows:
+{"id":1,"price":"3.50","item":"tea"}
+{"id":2,"price":"4.25","item":"coffee"}
+```
+
+**Running SQL.** A result is cut at `maxRows` and at `--max-result-bytes`, and the answer says so. A question that is cut is stopped in the database. If it was stopped before its end and calls a function that changes data, PostgreSQL and MySQL undo what that has changed, and the answer says so. A statement that changes data itself runs to its end, whatever is shown of its rows.
+
+Some databases and their drivers have ways of their own:
+
+- **PostgreSQL.** `money` comes as a whole number of its smallest unit, usually cents. `inet`, `timetz`, `bit`, ranges and other types that the driver does not know come as the bytes that PostgreSQL sends. The answer names these columns; a `CAST` to `numeric` or `text` in the SQL helps. `infinity`, and dates close to the end of PostgreSQL's range, overflow in the driver and arrive as dates in the distant past, such as the year -290278. The answer names their columns too; `nullif(valid_to, 'infinity')` leaves infinity out. An array of several dimensions comes as one list of all its items. The answer says which columns that can be; `to_json()` keeps the dimensions.
+- **MySQL.** Of a procedure that returns several results only the first is given. The answer to a `CALL` says so.
+- **DuckDB.** It takes several statements in one text and gives the rows of the last. A `UHUGEINT` with more than 38 digits is refused, and so is one from 2^127 on, which the driver gives as a negative number: cast it to `VARCHAR`. Where DuckDB cannot say which column has that type, as for the rows of a change or of `CALL`, the answer points at the negative numbers instead.
+- **SQLite.** It has no types for its columns. They are taken from the rows, so an empty result has only integers, and a column whose type changes after the first rows may need a `CAST`. One with a text behind real numbers does: the driver rounds those numbers to 7 digits, so such a result is refused. Of the rows that a change returns, the driver has up to 8,192 in memory at a time, whatever they take.
+
+**Reading files.** `columns` and `filter` choose what is read. `{"year": 2024, "region": ["eu", "us"]}` keeps the rows where every column named has its value, or one of its values; `null` stands for a missing value, and `maxRows` counts the rows that are kept. Values are written the way an answer shows them, with dates, times and decimals as text and bytes as base64. NaN and infinities are shown as `null`, and are asked for as `"NaN"`, `"inf"` and `"-inf"`. A value that does not fit the type of its column is refused. What cannot have such a row is not read: `key=value` directories, and row groups of Parquet files whose statistics rule it out.
+
+**Files that differ.** The files under a prefix need not have the same columns. One that only some of them have is null in the others. One that has several types gets a type that holds all of its values: whole numbers and decimals become `double` or a decimal, and where CSV files do not agree the column is text. If there is no such type, as for text and numbers in Parquet files, the first file decides, and the answer names the column. A value that cannot become what it says is an error. On disk every file is asked for its columns. On a store that takes requests, so at most 64 are asked, from the first to the last. When there are more, the answer says so, unless `columns` names what is wanted.
+
+CSV means commas, or tabs in `.tsv` files, and a first line with the names. The types are taken from the first megabyte of each file, and a value that does not fit later on is an error that names its column. Files ending in `.gz`, `.bz2`, `.lz4` or `.zst` are unpacked. Under a prefix, the name of the first file says whether there are tabs, or `.zst` files. A file with semicolons or the like comes as one column, or fails at a value with a comma in it, and the answer says what it looks like. A file that has two columns of the same name cannot be read.
+
+**How much is read at a time.** Files are read in their order, and the next ones ahead of time: up to 32 files or row groups on S3 and Azure, one for each core on disk, and no more than take an eighth of the memory that is free. Where a few rows are wanted, little more is read than what has them. Parquet files are read a batch of rows at a time, so a row group may be of any size, and ten rows of a large file take a few megabytes. A record batch of an Arrow file is read as a whole. One that does not fit into `--max-held-bytes` and `--max-result-bytes` together, next to the rows read before it, is refused, unless `columns` leaves enough of it out. The bytes of both kinds of files count from when they are read, not only once they are decoded. A scan that runs out of memory next to others is tried once more when it is alone. It waits for the others, and they for it, but not for one that has got nowhere for 5 seconds. CSV is read in blocks of 1 MB that are not counted, up to about 50 MB of them for each file being read.
+
+**Layouts.** Results of both tools come in layouts that every Arrow library reads, as from the Python data plane: run-end encoded columns, list views and 32- and 64-bit decimals are converted, also inside other columns. Values that have to be picked out of runs or list views come in plain types, string views as strings and dictionaries as their values. A scan with a filter gives string and binary views and run-end encoded columns in plain types as well. A column whose dictionaries differ from file to file or from batch to batch gets one for all of them, with 32-bit indices if its own cannot count that far, or comes as plain values where Arrow cannot make one: with nulls, lists or structs among the values, and for half floats.
+
+**Storage URIs.** `s3://bucket/prefix?region=eu-west-1` (also `endpoint_override=` and `scheme=` for compatible stores), with credentials from the usual AWS environment and files. `abfss://container@account.dfs.core.windows.net/path` or `abfss://account.blob.core.windows.net/container/path`, with Azure's default credential chain, or `credential_kind`, `tenant_id`, `client_id` and `client_secret` in the query, or a SAS token appended to it. Arrow 27 does not take an account key in the URI. A local path, or `file:///path`. In a URI, spaces, `%`, `#`, `?` and letters outside ASCII are percent-encoded; a local path is taken as it is. Files whose names start with `.` or `_` are skipped. Arrow IPC means the file format; a stream file is not readable as a dataset.
+
+**Writing.** `mode` is `create`, `append`, `replace` or `create_append`; `columns`, `rename` and `maxRows` choose what is written.
+
+- **All or nothing.** With one connection, the default, the write is one transaction: a failure rolls back, and the error says so. `parallelConnections` up to 16 writes over several connections at once. That is faster on a database server and not one transaction: the error then says how many rows may have stayed. SQLite has one writer at a time, and gets one connection. It waits up to 5 seconds for another writer.
+- **All or nothing in MySQL.** It ends the transaction when a table is made. So a new table is dropped again after a failure; for a user without the right DROP it stays, and the error names it. One that replaces another is loaded beside that one, and takes its place when it is complete (`staged`). To replace a table takes the rights CREATE, INSERT, ALTER and DROP for the whole database. Who does not have them is refused before a row is loaded. Tables of engines without transactions, such as MyISAM, keep the rows that came before a failure, and the error says that.
+- **Into a table that is there.** Columns are matched by name, and their values are given the types of the table. What would lose something is refused, with the name of the column: 30.5 for a `bigint`, 1.005 for a `decimal(10,2)`, a time of day for a `date`. Only decimals and wider floats become the nearest number that a `double` or `real` has. SQLite's columns take any value. The fields of a struct are treated like columns. One that the table does not have is refused, and so are two that differ only in the case of their letters. SQL Server and Databricks are left to their drivers.
+- **Columns that the rows do not have** get their defaults, and generated ones are computed. DuckDB's and MySQL's drivers write to all columns, so there the rows go through a temporary table, over one connection. MySQL wants the right CREATE TEMPORARY TABLES for that.
+- **Which table.** In PostgreSQL a table without a `schema` is the one that SQL finds by that name on the search path, and a new one goes into the first schema there. The answer names the schema if it is not `public`.
+- **Types.** Layouts that most drivers cannot bind (string and binary views, dictionaries, run-end encoding) are rewritten to plain ones first. DuckDB takes them as they are, and gets the ones that it misreads as plain ones. A `numeric(10,2)` of PostgreSQL arrives as a decimal. One without limits arrives as text, except in PostgreSQL itself, and so do decimals and times of day in SQLite, which has neither. Times without a zone are taken as UTC by a `timestamptz` of PostgreSQL. `money` and the types that come as bytes are written as they came. The answer says so in each of these cases. What a driver has no type for is refused by the driver: PostgreSQL has no struct, SQLite no lists, DuckDB no half floats.
+- **How much.** A copy has the rows that its handle has, and a handle is cut at the `maxRows` of its query (1,000,000 unless given) or scan (5,000,000), and at `--max-result-bytes`. If it was, the answer says so (`sourceTruncated`).
+- **Side by side.** Calls that open one DuckDB file in the same way share one database in this process. DuckDB itself would let them overwrite each other's work. Calls that open it in different ways, one by its path and one through a profile, or one of them read-only, take turns. A statement with `ATTACH` runs while no other call has a DuckDB file open, because it may open the same one, and so does the first use of a profile that may lead to DuckDB. A call waits up to 60 seconds for its turn.
+
+**Stopping a call.** `notifications/cancelled` stops the statement in the database and undoes a load: in PostgreSQL also during the commit, and in MySQL while it waits to put the new table in the place of the old one. What is committed by then stays, as does what `parallelConnections` have written. No answer is sent. A driver that cannot be interrupted, such as SQLite's, goes on for itself, and other calls do not wait for it.
+
+**Provenance.** The answers of several calls make one graph in PROV-O. A handle `prov:wasDerivedFrom` the database, file or prefix it was read from; `prov:hadPrimarySource` says the same. A table that was written `prov:wasDerivedFrom` its handle, and has its database as `prov:atLocation`. So the result of a later query of that database, by the same URI, can be followed to the tables that were written there, and to where those came from. Which of them the query read is not claimed: nobody looks into the SQL. (A database in memory is a new one in every call.) All of these are IRIs: a local path becomes `file:///…`, characters that no IRI has are percent-encoded, as is white space of any kind, and a table is the URI of its database with `#schema=archive&table=orders` behind it.
+
+**JSON-LD.** `query_database` takes `jsonldSubjectTemplate` (RFC 6570 levels 1 and 2 over column names; `{first%20name}` is the column `first name`), `jsonldContext`, `jsonldType` and `jsonldLayout`, and stores them in the table's schema metadata (`jsonld:*`), where files can carry them too. If they do not fit what the statement returned, or cannot give an IRI, the table is held without them and the answer says why. So is a scan whose `columns` leave out what the description in the files needs.
+
+- `framed_entities` gives a node per row. The template has to name it by an absolute IRI or a blank node label (`_:b0`), because readers drop a node with any other name: the export refuses such a row, and says which it is. Only a context with an `@base` makes relative names possible. A table that brings no context gets one: every column is a property under `urn:mcp:arrow:column:` with the datatype it has, and lists, structs and maps are JSON literals (`@json`), because an array in JSON-LD is a set and would lose its order. A value says its datatype itself where the context cannot: in a union, where it depends on the row, and in a column named `urn` or without a name. NaN and infinities are the texts that `xsd:double` has for them (`NaN`, `INF`, `-INF`). Inside a list, struct or map JSON has only `null` for them. A table with a context of its own says itself what its lists are, and its structs are nodes.
+- `rdf_quads` reads the text columns `subject`, `predicate`, `object` and optionally `object_datatype`, `object_language` and `graph`, and gives expanded JSON-LD. A term that is not an absolute IRI, or a blank node label where RDF allows one, is refused, as is an `object_language` that is no language tag: readers would drop its statement, or the whole document.
+- A context is pinned by the SHA-256 of its canonical form (RFC 8785). One that refers to another context by address is refused unless that address is given with `--allow-context`: an export never makes its reader fetch something.
+- Only that metadata speaks JSON-LD. The name of a column, of a struct field or of a map key is data at any depth. One that looks like a keyword (`@context`, `@id`) is written with a leading `_`, as is one that already looks escaped (`_@id` becomes `__@id`), so no two names become one.
+- A document is at most 256 kB as written, of whole rows or statements. A second text block says what was left out, and how many NaNs and infinities became `null`.
+
+## Fetching the rows
+
+- **A client with the `io.github.josaum/arrow` extension** gets the envelope in the result's `_meta`: `shm-memfd` on the same machine (a sealed memfd passed over a Unix socket), Flight over a Unix socket, or Flight over TCP. Results under the inline threshold arrive as plain rows, unless those take more than 1 MiB, and more than eight times the threshold, as JSON. So do the rows of a client that no transport reaches, up to 16 MiB of them. Leases are extended and released with the extension's requests.
+- **Any Arrow Flight client** can use the handle id as the ticket, at the `flightLocation` in `structuredContent`: `pyarrow.flight.connect(location).do_get(pyarrow.flight.Ticket(b"hdl_…"))`. `--private-tickets` turns this off. The location is on TCP, or at the Unix socket that `--flight-uri` names. In that case Flight is not on TCP at all, so no transport reaches a client that only accepts `flight-grpc`.
+- **Another MCP server's handle** can be the input of `ingest_arrow_handle` and `export_handle_jsonld`. The host passes its envelope in `_meta["io.github.josaum/arrow-inputs"]`, as `DataClient.call_tool` does. The bytes are claimed from sealed memory or fetched over Flight, and checked: seals, size, digest, full Arrow validation.
+- **A table that is being fetched** stays in memory until the client has all of it or hangs up, also when its handle is released or runs out meanwhile, and beyond `--max-held-bytes`. A client that has taken nothing for as long as a lease lasts loses the rest if a scan needs the memory, and gets an error when it goes on. Rows are sent about 4 MB at a time for that.
+- **A small result** whose rows are in the message has its envelope as well, so that its handle can be passed on too. The envelope names Flight if the client takes that, because shared memory costs a file descriptor for each handle.
+
+## Options
+
+```
+--allow SOURCE           Only open this source, to read or to write. A SOURCE ending in '/' allows everything under it, and
+                         one like profile:// everything of its kind.
+--allow-flight-host HOST A handle from another server may be fetched from Flight on HOST. Without it, only this machine.
+--allow-context URL      A JSON-LD context may refer to the context at URL.
+--private-tickets        Do not accept a handle id as a Flight ticket.
+--flight-uri URI         Where Flight listens: grpc+tcp://host:port, or grpc+unix:///path for a Unix socket that only this
+                         user can reach. Default grpc+tcp://127.0.0.1:0, any free port.
+--flight-advertise URI   The address clients should use, if it differs: grpc+tcp://data.example:9000, for example.
+--lease-seconds N        Default 180.
+--drain-seconds N        How long running calls and clients fetching rows may go on after the input has ended. Default 30.
+--inline-threshold N     Default 32768 bytes. The larger of this and the client's applies.
+--max-result-bytes N     Default 1 GiB for one result, counted as the memory it keeps. The batch that crosses it is cut,
+                         partitions read side by side share it, and the answer says when it was cut.
+--max-held-bytes N       Default 4 GiB for all handles; the oldest go first. One result can have no more than this either.
+--input-timeout-seconds N  Default 60. A server that holds a handle and sends nothing for so long is given up.
+```
+
+**Where Flight listens.** Every host that has the server registered starts one of its own, with the same options. If the port in `--flight-uri` is taken, the server listens on a free one and says so on stderr; clients read the address from the answers. With `--flight-advertise` the address is a promise to others, and a taken port is an error. So is a Unix socket that somebody answers; one that a killed server left is replaced. A server that listens on `0.0.0.0` or `[::]` sends its clients to `127.0.0.1`: those on other machines need `--flight-advertise`.
+
+**When it stops.** At the end of its input the server answers the calls that are still running, lets clients finish the rows they are fetching, and exits with 0. Calls that are still running after `--drain-seconds` are stopped as if they had been cancelled: stderr says how many, and the exit code is 1. Answers that the client does not read are given up after the same time. SIGTERM and SIGINT stop calls at once, also during that wait, and the exit code is 0 unless one does not stop within 3 seconds. What became of a load that was stopped is on stderr, also when it was its client that cancelled it. The server's sockets are removed in each case. Those of a server that was killed are removed by the next one that starts in the same temporary directory, once they are a minute old.
+
+## Before you give it to a model
+
+- `query_database` runs whatever SQL it is given, including `DROP`. Connect it with a database user that may only do what the model should. The tool is marked destructive so that hosts ask.
+- Without `--allow` every database and path the process can reach is open to the model. List the sources. A listed place may be written with or without the `/` at its end, and a local one as a path or as `file://`. A URI under a listed one is refused if a parameter in it could lead somewhere else (`host`, `endpoint_override` and the like) or changes how the connection is encrypted (`sslmode`), or if a link on its path leads out. What Azure needs to sign in, such as a SAS token, may be added. Give the whole URI with its parameters to allow any other. For an S3-compatible store, set `AWS_ENDPOINT_URL` in the server's `env` and list `s3://bucket/`: the URIs then need no `endpoint_override`.
+- SQL can open files too. With `--allow`, DuckDB is started with `enable_external_access = false`. SQLite has no such setting, so it only gets statements that are known to stay in their file, and `ATTACH` and `VACUUM INTO` are not among them. A profile is opened as its author wrote it, and what a database server lets SQL do is up to that server.
+- A URI in a call can carry a password. It is taken out of every answer and of `prov:hadPrimarySource`, as are the values of parameters that are not known to be harmless, but it has been in the conversation. Use profiles.
+- Handles are bearer references with 80 random bits. Flight listens on loopback unless you say otherwise, without TLS. On a shared machine, `--flight-uri grpc+unix:///path` keeps other users out.
+- Everything read from files, from other servers and from Flight is validated in full before it is used, and reading is bounded by the memory options above.
+- A Flight message of another server that is not compressed is in memory before it can be counted, one at a time.
+
+## Tested
+
+```bash
+sudo apt install -y python3-venv python3-dev                        # Ubuntu's pip installs into an environment of its own only
+python3 -m venv .venv && . .venv/bin/activate
+pip install "./python[dev]" -r cpp/tests/requirements.txt
+npm install -g azurite                                              # for the tests against Azure
+export ARROW_MCP_TEST_MYSQL=mysql://user:password@127.0.0.1:3306    # for the tests against MySQL
+python -m pytest cpp/tests
+```
+
+This starts the server as a process and checks it from outside: the protocol with the official MCP SDK in both eras, each transport with this repository's Python client, 57 Arrow types round-tripped, and JSON-LD with `pyld`. With drivers in `ADBC_DRIVER_PATH` it runs against SQLite and DuckDB, a PostgreSQL it starts itself, the MySQL server that is named, and Flight SQL servers written in the tests; with `moto` and Azurite, against S3 and Azure emulators. What is written is read back with other clients. The SQLite driver is needed for all of it. Tests whose driver or server is missing are skipped, and say so. CI has them all. It runs the suite on a sanitizer build as well, and a load that fails with PostgreSQL's older driver.
+
+Not exercised against a live service: SQL Server and Databricks (their drivers load and try to connect), real AWS and Azure accounts, and Google Cloud Storage. macOS and Windows are not supported: the shared-memory route is Linux's.
+
+## Notes on the design
+
+Where this differs from the design it started from:
+
+- **Names and envelope.** It uses this repository's `io.github.josaum/arrow` extension and `io.github.josaum/arrow-inputs`, not `org.apache.arrow/*`, so the existing clients work unchanged.
+- **Drivers by name only.** The model never supplies a driver path or an entry point.
+- **`jsonld_arrow.hpp` is a decoder.** It writes JSON-LD from Arrow. There is no JSON-LD to Arrow encoder, no RDFC-1.0 canonicalization, and digests are SHA-256 only.
+- **No `pipe_storage_to_database`.** A scan and an ingest are two calls with a handle between them, so a copy is limited to what one handle holds (see "Writing").
+- **No `dcterms:conformsTo`.** An answer says where a table came from, and not which SHACL or OWL shape it conforms to: no tool takes a shape, or checks one.
+- **Buffers in shared memory are aligned to 8 bytes**, which is what the Arrow format requires, and not to 64. Arrow's file writer has an option for 64, but it only pads the head of each message. A consumer that needs 64 has to copy them, for example with `arrow::util::EnsureAlignment`.
+- **Arrow C++ 27 gaps worked around** (`include/adbc_ingest.hpp`): the list-view to list cast writes one offset too few; dictionaries and run-end encoded columns whose values are string views cannot be cast or decoded, so they are decoded with `take`. That cannot pick views, which therefore become plain first. Two dictionary types are equal to Arrow when both have an extension type in their values, so `SameType` compares what is in them. Measuring rows ends the process at a union without rows, which has no buffers when it comes from a file (`include/result_limits.hpp`).
+- **Files are read batch by batch**, with Arrow's readers of Parquet and Arrow files. Arrow's dataset layer finds the files, reads CSV and makes the batches of all files one table, but its scanner is not used to read the others: it reads ahead by rows, about a million of each of four files, however much memory that is.
+- **Threads of its own for each scan of a store**, up to 64. A request can take long, or never end, and no other scan is to wait behind it. One still does: Arrow 27 lets a scan of S3 begin only when no request of another one is on its way. Local files are read with Arrow's own I/O threads, and so is CSV wherever it is. There are enough of them for eight scans of a store that does not answer.
+- **simdjson is linked statically and hidden** (`include/simdjson_private.hpp`): `libparquet.so` exports its own copy of simdjson, and a program that links both dynamically runs a mixture of the two.

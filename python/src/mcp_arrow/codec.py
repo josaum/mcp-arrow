@@ -69,6 +69,23 @@ def to_table(data: Any) -> pa.Table:
     raise TypeError(f"{type(data).__name__} cannot be read as an Arrow table")
 
 
+def _has_union(kind: pa.DataType) -> bool:
+    if isinstance(kind, pa.BaseExtensionType):
+        return _has_union(kind.storage_type)
+    if pa.types.is_dictionary(kind) or pa.types.is_run_end_encoded(kind):
+        return _has_union(kind.value_type)
+    return pa.types.is_union(kind) or any(_has_union(kind.field(i).type) for i in range(kind.num_fields))
+
+
+def byte_size(table: pa.Table) -> int:
+    """The bytes a table's rows take, which are fewer than its buffers hold when it is a slice.
+
+    ``nbytes`` says so, but it ends the process at a union without rows that was read from a file or a stream (Arrow 27).
+    Columns with a union in them are therefore counted with all that their buffers hold.
+    """
+    return sum(column.get_total_buffer_size() if _has_union(column.type) else column.nbytes for column in table.columns)
+
+
 def _find_rows(message: Message) -> tuple[RowsAt, pa.Table] | None:
     result = message.get("result")
     content = result.get("structuredContent") if isinstance(result, dict) else None

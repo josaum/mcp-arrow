@@ -1,0 +1,702 @@
+"""What happens when there is too much of something, or when somebody else misbehaves."""
+
+import contextlib
+import fcntl
+import json
+import os
+import resource
+import signal
+import socket
+import sqlite3
+import struct
+import subprocess
+import termios
+import threading
+import time
+
+import pyarrow as pa
+import pyarrow.flight as flight
+import pyarrow.ipc
+import pyarrow.parquet
+import pytest
+from conftest import BINARY, EXT, INPUTS, text_of
+from mcp_arrow.envelope import file_digest
+from mcp_arrow.fetch import fetch
+from test_databases import Relay, postgresql, producer  # noqa: F401
+from test_databases import HANDED, answers_to, hold, numbers, until
+
+
+class Peer(flight.FlightServerBase):
+    """Another server that holds a table. `batches` is called for every reader, and yields what it is sent."""
+
+    def __init__(self, schema: pa.Schema, batches, **options):
+        super().__init__("grpc://127.0.0.1:0")
+        self.schema, self.batches, self.options = schema, batches, options
+
+    def do_get(self, context, ticket):
+        return flight.GeneratorStream(self.schema, self.batches(), **self.options)
+
+    @property
+    def meta(self) -> dict:
+        endpoint = {"ticketBase64": "dA==", "locations": [f"grpc://127.0.0.1:{self.port}"]}
+        return {INPUTS: {HANDED: {"version": "1.0.0", "handleId": HANDED, "transport": {"kind": "flight", "endpoints": [endpoint]}}}}
+
+
+@pytest.fixture
+def peer():
+    started = []
+
+    def make(*args, **options) -> Peer:
+        started.append(Peer(*args, **options))
+        return started[-1]
+
+    yield make
+    for server in started:
+        server.shutdown()
+
+
+def test_rows_of_another_server_stay_within_the_memory_limit(start, tmp_path, peer):
+    """A few kilobytes of a compressed stream can be a gigabyte of rows."""
+    server = start("--max-result-bytes", 10_000_000, "--max-held-bytes", 10_000_000)
+    zeros = pa.record_batch({"x": pa.array(range(0), pa.int64())}).schema
+    bomb = peer(zeros, lambda: iter([pa.record_batch({"x": pa.nulls(10_000_000, pa.int64()).fill_null(0)})]), options=pa.ipc.IpcWriteOptions(compression="zstd"))
+    for name, arguments in (("export_handle_jsonld", {"maxRows": 1}), ("ingest_arrow_handle", {"uri": f"sqlite:///{tmp_path}/x.db", "table": "t", "maxRows": 1})):
+        assert "more memory than the server allows" in server.refused(name, {"handleId": HANDED, **arguments}, meta=bomb.meta)
+    fine = peer(zeros, lambda: iter([pa.record_batch({"x": pa.array([1, 2], pa.int64())})]), options=pa.ipc.IpcWriteOptions(compression="zstd"))
+    assert '{"x":2}' in text_of(server.ok("export_handle_jsonld", {"handleId": HANDED}, meta=fine.meta))  # nothing of it is left behind
+
+
+def test_an_export_holds_no_more_than_a_result(start, peer):
+    """Only the start of a table is exported. What its rows bring along that is not in the document can be large, and counts."""
+    server = start("--max-result-bytes", 10_000_000)
+    schema = pa.schema([("subject", pa.string()), ("predicate", pa.string()), ("object", pa.string()), ("photo", pa.binary())], metadata={"jsonld:layout": "rdf_quads"})
+    sent = []
+
+    def rows(photo):
+        for n in range(200):
+            sent.append(n)
+            yield pa.record_batch([[f"https://a.example/{n}"], ["https://a.example/after"], [f"https://a.example/{n + 1}"], [photo]], schema=schema)
+
+    exported = server.ok("export_handle_jsonld", {"handleId": HANDED, "maxRows": 200}, meta=peer(schema, lambda: rows(b"x" * 1_000_000)).meta)
+    document = json.loads(text_of(exported))
+    assert 5 <= len(document) <= 10 and len(sent) < 60, (len(document), len(sent))  # some more are on their way when the reading stops
+    assert f"the first {len(document)} rows of the table, and the table has more (what is read of it is limited by --max-result-bytes)" in exported["content"][1]["text"]
+    assert "The first row alone takes more memory" in server.refused("export_handle_jsonld", {"handleId": HANDED}, meta=peer(schema, lambda: rows(b"x" * 11_000_000)).meta)
+
+
+def test_messages_without_rows_come_to_an_end(server, tmp_path, peer):
+    empty = pa.record_batch({"x": pa.array([], pa.int64())})
+
+    def for_ever():
+        while True:
+            yield empty
+
+    for name, arguments in (("export_handle_jsonld", {}), ("ingest_arrow_handle", {"uri": f"sqlite:///{tmp_path}/x.db", "table": "t"})):
+        assert "messages without rows" in server.refused(name, {"handleId": HANDED, **arguments}, meta=peer(empty.schema, for_ever).meta)
+    # A table without rows is one, whatever number of batches it comes in.
+    none = peer(empty.schema, lambda: iter([empty] * 5))
+    assert text_of(server.ok("export_handle_jsonld", {"handleId": HANDED}, meta=none.meta)).endswith("[]}")
+
+
+def test_a_proxy_is_not_asked_for_this_machine(start, peer):
+    """gRPC sends loopback addresses to http_proxy too, which would look for the other server on its own machine."""
+    closed = "http://127.0.0.1:1"
+    server = start(env={"http_proxy": closed, "https_proxy": closed, "grpc_proxy": closed, "no_proxy": "", "no_grpc_proxy": ""})
+    table = pa.record_batch({"x": pa.array([1], pa.int64())})
+    assert server.ok("export_handle_jsonld", {"handleId": HANDED}, meta=peer(table.schema, lambda: iter([table])).meta)
+
+
+def test_a_small_piece_of_memory_can_be_a_large_table(start, tmp_path, place):
+    """Another server's table counts as what its rows take, and not as the size of the sealed memory that it is read from."""
+    zeros = pa.table({"x": pa.nulls(20_000_000, pa.int64()).fill_null(0)})  # 160 MB
+    with pa.ipc.new_file(tmp_path / "zeros.arrow", zeros.schema, options=pa.ipc.IpcWriteOptions(compression="zstd")) as writer:
+        writer.write_table(zeros)
+    data = (tmp_path / "zeros.arrow").read_bytes()
+    assert len(data) < 100_000
+    server = start("--max-result-bytes", 10_000_000, "--max-held-bytes", 10_000_000)
+    with open(os.memfd_create("made here", os.MFD_ALLOW_SEALING), "wb") as sealed, socket.socket(socket.AF_UNIX) as shelf:
+        sealed.write(data)
+        sealed.flush()
+        fcntl.fcntl(sealed, 1033, 0x2 | 0x4 | 0x8)  # F_ADD_SEALS: shrink, grow and write
+        shelf.bind(str(place / "claim.sock"))
+        shelf.listen()
+
+        def give():
+            claim = shelf.accept()[0]
+            claim.recv(16)
+            socket.send_fds(claim, [b"\0"], [sealed.fileno()])
+            claim.close()
+
+        threading.Thread(target=give, daemon=True).start()
+        transport = {"kind": "shm-memfd", "udsAncillaryPath": str(place / "claim.sock"), "transferToken": "ab" * 16, "offsetBytes": 0, "lengthBytes": len(data)}
+        envelope = {"version": "1.0.0", "handleId": HANDED, "integrity": {"algorithm": "sha256", "footerDigestHex": file_digest(data)}, "transport": transport}
+        assert "more memory than the server allows" in server.refused("export_handle_jsonld", {"handleId": HANDED, "maxRows": 1}, meta={INPUTS: {HANDED: envelope}})
+
+
+def test_a_scan_that_names_no_number_of_rows(server, tmp_path):
+    table = pa.table({"x": pa.nulls(5_000_001, pa.bool_())})
+    pa.parquet.write_table(table, tmp_path / "many.parquet")
+    many = server.ok("scan_object_storage", {"uri": str(tmp_path / "many.parquet")})
+    assert many["structuredContent"]["rowCount"] == 5_000_000 and "cut at maxRows=5000000" in text_of(many)
+
+
+def test_old_handles_make_room_for_a_scan(start, tmp_path):
+    """What scans read and what handles hold comes from one budget. A full one is no reason to refuse the next scan."""
+    server = start("--max-result-bytes", 10_000_000, "--max-held-bytes", 40_000_000)
+    half = 380_000  # rows, in 9 MB once they are read. To know that there are more, the reader goes on after them
+    pa.parquet.write_table(numbers(2 * half), tmp_path / "big.parquet", row_group_size=half)
+    handles = [server.ok("scan_object_storage", {"uri": str(tmp_path / "big.parquet"), "maxRows": half})["structuredContent"]["handleId"] for _ in range(8)]
+    assert server.ok("export_handle_jsonld", {"handleId": handles[-1], "maxRows": 1})
+    assert "Unknown or expired" in server.refused("export_handle_jsonld", {"handleId": handles[0]})  # the oldest went first
+
+
+def test_old_results_make_room_for_a_scan(start, tmp_path, mysql):
+    """So do results of a database whose columns had to be converted: that is done in the memory of the scans. MySQL's driver has decimals that few can read."""
+    mysql("drop table if exists hundred")
+    mysql("create table hundred (n int)")
+    mysql("insert into hundred with recursive n as (select 0 as i union all select i + 1 from n where i < 99) select i from n")
+    server = start("--max-result-bytes", 4_000_000, "--max-held-bytes", 8_000_000)
+    prices = "select cast(a.n + 0.5 as decimal(10, 2)) as price from hundred a, hundred b, hundred c limit 200000"  # in 3.2 MB
+    handles = [server.ok("query_database", {"uri": mysql.uri, "sql": prices})["structuredContent"]["handleId"] for _ in range(2)]
+    pa.parquet.write_table(numbers(400_000).select(["id"]), tmp_path / "ids.parquet", compression="none", use_dictionary=False, row_group_size=100_000)
+    assert server.ok("scan_object_storage", {"uri": str(tmp_path / "ids.parquet")})["structuredContent"]["rowCount"] == 400_000
+    assert "Unknown or expired" in server.refused("export_handle_jsonld", {"handleId": handles[0]})
+
+
+def test_the_first_rows_of_sqlite_are_no_more_than_fit(start, tmp_path):
+    """Its driver has a batch in memory before anybody can count it. It is as large as the result may be, and no larger, whatever the rows are."""
+    db = tmp_path / "wide.db"
+    with sqlite3.connect(db) as connection:
+        connection.execute("create table t (i integer)")
+    count, wide = "with recursive n(i) as (select 0 union all select i + 1 from n limit 40000)", "hex(zeroblob(10000))"  # 800 MB
+    for sql, more in ((f"{count} select i, case when i < 1100 then null else {wide} end as body from n", {}),  # a type that is settled late, so the question is asked twice
+                      (f"{count} insert into t select i from n returning i, {wide} as body", {"maxRows": 10})):
+        server = start("--max-result-bytes", 20_000_000)
+        done = server.ok("query_database", {"uri": f"sqlite:///{db}", "sql": sql, **more})
+        assert done["structuredContent"]["truncated"] is True and [column["arrowType"] for column in done["structuredContent"]["columns"]] == ["int64", "string"]
+        with open(f"/proc/{server.process.pid}/status") as status:
+            peak = next(int(line.split()[1]) for line in status if line.startswith("VmHWM"))
+        assert peak < 600_000, sql  # kB, of which a build with sanitizers takes most
+
+
+def test_a_look_at_a_few_rows_drops_no_handle(start, tmp_path):
+    """What handles may hold is theirs, also while somebody looks at files that would not fit beside them."""
+    server = start("--max-result-bytes", 10_000_000, "--max-held-bytes", 40_000_000)
+    (tmp_path / "large").mkdir()
+    for n in range(4):
+        pa.parquet.write_table(numbers(380_000), tmp_path / "large" / f"{n}.parquet")  # 9 MB once it is read
+    held = [server.ok("scan_object_storage", {"uri": str(tmp_path / "large" / f"{n}.parquet")})["structuredContent"]["handleId"] for n in range(3)]
+    assert server.ok("scan_object_storage", {"uri": str(tmp_path / "large"), "maxRows": 10})["structuredContent"]["rowCount"] == 10
+
+    # Nor does it matter that files take much more memory than they say: these are small, and 8 MB each once they are read.
+    (tmp_path / "small").mkdir()
+    zeros = pa.table({"n": pa.array([0] * 1_000_000, pa.int64())})
+    for n in range(16):
+        with pa.ipc.new_file(tmp_path / "small" / f"{n}.arrow", zeros.schema, options=pa.ipc.IpcWriteOptions(compression="zstd")) as writer:
+            writer.write_table(zeros)
+    for _ in range(4):
+        assert server.ok("scan_object_storage", {"uri": str(tmp_path / "small"), "format": "ipc", "filter": {"n": 1}})["structuredContent"]["rowCount"] == 0
+    for handle in held:
+        assert server.ok("export_handle_jsonld", {"handleId": handle, "maxRows": 1})
+
+
+def test_scans_that_do_not_fit_side_by_side_take_turns(start, tmp_path):
+    """Whether a scan works does not depend on what else is asked for at that moment."""
+    table = pa.table({"n": pa.array(range(1_500_000), pa.int64())})  # 12 MB in one record batch, and there is memory for two of them
+    with pa.ipc.new_file(tmp_path / "one.arrow", table.schema) as writer:
+        writer.write_table(table)
+    server = start("--max-result-bytes", 14_000_000, "--max-held-bytes", 14_000_000)
+    calls = [server.post("tools/call", {"name": "scan_object_storage", "arguments": {"uri": str(tmp_path / "one.arrow"), "previewRows": 0}}) for _ in range(16)]
+    got = answers_to(server, calls)
+    assert [text_of(result) for result in got.values() if result.get("isError")] == []
+    assert {result["structuredContent"]["rowCount"] for result in got.values()} == {table.num_rows}
+
+
+def test_a_result_that_ends_for_want_of_memory(start, warehouse):
+    """It has fewer bytes than it may have, so the answer does not say that it was cut at that limit."""
+    source = warehouse(1)
+    # One batch, and 12 MB when this server has made it decimal128. A copy of 10 MB does not fit beside that.
+    prices = pa.table({"price": pa.array(range(750_000), pa.int32()).cast(pa.decimal64(18, 0))})
+    source.schema, source.do_get = prices.schema, lambda context, ticket: flight.RecordBatchStream(prices)
+    server = start("--max-result-bytes", 10_000_000, "--max-held-bytes", 10_000_000)
+    found = server.ok("query_database", {"uri": f"flightsql://127.0.0.1:{source.port}", "sql": "select price"})
+    assert found["structuredContent"]["truncated"] is True and "the memory of this server is full" in text_of(found) and "limit" not in text_of(found)
+
+
+def test_descriptors_are_left_for_everything_else(start):
+    """A handle in shared memory keeps a descriptor. Without any left, no driver can be loaded and no file opened."""
+    server = start("--inline-threshold", 0, descriptors=128)
+    offer = {EXT: {"version": "1.0.0", "transports": ["shm-memfd"]}}
+    made = [server.ok("query_database", {"uri": "sqlite://", "sql": f"select {n} as n"}, meta=offer) for n in range(150)]
+    assert fetch(made[-1]["_meta"][EXT]).to_pylist() == [{"n": 149}]
+    assert "Unknown or expired" in server.refused("export_handle_jsonld", {"handleId": made[0]["structuredContent"]["handleId"]})
+
+
+def test_claims_wait_for_descriptors(start):
+    """When there are none, a claim is taken up as soon as there is one. Until then the server does not try again and again without a pause."""
+    server = start("--inline-threshold", 0, descriptors=128)
+    offer = {EXT: {"version": "1.0.0", "transports": ["shm-memfd"]}}
+    envelopes = [server.ok("query_database", {"uri": "sqlite://", "sql": f"select {n} as n"}, meta=offer)["_meta"][EXT] for n in range(64)]
+    with contextlib.ExitStack() as idle:  # these connect, and say nothing
+        for _ in range(60):
+            idle.enter_context(socket.socket(socket.AF_UNIX)).connect(envelopes[0]["transport"]["udsAncillaryPath"])
+        until(lambda: len(os.listdir(f"/proc/{server.process.pid}/fd")) == 128)
+
+        def computed() -> float:  # for how many seconds the server has done so
+            with open(f"/proc/{server.process.pid}/stat") as stat:
+                return sum(map(int, stat.read().rsplit(")", 1)[1].split()[11:13])) / os.sysconf("SC_CLK_TCK")
+
+        before = computed()
+        time.sleep(1)
+        assert computed() - before < 0.5
+    assert fetch(envelopes[-1]).to_pylist() == [{"n": 63}]
+
+
+def test_the_server_takes_the_descriptors_it_may_have():
+    """The limit that a login sets is a low one, which every process may raise for itself. Half of the descriptors are for handles."""
+    limits = lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (256, 4096))  # noqa: E731
+    with subprocess.Popen([str(BINARY)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, preexec_fn=limits) as process:
+        process.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
+        process.stdin.flush()
+        assert process.stdout.readline() == b'{"jsonrpc":"2.0","id":1,"result":{}}\n'
+        assert resource.prlimit(process.pid, resource.RLIMIT_NOFILE) == (4096, 4096)
+
+
+def test_a_call_that_is_cancelled_before_its_turn_does_not_run(server, tmp_path, gate):
+    """Nobody waits for it any more, and nobody would learn that it has changed something."""
+    db = tmp_path / "queue.db"
+    server.ok("query_database", {"uri": f"sqlite:///{db}", "sql": "create table t (a)"})
+    held = gate()
+    for _ in range(8):  # as many as run at a time
+        server.post("tools/call", held.query)
+        assert held.waiting.acquire(timeout=60)
+    insert = server.post("tools/call", {"name": "query_database", "arguments": {"uri": f"sqlite:///{db}", "sql": "insert into t values (1)"}})
+    server.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": insert}})
+    held.open.set()
+    answered = {server.read()["id"] for _ in range(8)}
+    assert insert not in answered and server.close() == 0  # which waits for every call there is
+    with sqlite3.connect(db) as connection:
+        assert connection.execute("select count(*) from t").fetchall() == [(0,)]
+
+
+def test_a_call_keeps_the_handle_it_names(server):
+    """A call may wait for its turn. What happens to its handle after it was sent does not matter to it."""
+    handle = server.ok("query_database", {"uri": "sqlite://", "sql": "select 7 as n"})["structuredContent"]["handleId"]
+    slow = "with recursive n(i) as (select 0 union all select i + 1 from n limit 1000000) select count(*) as c from n"
+    calls = [server.post("tools/call", {"name": "query_database", "arguments": {"uri": "sqlite://", "sql": slow}}) for _ in range(8)]
+    export = server.post("tools/call", {"name": "export_handle_jsonld", "arguments": {"handleId": handle}})
+    release = server.post("io.github.josaum/arrow/release", {"handleIds": [handle]})
+    got = answers_to(server, [*calls, export, release])
+    assert got[release]["released"] == 1 and '{"n":7}' in text_of(got[export])
+    assert "Unknown or expired" in server.refused("export_handle_jsonld", {"handleId": handle})
+
+
+def test_a_table_that_is_being_fetched_is_not_dropped_for_a_scan(start, tmp_path):
+    """Its memory is in use until the client has the rows. To drop the handle would give nothing back, and it would go before others that can."""
+    megabytes = lambda count: pa.table({"x": pa.array([b"x" * (1 << 20)] * count)})  # noqa: E731
+    for name, table, rows in (("held", megabytes(32), 1), ("whole", megabytes(60), 60)):
+        with pa.ipc.new_file(tmp_path / f"{name}.arrow", table.schema) as writer:
+            writer.write_table(table.combine_chunks(), max_chunksize=rows)
+    server = start("--max-result-bytes", 40 << 20, "--max-held-bytes", 75 << 20)
+    fetched, other = (server.ok("scan_object_storage", {"uri": str(tmp_path / "held.arrow")})["structuredContent"] for _ in range(2))
+    reader = flight.connect(fetched["flightLocation"]).do_get(flight.Ticket(fetched["handleId"].encode()))
+    assert reader.read_chunk().data.num_rows == 1  # and then the client pauses
+    assert server.ok("scan_object_storage", {"uri": str(tmp_path / "whole.arrow"), "maxRows": 1, "previewRows": 0})  # takes more than is free
+    assert "Unknown or expired" in server.error("io.github.josaum/arrow/extendLease", {"handleId": other["handleId"]})["message"]
+    assert server.result("io.github.josaum/arrow/extendLease", {"handleId": fetched["handleId"]}) and reader.read_all().num_rows == 31
+
+
+def test_a_client_that_has_stopped_fetching(start, tmp_path):
+    """The rows wait for it for as long as a lease lasts. After that they go when their memory is needed, and it is told so."""
+    megabytes = lambda count: pa.table({"x": pa.array([b"x" * (1 << 20)] * count)})  # noqa: E731
+    for name, table, rows in (("held", megabytes(32), 1), ("whole", megabytes(60), 60)):
+        with pa.ipc.new_file(tmp_path / f"{name}.arrow", table.schema) as writer:
+            writer.write_table(table.combine_chunks(), max_chunksize=rows)
+    server = start("--max-result-bytes", 40 << 20, "--max-held-bytes", 40 << 20, "--lease-seconds", 1)
+    held = server.ok("scan_object_storage", {"uri": str(tmp_path / "held.arrow")})["structuredContent"]
+    # A client whose window does not grow: otherwise gRPC may have all the rows before anything is asked of them.
+    slow = flight.connect(held["flightLocation"], generic_options=[("grpc.http2.bdp_probe", 0), ("grpc.http2.lookahead_bytes", 1 << 16)])
+    reader = slow.do_get(flight.Ticket(held["handleId"].encode()))
+    assert reader.read_chunk().data.num_rows == 1
+    whole = {"uri": str(tmp_path / "whole.arrow"), "maxRows": 1, "previewRows": 0}
+    assert "more memory than the server allows" in server.refused("scan_object_storage", whole)  # it may still be on its way
+    until(lambda: not server.tool("scan_object_storage", whole).get("isError"), pause=0.2)
+    with pytest.raises(flight.FlightUnavailableError, match="their memory was needed"):
+        reader.read_all()
+
+
+def test_a_driver_that_prints(start, tmp_path):
+    """Drivers are other people's code, and stdout belongs to the protocol. What they print goes to stderr."""
+    library = next(iter(BINARY.parent.glob("libnoisy_driver.*")), None)
+    if library is None:
+        pytest.skip("cpp/build has no libnoisy_driver: it is built with the server")
+    (tmp_path / "noisy.toml").write_text(f'manifest_version = 1\nname = "noisy"\nversion = "1.0.0"\n\n[Driver]\nentrypoint = "NoisyDriverInit"\nshared = "{library}"\n')
+    server = start(env={"ADBC_DRIVER_PATH": str(tmp_path)})
+    assert "this driver only prints" in server.refused("query_database", {"uri": "noisy://x", "sql": "select 1"})  # the first line there is
+    assert server.result("ping", modern=False) == {} and "hello, stdout" in server.stderr()
+
+
+def test_a_client_that_reads_slowly(start):
+    """The pipe to it is full most of the time, and may have been set not to wait. Every line arrives whole all the same."""
+    reading, writing = os.pipe()
+    os.set_blocking(writing, False)
+    server = start(stdout=writing)
+    os.close(writing)
+    for _ in range(200):
+        server.post("tools/list")
+    server.process.stdin.close()
+    with os.fdopen(reading, "rb") as lines:
+        assert [json.loads(line)["id"] for line in lines] == list(range(1, 201))
+    assert server.process.wait(20) == 0
+
+
+def stuck(reading: int):
+    """Whether answers have filled the pipe that ends at `reading`: what waits in it does not grow any more."""
+    seen = []
+
+    def full() -> bool:
+        seen.append(struct.unpack("i", fcntl.ioctl(reading, termios.FIONREAD, b"\0" * 4))[0])
+        return seen[-1] > 32_000 and seen[-20:] == [seen[-1]] * 20
+
+    return full
+
+
+@pytest.mark.parametrize("ending", ["a signal", "the end of the input"])
+def test_a_client_that_has_stopped_reading(start, ending):
+    """An answer is stuck in the pipe, and with it the thread that reads the input. The server hears all the same that it is to leave."""
+    reading, writing = os.pipe()
+    server = start("--drain-seconds", 1, stdout=writing)
+    os.close(writing)
+    for _ in range(40):
+        server.post("tools/list")
+    until(stuck(reading))
+    if ending == "a signal":
+        server.process.terminate()
+    else:
+        server.process.stdin.close()
+    assert server.process.wait(20) == 0
+    os.close(reading)
+
+
+def test_nothing_begins_after_a_signal(start, tmp_path):
+    """The server may have read a request and not come to it yet. Who sends a signal does not expect that to be carried out."""
+    db = tmp_path / "late.db"
+    with sqlite3.connect(db) as connection:
+        connection.execute("create table t (a)")
+    reading, writing = os.pipe()
+    server = start(stdout=writing)
+    os.close(writing)
+    insert = {"name": "query_database", "arguments": {"uri": f"sqlite:///{db}", "sql": "insert into t values (1)"}}
+    server.send("\n".join(json.dumps({"jsonrpc": "2.0", "id": n, "method": "tools/list" if n < 40 else "tools/call", "params": insert if n >= 40 else {}}) for n in range(45)))
+    until(stuck(reading))
+    server.process.terminate()
+    assert server.process.wait(20) == 0 and "still running" not in server.stderr()  # nothing was
+    with sqlite3.connect(db) as connection:
+        assert connection.execute("select count(*) from t").fetchall() == [(0,)]
+    os.close(reading)
+
+
+def test_many_claims_at_one_moment(start):
+    """They wait until the server has time for them, which here it has only when all of them have come."""
+    server = start("--inline-threshold", 0)
+    transport = server.ok("query_database", {"uri": "sqlite://", "sql": "select 1 as n"}, meta={EXT: {"version": "1.0.0", "transports": ["shm-memfd"]}})["_meta"][EXT]["transport"]
+    token = bytes.fromhex(transport["transferToken"])
+    waiting = []
+    server.process.send_signal(signal.SIGSTOP)
+    try:
+        for _ in range(100):  # all of them connect before any of them says what it wants
+            waiting.append(socket.socket(socket.AF_UNIX))
+            waiting[-1].settimeout(30)
+            waiting[-1].connect(transport["udsAncillaryPath"])
+    finally:
+        server.process.send_signal(signal.SIGCONT)
+    answers = []
+    for claim in waiting:
+        claim.sendall(token)
+    for claim in waiting:
+        data, descriptors, _, _ = socket.recv_fds(claim, 1, 1)
+        answers.append((data, len(descriptors)))
+        for descriptor in descriptors:
+            os.close(descriptor)
+        claim.close()
+    assert answers == [(b"\0", 1)] * 100
+
+
+def test_a_lost_partition_ends_the_query(server, warehouse):
+    """The other partitions are not read to their end first: nobody is going to use them."""
+    source = warehouse(4)
+    released = threading.Event()
+    whole = source.do_get
+
+    def do_get(context, ticket):
+        if ticket.ticket == b"part-0":
+            until(lambda: len(source.fetched) >= 1)
+            raise flight.FlightServerError("this partition was lost")
+        first = pa.record_batch({"part": pa.array([1], pa.int32()), "i": pa.array([1], pa.int64())})
+
+        def slowly():
+            source.fetched.append(ticket)
+            yield first
+            released.wait(60)
+            yield first
+
+        return flight.GeneratorStream(source.schema, slowly())
+
+    source.do_get = do_get
+    try:
+        assert "this partition was lost" in server.refused("query_database", {"uri": f"flightsql://127.0.0.1:{source.port}", "sql": "select 1"}, timeout=30)
+    finally:
+        released.set()
+        source.do_get = whole
+
+
+def cancel(server, *calls):
+    for call in calls:
+        server.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": call}})
+    assert server.result("ping", modern=False) == {}  # by now they have been heard
+
+
+class Door(Relay):
+    """A relay that keeps every message with `text` in it, until it is opened."""
+
+    def __init__(self, port, text: bytes = b"\0 never"):
+        self.text, self.shut, self.opened, self.kept, self.gone = text, threading.Event(), threading.Event(), 0, 0
+        super().__init__(port)
+
+    def pump(self, one, other):
+        try:
+            while data := one.recv(1 << 16):
+                if self.text in data and not self.opened.is_set():
+                    self.kept += 1
+                    self.shut.set()
+                    self.opened.wait()
+                other.sendall(data)
+            self.gone += 1
+            other.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+@pytest.fixture
+def door():
+    """Puts doors in front of services on this machine: gives one, and the URI that leads through it."""
+    made = []
+
+    def make(uri: str, **options):
+        port = uri.partition("127.0.0.1:")[2].partition("/")[0]
+        made.append(Door(int(port), **options))
+        return made[-1], uri.replace(f"127.0.0.1:{port}/", f"127.0.0.1:{made[-1].port}/")
+
+    yield make
+    for each in made:
+        each.opened.set()
+        each.door.close()
+
+
+def sleeping(database, name: str) -> int:
+    """How many statements of this name are asleep in PostgreSQL."""
+    return database.run(f"select count(*) from pg_stat_activity where query like '%pg_sleep(600)%as {name}%' and state = 'active' and pid <> pg_backend_pid()")[0][0]
+
+
+def test_a_database_that_hangs_keeps_no_other_call_from_being_stopped(server, postgresql, door):  # noqa: F811
+    """When a database does not answer, users press stop. It does not answer that either, and calls to others are told to stop all the same."""
+    way, through = door(postgresql.uri)
+    asleep = lambda uri, name: server.post("tools/call", {"name": "query_database", "arguments": {"uri": uri, "sql": f"select pg_sleep(600) as {name}"}})  # noqa: E731
+    hanging = [asleep(through, "hanging") for _ in range(6)]
+    until(lambda: sleeping(postgresql, "hanging") == 6)
+    way.text = b""  # which every message has in it
+    cancel(server, *hanging)
+    other = asleep(postgresql.uri, "healthy")
+    until(lambda: sleeping(postgresql, "healthy") == 1)
+    cancel(server, other)
+    until(lambda: sleeping(postgresql, "healthy") == 0)
+    assert way.shut.is_set() and sleeping(postgresql, "hanging") == 6
+    way.opened.set()
+    until(lambda: sleeping(postgresql, "hanging") == 0)
+
+
+def test_a_cancellation_that_comes_between_two_messages(server, postgresql, door):  # noqa: F811
+    """A database that waits for its driver's next message does nothing that could be stopped, and forgets that it was asked to. So it is asked again."""
+    postgresql.run("drop table if exists unheard")
+    postgresql.run("create table unheard (a int)")
+    way, through = door(postgresql.uri, text=b"as unheard")
+    sql = "with slow as (select pg_sleep(600) as unheard) insert into unheard select 1 from slow"
+    call = server.post("tools/call", {"name": "query_database", "arguments": {"uri": through, "sql": sql}})
+    assert way.shut.wait(30)  # the statement is on its way
+    gone = way.gone
+    cancel(server, call)
+    until(lambda: way.gone > gone)  # the database has heard it, on a connection of its own
+    way.opened.set()
+    assert server.close(timeout=25) == 0 and server.stderr() == ""  # it waits for the call, which ends
+    assert postgresql.run("select count(*) from unheard") == [(0,)] and sleeping(postgresql, "unheard") == 0
+
+
+def test_a_cancelled_query_is_not_read_on(server, tmp_path):
+    """SQLite's driver cannot be interrupted. But the server can stop to ask it for more rows, and then the file is free."""
+    db = tmp_path / "read.db"
+    with sqlite3.connect(db) as connection:
+        connection.execute("create table t (a)")
+        connection.execute("insert into t values (null)")
+
+    def in_use() -> bool:
+        with contextlib.closing(sqlite3.connect(db, timeout=0, isolation_level=None)) as other:
+            try:
+                other.execute("begin exclusive")
+            except sqlite3.OperationalError:
+                return True
+        return False
+
+    endless = "with recursive n(i) as (select 0 union all select i + 1 from n) select a from t, n"
+    call = server.post("tools/call", {"name": "query_database", "arguments": {"uri": f"sqlite:///{db}", "sql": endless, "maxRows": 10**12}})
+    until(in_use)
+    cancel(server, call)
+    until(lambda: not in_use(), seconds=10)
+
+
+def test_what_becomes_of_a_cancelled_load(server, postgresql, producer):  # noqa: F811
+    """Nobody is sent an answer, so it is in the error output. One transaction is undone. What went over several connections stays."""
+    for connections, became in ((1, "the transaction was rolled back: nothing was written"), (3, "3 connections were writing without a transaction")):
+        postgresql.run("drop table if exists stopped")
+        arguments = {"handleId": HANDED, "uri": postgresql.uri, "table": "stopped", "parallelConnections": connections}
+        load = server.post("tools/call", {"name": "ingest_arrow_handle", "arguments": arguments}, meta=producer(numbers(1000)).meta)
+        until(lambda: postgresql.run("select count(*) from pg_stat_activity where query like 'COPY%stopped%' and state = 'active' and pid <> pg_backend_pid()") == [(connections,)])
+        cancel(server, load)
+        until(lambda: f"a load into table stopped was cancelled: The call was cancelled ({became}" in server.stderr())
+    server.silent()
+
+
+def overhear(monkeypatch, folder: str, heard):
+    """Has `heard` called with the first and the last byte of every request for a file of this folder, before the S3 service answers it."""
+    from moto.moto_server.werkzeug_app import DomainDispatcherApplication
+
+    answer = DomainDispatcherApplication.__call__
+
+    def call(app, environ, start_response):
+        if environ["PATH_INFO"].startswith(f"/lake/{folder}/"):
+            heard(*map(int, environ["HTTP_RANGE"].removeprefix("bytes=").split("-")))
+        return answer(app, environ, start_response)
+
+    monkeypatch.setattr(DomainDispatcherApplication, "__call__", call)
+
+
+def apart(rows: int, *names: str) -> pa.Table:
+    """Columns with so much between them that a store is asked for each by itself."""
+    noise = [os.urandom(200) for _ in range(rows)]
+    return pa.table({name: values for n, wanted in enumerate(names) for name, values in ((wanted, range(rows)), (f"noise {n}", noise))})
+
+
+def test_a_store_that_does_not_answer(server, tmp_path, s3, monkeypatch):
+    """Its requests take every thread there is for them. A file on this machine is read all the same. Once the scan is cancelled, no other rows are asked for."""
+    for n in range(40):
+        pa.parquet.write_table(apart(500, *"abcd"), f"lake/mute/{n:02}.parquet", filesystem=s3.files, row_group_size=100)
+    hold(server, numbers(3), tmp_path / "here.arrow")
+    asked, waiting, answers = [], threading.Semaphore(0), threading.Event()
+
+    def heard(first, last):
+        if last - first < 10_000:  # rows. The end of a file, which says what is in it, is asked for in larger pieces
+            asked.append(first)
+            waiting.release()
+            answers.wait(60)
+
+    overhear(monkeypatch, "mute", heard)
+    scan = server.post("tools/call", {"name": "scan_object_storage", "arguments": {"uri": s3("mute"), "columns": [*"abcd"]}})
+    try:
+        for _ in range(64):
+            assert waiting.acquire(timeout=30)
+        here = server.ok("scan_object_storage", {"uri": str(tmp_path / "here.arrow")}, timeout=20)
+        assert here["structuredContent"]["rowCount"] == 3
+        cancel(server, scan)
+        sent = len(asked)
+    finally:
+        answers.set()
+    server.silent()
+    assert server.close() == 0 and len(asked) == sent
+
+
+def test_a_scan_that_has_its_rows_asks_for_no_more(server, s3, monkeypatch):
+    """What was to be read ahead is not wanted any more. It would take memory from others, and a store is paid by the request."""
+    for n in range(3):
+        pa.parquet.write_table(apart(10_000, *"ab"), f"lake/ahead/{n}.parquet", filesystem=s3.files, row_group_size=100)
+    pa.parquet.write_table(numbers(3), "lake/after.parquet", filesystem=s3.files)
+    asked = []
+    overhear(monkeypatch, "ahead", lambda first, last: asked.append(first))
+    assert server.ok("scan_object_storage", {"uri": s3("ahead"), "columns": ["a", "b"], "maxRows": 10})["structuredContent"]["rowCount"] == 10
+    sent = len(asked)
+    assert server.ok("scan_object_storage", {"uri": s3("after.parquet")})  # Arrow lets this one begin when no request is on its way any more
+    assert len(asked) - sent <= 64  # those that were on their way: there are that many threads, and 600 pieces of the two columns
+
+
+def test_scans_of_a_store_that_does_not_answer(server, tmp_path, azure, door):
+    """Arrow reads some of a store with the threads that it has for files on this machine. A few scans do not take them all."""
+    (tmp_path / "here.csv").write_text("n\n1\n")
+    for n in range(20):
+        with azure.files.open_output_stream(f"lake/mute/{n:02}.csv") as file:
+            file.write(b"n\n" + b"1000000\n" * (200_000 if n else 1))  # the first file says what columns there are, and all of it is read for that
+    way, through = door(azure("mute"), text=b"bytes=1048576-")  # the second block of each of the others
+    scans = [server.post("tools/call", {"name": "scan_object_storage", "arguments": {"uri": through, "format": "csv"}}) for _ in range(4)]
+    until(lambda: way.kept >= 64)
+    assert server.ok("scan_object_storage", {"uri": str(tmp_path / "here.csv")}, timeout=20)["structuredContent"]["rowCount"] == 1
+    cancel(server, *scans)
+
+
+def test_a_scan_that_hangs_does_not_keep_its_turn(start, tmp_path, s3, monkeypatch):
+    """A scan that needs all the memory waits for the others, and they for it. Nobody waits for one whose store has stopped answering."""
+    table = pa.table({"n": pa.array(range(1_500_000), pa.int64())})  # 12 MB in one record batch, which is more than there is room for beside its copy
+    for path, files in ((str(tmp_path / "large.arrow"), None), ("lake/turns/large.arrow", s3.files)):
+        with pa.output_stream(path) if files is None else files.open_output_stream(path) as file, pa.ipc.new_file(file, table.schema) as writer:
+            writer.write_table(table)
+    asked, stuck, answers = [], threading.Event(), threading.Event()
+
+    def heard(first, last):
+        asked.append(first)
+        if hang_at is not None and len(asked) > hang_at:
+            stuck.set()
+            answers.wait(120)
+
+    hang_at = None
+    overhear(monkeypatch, "turns", heard)
+    server, stored = start("--max-result-bytes", 10_000_000, "--max-held-bytes", 10_000_000), {"uri": s3("turns"), "format": "ipc"}
+    assert "more memory than the server allows" in server.refused("scan_object_storage", stored)
+    hang_at = len(asked) + len(asked) // 2  # it was tried twice, and the second time alone
+    scan = server.post("tools/call", {"name": "scan_object_storage", "arguments": stored})
+    try:
+        assert stuck.wait(30)
+        assert hold(server, numbers(3), tmp_path / "small.arrow")
+        assert "more memory than the server allows" in server.refused("scan_object_storage", {"uri": str(tmp_path / "large.arrow")})
+    finally:
+        answers.set()
+    assert answers_to(server, [scan])[scan]["isError"]
+
+
+def test_a_server_that_gets_no_more_threads(start):
+    """A limit on processes is one on threads. The server does with those it has: it runs calls, hears of signals, and leaves in good order."""
+    if os.geteuid() == 0:
+        pytest.skip("the system does not limit the threads of root")
+    idle, busy = start(), start()
+    for server in (idle, busy):
+        assert server.result("ping", modern=False) == {}
+        resource.prlimit(server.process.pid, resource.RLIMIT_NPROC, (0, 0))
+    assert idle.close() == 0
+    endless = "with recursive n(i) as (select 0 union all select i + 1 from n) select count(*) as c from n"
+    for _ in range(2):
+        busy.post("tools/call", {"name": "query_database", "arguments": {"uri": "sqlite://", "sql": endless}})
+    assert busy.result("ping", modern=False, timeout=20) == {}
+    busy.process.terminate()
+    assert busy.process.wait(20) in (0, 1) and "2 calls were still running when the signal to stop came" in busy.stderr()
+
+
+def test_a_write_waits_for_a_reader(server, tmp_path):
+    """SQLite locks the whole file. Calls run side by side, so they have to wait for each other for a moment."""
+    db = tmp_path / "busy.db"
+    with sqlite3.connect(db) as connection:
+        connection.execute("create table t (a)")
+        connection.execute("insert into t values (1)")
+    reader = sqlite3.connect(db, isolation_level=None)
+    reader.execute("begin")
+    reader.execute("select * from t").fetchall()  # the lock of a reader is held from here on
+    writes = [server.post("tools/call", {"name": "query_database", "arguments": {"uri": f"sqlite:///{db}", "sql": "insert into t values (2)"}})]
+    server.silent(0.3)
+    reader.execute("rollback")
+    assert not answers_to(server, writes)[writes[0]].get("isError")
+    assert reader.execute("select count(*) from t").fetchall() == [(2,)]
+    reader.close()

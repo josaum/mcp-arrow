@@ -13,7 +13,7 @@
  */
 import {
   Bool, DataType, Dictionary, Field, Float64, Int32, IntervalUnit, RecordBatchStreamWriter,
-  Schema, Struct, Table, Utf8, Utf8View, makeData, RecordBatch, tableFromIPC, vectorFromArray,
+  Schema, Struct, Table, UnionMode, Utf8, Utf8View, Vector, makeData, RecordBatch, tableFromIPC, vectorFromArray,
 } from 'apache-arrow';
 import { CompressedStreamWriter, type Compression } from './compression';
 
@@ -196,14 +196,88 @@ function plainValue(v: any): unknown {
   return typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, plainValue(x)])) : plainValue(v);
 }
 
-/** Types whose values need more than the value itself to read correctly. */
+/** What turns values of a type into JSON form. Some need more than the value itself to read correctly, at any depth. */
 function plainFor(type: DataType): (v: any) => unknown {
   if (DataType.isDecimal(type)) return (v) => (v === null ? null : decimalText(v, type.scale));
   if (DataType.isTimestamp(type)) return (v) => (v === null ? null : Math.floor(v));
   if (DataType.isInterval(type) && type.unit === IntervalUnit.MONTH_DAY_NANO) { // [months, days, nanoseconds]
     return (v) => (v === null ? null : [v[0], v[1], plainValue((BigInt(v[3]) << 32n) | BigInt(v[2] >>> 0))]);
   }
+  if (DataType.isDictionary(type)) return plainFor(type.dictionary);
+  if (DataType.isList(type) || DataType.isLargeList(type) || DataType.isFixedSizeList(type)) {
+    const item = plainFor(type.children[0].type);
+    return (v) => (v === null ? null : Array.from(v, (x) => item(x)));
+  }
+  if (DataType.isStruct(type)) {
+    const fields = type.children.map((f) => plainFor(f.type));
+    return (v) => (v === null ? null : Object.fromEntries(Array.from(v as Iterable<[string, unknown]>, ([name, x], i) => [name, fields[i](x)])));
+  }
+  if (DataType.isMap(type)) { // an object, with keys as text
+    const [key, value] = type.children[0].type.children.map((f) => plainFor(f.type));
+    const text = keyText(type.children[0].type.children[0].type);
+    return (v) => (v === null ? null : Object.fromEntries(Array.from(v as Iterable<[unknown, unknown]>, ([k, x]) => [text(key(k)), value(x)])));
+  }
   return plainValue;
+}
+
+/** The text of a map's key, as the Python client writes it: there, True and 1.0 are what a boolean and a whole float are called. */
+function keyText(type: DataType): (key: unknown) => string {
+  if (DataType.isBool(type)) return (key) => (key ? 'True' : 'False');
+  if (!DataType.isFloat(type)) return String;
+  return (key) => {
+    if (typeof key !== 'number') return 'None'; // what is not a number has no place in JSON, and is null in both
+    const [digits, power] = key.toExponential().split('e'); // as few digits as tell it from its neighbours
+    const exponent = Number(power);
+    if (exponent < -4 || exponent >= 16) return `${digits}e${exponent < 0 ? '-' : '+'}${String(Math.abs(exponent)).padStart(2, '0')}`;
+    return Object.is(key, -0) ? '-0.0' : Number.isInteger(key) ? `${key}.0` : String(key);
+  };
+}
+
+/** Whether a type has a union somewhere in it. */
+function hasUnion(type: DataType): boolean {
+  return DataType.isUnion(type) || (type.children ?? []).some((field) => hasUnion(field.type));
+}
+
+/**
+ * The values of a column in JSON form. A value of a union does not say which of its types it has, and a decimal or a
+ * timestamp cannot be read without that. So what has a union in it is read by the places of its values.
+ */
+function cellsOf(vector: Vector, type: DataType, spend: (text: number) => void): unknown[] {
+  if (!hasUnion(type)) {
+    const plain = plainFor(type);
+    return Array.from(vector, (v) => {
+      spend(v?.length ?? 0);
+      return plain(v);
+    });
+  }
+  const out: unknown[] = [];
+  for (const data of vector.data) {
+    if (data.length === 0) continue; // and its children may be nothing that can be read
+    const children = data.children.map((child, k) => cellsOf(new Vector([child]), type.children[k].type, spend));
+    const offsets = data.valueOffsets as ArrayLike<number | bigint>;
+    for (let i = 0; i < data.length; i++) {
+      if (DataType.isUnion(type)) {
+        const of = children[type.typeIdToChildIndex[data.typeIds[i]]];
+        out.push(of[type.mode === UnionMode.Dense ? Number(offsets[i]) : i]);
+      } else if (!data.getValid(i)) {
+        out.push(null);
+      } else if (DataType.isStruct(type)) {
+        out.push(Object.fromEntries(type.children.map((field, k) => [field.name, children[k][i]])));
+      } else if (DataType.isFixedSizeList(type)) {
+        out.push(children[0].slice(i * type.listSize, (i + 1) * type.listSize));
+      } else { // a list or a map: its items are among those of all rows
+        const items = children[0].slice(Number(offsets[i]), Number(offsets[i + 1]));
+        if (!DataType.isMap(type)) {
+          out.push(items);
+          continue;
+        }
+        const [key, value] = type.children[0].type.children;
+        const text = keyText(key.type);
+        out.push(Object.fromEntries((items as Record<string, unknown>[]).map((entry) => [text(entry[key.name]), entry[value.name]])));
+      }
+    }
+  }
+  return out;
 }
 
 /** A decimal's exact text. Arrow hands it over as little-endian 32-bit words, in two's complement. */
@@ -225,14 +299,11 @@ export function rowsFromTable(table: Table): Row[] {
   if (table.numRows * (table.numCols + 1) > MAX_CELLS) throw new Error('This table is too large to turn into rows');
   const names = table.schema.fields.map((f) => f.name);
   let text = 0;
-  const columns = names.map((_, i) => {
-    const plain = plainFor(table.schema.fields[i].type);
-    return Array.from(table.getChildAt(i)!, (v) => {
-      text += v?.length ?? 0;
-      if (text > MAX_TEXT) throw new Error('This table is too large to turn into rows'); // views may overlap
-      return plain(v);
-    });
-  });
+  const spend = (length: number) => {
+    text += length;
+    if (text > MAX_TEXT) throw new Error('This table is too large to turn into rows'); // views may overlap
+  };
+  const columns = names.map((_, i) => cellsOf(table.getChildAt(i)!, table.schema.fields[i].type, spend));
   return Array.from({ length: table.numRows }, (_, r) => {
     const row: Row = {};
     for (let c = 0; c < names.length; c++) row[names[c]] = columns[c][r];

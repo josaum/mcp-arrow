@@ -105,14 +105,14 @@ Socket paths, tokens and tickets appear only in the envelope, so they stay out o
 The extension id is `io.github.josaum/arrow`. A client states what it can receive in two places:
 
 - On each `tools/call`, in `params._meta["io.github.josaum/arrow"]`. This always works, including on stateless HTTP.
-- In `capabilities.extensions["io.github.josaum/arrow"]`, for discovery. The Python server also uses it to answer calls that carry no offer.
+- In `capabilities.extensions["io.github.josaum/arrow"]`, for discovery. The Python and the C++ server also use it to answer calls that carry no offer.
 
 ```json
 { "version": "1.0.0", "transports": ["shm-memfd", "shm-posix", "flight-uds", "flight-grpc"],
   "compression": ["zstd", "lz4_frame", "none"], "inlineThresholdBytes": 32768, "hostId": "9f82c1a0b3d4e5f6" }
 ```
 
-The server picks, per result, the first transport on its own list that the client accepts. Results under `inlineThresholdBytes` (the larger of the two sides' values) go inline. `hostId` is a hash of the machine's name, boot and user; when the two sides differ, the server uses only `flight-grpc`, or sends rows if it has no such endpoint.
+The server picks, per result, the first transport on its own list that the client accepts. Results under `inlineThresholdBytes` (the larger of the two sides' values) go inline. A server may send their envelope as well, for any transport that the client accepts, so that the handle can be passed to another server; a client that cannot fetch them still has the rows. `hostId` is a hash of the machine's name, boot and user; when the two sides differ, the server uses only `flight-grpc`, or sends rows if it has no such endpoint.
 
 ### Transports
 
@@ -127,7 +127,7 @@ Flight tickets are signed by the server (HMAC-SHA256) and are good for as long a
 
 ### Leases
 
-A handle lives for `defaultLeaseTtlMs` (two minutes unless configured). Two requests manage it:
+A handle lives for `defaultLeaseTtlMs`: two minutes unless configured, and three on the C++ server. Two requests manage it:
 
 | Method | Params | Result |
 |---|---|---|
@@ -161,7 +161,7 @@ Limits to know:
 - On macOS a hostile producer can still crash a reader of `shm-posix`, because that memory can only be mapped. Use it with servers you trust.
 - A Flight stream is checked batch by batch; one compressed batch is bounded only by the gRPC message size.
 - Handles are bearer references: any client of a server that knows a handle id can use it. Ids have 80 random bits.
-- After a kill signal, `shm-memfd` leaves nothing behind. `shm-posix` leaves a name in `/dev/shm`, which the next `DataPlane` of the same user removes on Linux.
+- After a kill signal, the memory of `shm-memfd` is free again, and the directory of its socket (`mcpa-…`) stays in `$XDG_RUNTIME_DIR` or the temporary directory. `shm-posix` leaves a name in `/dev/shm`, which the next `DataPlane` of the same user removes on Linux.
 
 ## Measured
 
@@ -185,8 +185,9 @@ Shared memory pays one copy at call time, to place the table in the shared pages
 | Python on Windows | No | No | Produce and fetch (TCP) |
 | Node on Linux | No | Produce and fetch | Fetch |
 | Node elsewhere | No | No | Fetch |
+| C++ server on Linux ([`cpp/`](../cpp/README.md)) | Produce and fetch | No | Produce and fetch |
 
-Node cannot receive file descriptors, and has no Flight server in this project. The Python rows are tested on each platform by the build workflow; Node is tested on Linux only.
+Node cannot receive file descriptors, and has no Flight server in this project. The Python rows are tested on each platform by the build workflow; Node and the C++ server are tested on Linux only.
 
 ## Notes on the design
 
@@ -197,5 +198,5 @@ Where this differs from the design notes it started from:
 - **Release is a request**, not a notification, so the client learns what was freed. Both MCP SDKs' extension APIs carry requests.
 - **Error code.** `-32040` is in the range MCP reserves for itself, so an expired handle is `-32602` with a reason.
 - **Digest.** SHA-256 only.
-- **Alignment.** Buffers are 8-byte aligned, which is what Arrow's file writer provides. Its 64-byte option aligns message bodies, not each buffer.
+- **Alignment.** Buffers are 8-byte aligned, which is what Arrow's file writer provides. Its 64-byte option pads the head of each message, and aligns neither the bodies nor the buffers in them.
 - **No `resource_link`** in results: clients would try to read it as an MCP resource.

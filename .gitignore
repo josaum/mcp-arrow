@@ -2,9 +2,11 @@ node_modules
 dist
 *.arrows
 .env*
+.venv
 python/build
 python/**/*.egg-info
 __pycache__
 .pytest_cache
 .vitest
 python/wheels
+cpp/build*

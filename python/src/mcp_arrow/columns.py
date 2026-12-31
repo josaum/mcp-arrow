@@ -17,6 +17,7 @@ from mcp_types import CallToolResult, TextContent
 
 from .bridge import COLUMNS_META, Call, ColumnBridge, bridge_for
 from .codec import RowsAt, rows_from_table, table_from_rows, to_table
+from .envelope import EXT
 
 ColumnKind = Literal["number", "string", "boolean"]
 
@@ -146,5 +147,7 @@ def _table_in(result: CallToolResult, key: str | None) -> pa.Table | None:
     except ValueError:  # nested or uneven rows: let Arrow work out the types as best it can
         try:
             return pa.Table.from_pylist(rows)
-        except (pa.ArrowException, TypeError, AttributeError) as error:
+        except (pa.ArrowException, AttributeError, OverflowError, TypeError, ValueError) as error:
+            if EXT in (result.meta or {}):
+                return None  # the table is behind the envelope, with the types it has. JSON may have written one column in two ways
             raise ValueError("These rows cannot become a table") from error

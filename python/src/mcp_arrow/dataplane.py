@@ -43,7 +43,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import Annotations, CallToolResult, RequestParams, Result, TextContent
 
 from . import _core
-from .codec import portable, to_table
+from .codec import byte_size, portable, to_table
 from .columns import columns_out
 from .envelope import (
     EXT, EXTEND_LEASE, FLIGHT_GRPC, FLIGHT_UDS, HANDLE_RE, INPUTS_META, LOOPBACK, RELEASE, SHM_MEMFD, SHM_POSIX, VERSION,
@@ -245,7 +245,7 @@ class DataPlane(Extension):
                 table = table.slice(0, inline_limit)
             return columns_out(ctx, table, key=key, text=text or "", rest=extra)
         kind = entry.kind
-        size = where.get("lengthBytes") or (table.nbytes if table is not None else None)
+        size = where.get("lengthBytes") or (byte_size(table) if table is not None else None)
         if entry.table is not None:
             stats = {"numRows": entry.table.num_rows, "numBatches": len(entry.table.to_batches()), "totalBytes": size}
         with self._wake:
@@ -374,7 +374,7 @@ class DataPlane(Extension):
             return []
         if table is not None:
             theirs = offer.get("inlineThresholdBytes")
-            if table.nbytes < max(self.inline_threshold, theirs if isinstance(theirs, int) else 0):
+            if byte_size(table) < max(self.inline_threshold, theirs if isinstance(theirs, int) else 0):
                 return []
         same_machine = offer.get("hostId") in (None, self.host_id)
         return [
@@ -449,8 +449,13 @@ class DataPlane(Extension):
 
     def _runtime_directory(self) -> str:
         if self._directory is None:
-            base = os.environ.get("XDG_RUNTIME_DIR")
-            self._directory = tempfile.mkdtemp(prefix="mcpa-", dir=base if base and os.access(base, os.W_OK) else None)  # mode 0700
+            # The path of a Unix socket is short: 104 bytes at most on macOS, and a few more on Linux. A place that
+            # leaves no room for the name of a socket is passed over, as a temporary directory deep in a tree can be.
+            def fits(base: str | None) -> bool:
+                return bool(base) and os.access(base, os.W_OK) and len(os.fsencode(os.path.join(base, "mcpa-12345678", "flight.sock"))) < 104
+
+            bases = (os.environ.get("XDG_RUNTIME_DIR"), tempfile.gettempdir(), "/tmp")
+            self._directory = tempfile.mkdtemp(prefix="mcpa-", dir=next(filter(fits, bases), None))  # mode 0700
         return self._directory
 
     # ------------------------------------------------------------ memfd: descriptors over a Unix socket

@@ -138,7 +138,7 @@ def _flight_batches(endpoint: Mapping[str, Any], policy: FetchPolicy, budget: li
                 for chunk in reader:
                     if chunk.data is None:
                         continue
-                    budget[0] -= chunk.data.nbytes
+                    budget[0] -= chunk.data.get_total_buffer_size()  # nbytes ends the process at a union without rows (Arrow 27)
                     if budget[0] < 0:
                         raise ValueError("The stream is larger than this program accepts")
                     chunk.data.validate(full=True)  # the bytes come from another program
@@ -187,5 +187,5 @@ def fetch(envelope: Any, policy: FetchPolicy = FetchPolicy()) -> pa.Table:
         schema = envelope["format"].get("schemaIpcBase64")
         if not schema:
             raise ValueError("The stream was empty and carried no schema")
-        return pa.ipc.read_schema(pa.py_buffer(base64.b64decode(schema))).empty_table()
+        return pa.Table.from_batches([], pa.ipc.read_schema(pa.py_buffer(base64.b64decode(schema))))  # empty_table() cannot make every type
     return pa.Table.from_batches(batches)
