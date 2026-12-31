@@ -104,7 +104,20 @@
 #define ARROW_MCP_SERVER_VERSION "0.0.0"
 #endif
 
+#if defined(ARROW_MCP_COVERAGE)
+extern "C" void __gcov_dump(void);  // NOLINT: the name that GCC gives it
+#endif
+
 namespace mcp::hyperplane {
+
+/// Ends the process without destroying anything. A build that counts which lines ran writes its counts first: it would
+/// do that on the ordinary way out only.
+[[noreturn]] inline void LeaveAtOnce(int code) {
+#if defined(ARROW_MCP_COVERAGE)
+  __gcov_dump();
+#endif
+  std::_Exit(code);
+}
 
 using namespace mcp::jsonld_arrow;  // NOLINT: the JSON writer and the JSON-LD layouts
 using mcp::adbc::Lower;
@@ -4762,7 +4775,7 @@ int Run(const Config& config) {
   constexpr auto kLook = std::chrono::milliseconds(100);  // from one look at the above to the next
   const auto leave_now = [&](int code) {
     if (!flight->socket.empty()) ::unlink(flight->socket.c_str());  // Flight does this itself when it is shut down
-    std::_Exit(code);
+    LeaveAtOnce(code);
   };
   size_t running = calls.Wait(std::chrono::milliseconds(0));
   while (running > 0 && time_left() && !signalled) running = calls.Wait(kLook);
@@ -4800,7 +4813,7 @@ int Run(const Config& config) {
   } catch (const std::system_error&) {
     leave_now(code);
   }
-  if (gone.wait_for(std::chrono::milliseconds(500)) != std::future_status::ready) std::_Exit(code);
+  if (gone.wait_for(std::chrono::milliseconds(500)) != std::future_status::ready) LeaveAtOnce(code);
   store->Clear();
   // A scan that failed, or that was cut, may have left reads and decoding behind in Arrow's threads. On the ordinary way
   // out those would meet what they use while it is destroyed.
@@ -4813,7 +4826,7 @@ int Run(const Config& config) {
     return code;
   }
 #endif
-  std::_Exit(code);
+  LeaveAtOnce(code);
 }
 
 }  // namespace mcp::hyperplane

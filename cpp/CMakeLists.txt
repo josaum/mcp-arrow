@@ -18,6 +18,8 @@ endif()
 
 option(ARROW_MCP_NATIVE "Tune for this machine's CPU. The binary may then not run on another." OFF)
 option(ARROW_MCP_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(ARROW_MCP_COVERAGE "Count which lines the tests run, for gcov" OFF)
+option(ARROW_MCP_WERROR "Treat compiler warnings as errors" OFF)
 
 # Arrow 27 is the first release with Azure and Google Cloud Storage as modules of their own (S3 since 26).
 # The server loads those at run time, the first time a URI needs one, so none of them is linked here.
@@ -58,6 +60,17 @@ endif()
 if(ARROW_MCP_SANITIZE)
   target_compile_options(arrow_mcp_options INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
   target_link_options(arrow_mcp_options INTERFACE -fsanitize=address,undefined)
+endif()
+if(ARROW_MCP_COVERAGE)
+  # Optimized a little, so that the tests take as long as they do elsewhere. A process that is killed writes no counts.
+  # The counts are updated atomically: the server has many threads, and two that count one line at a time would
+  # otherwise lose counts, or leave one that is below zero and that no report can be made of.
+  target_compile_options(arrow_mcp_options INTERFACE --coverage -fprofile-update=atomic -Og -g)
+  target_compile_definitions(arrow_mcp_options INTERFACE ARROW_MCP_COVERAGE)
+  target_link_options(arrow_mcp_options INTERFACE --coverage)
+endif()
+if(ARROW_MCP_WERROR)
+  target_compile_options(arrow_mcp_options INTERFACE -Werror)
 endif()
 
 add_executable(arrow_mcp_server src/arrow_mcp_server.cpp)

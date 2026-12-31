@@ -123,6 +123,18 @@ void TestLayouts() {
   EXPECT_NORMALIZED(Json(arrow::utf8_view(), R"(["skip", "alpha", null])")->Slice(1), Json(utf8(), R"(["alpha", null])"));
   EXPECT_NORMALIZED(MUST(arrow::RunEndEncodedArray::Make(5, Json(int32(), "[2, 3, 5]"), Json(utf8(), R"(["a", null, "c"])")))->Slice(1, 3), Json(utf8(), R"(["a", null, "c"])"));
 
+  // Run ends can be counted in 16, 32 or 64 bits.
+  for (const auto& ends : {arrow::int16(), arrow::int32(), int64()}) {
+    const auto runs = MUST(arrow::RunEndEncodedArray::Make(5, Json(ends, "[2, 3, 5]"), Json(utf8(), R"(["a", null, "c"])")));
+    EXPECT_NORMALIZED(runs, Json(utf8(), R"(["a", "a", null, "c", "c"])"));
+    EXPECT_NORMALIZED(runs->Slice(2, 2), Json(utf8(), R"([null, "c"])"));
+  }
+  // What is no list view is not made a list of.
+  CHECK(mcp::adbc::SafeListViewToList(*Json(arrow::list(int32()), "[[1]]")).status().IsTypeError());
+  // DuckDB reads runs of plain values, and not runs inside other values, nor runs of what it misreads.
+  CHECK(mcp::adbc::DuckDbReads(*arrow::run_end_encoded(int32(), utf8())) && !mcp::adbc::DuckDbReads(*arrow::list(arrow::run_end_encoded(int32(), utf8()))));
+  CHECK(!mcp::adbc::DuckDbReads(*arrow::run_end_encoded(int32(), arrow::dictionary(int32(), utf8()))));
+
   // Inside other types, at any depth, with the parents' nulls kept.
   const auto nested_type = arrow::struct_({arrow::field("w", arrow::utf8_view()), arrow::field("l", arrow::list_view(arrow::int16())),
                                            arrow::field("d", arrow::list(arrow::dictionary(int32(), utf8())))});
@@ -504,6 +516,9 @@ void TestConversions() {
     const auto made = MUST(mcp::adbc::detail::ConvertTo(Json(arrow::utf8(), ("[" + std::string(text) + "]").c_str()), uuid, arrow::default_memory_pool()));
     CHECK(static_cast<const arrow::FixedSizeBinaryArray&>(*static_cast<const arrow::ExtensionArray&>(*made).storage()).GetView(0) == std::string_view("\x6b\xa7\xb8\x10\x9d\xad\x11\xd1\x80\xb4\x00\xc0\x4f\xd4\x30\xc8", 16));
   }
+  // A text that is missing among others is a UUID that is missing.
+  const auto some = MUST(mcp::adbc::detail::ConvertTo(Json(arrow::utf8(), R"([null, "6ba7b810-9dad-11d1-80b4-00c04fd430c8", null])"), uuid, arrow::default_memory_pool()));
+  CHECK(some->ValidateFull().ok() && some->null_count() == 2 && some->IsValid(1) && some->type()->Equals(*uuid));
   CHECK(becomes(arrow::utf8(), "\"6ba7b810-9dad-11d1-80b4\"", uuid) == "no" && becomes(arrow::utf8(), "\"6ba7b810-9dad-11d1-80b4-00c04fd430cx\"", uuid) == "no");
 
   // Digits of a second that a column does not keep.

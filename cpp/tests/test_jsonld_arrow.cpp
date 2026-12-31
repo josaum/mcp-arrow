@@ -183,6 +183,10 @@ void TestBudget() {
   CHECK(WriteJsonRow(*row, 0, {"id", "bomb"}, in_row, bounded).IsCapacityError() && in_row.size() < 1100);
   bounded.max_list_items = 16;
   CHECK_EQ(Json(*bomb, 0, bounded), R"("[1099511627776 items]")");
+  // A map says how many entries it has when they are too many to write, as a list does.
+  bounded.max_list_items = 2;
+  const auto maps = Array(arrow::map(arrow::utf8(), arrow::int8()), R"([[["a", 1], ["b", 2], ["c", 3]], [["a", 1], ["b", 2]]])");
+  CHECK_EQ(Json(*maps, 0, bounded) + " " + Json(*maps, 1, bounded), R"("{3 entries}" {"a":1,"b":2})");
   DecodeOptions document;
   document.max_bytes = 5000;
   CHECK(DecodeFramedEntities(*row->schema(), {row}, document).status().IsCapacityError());
@@ -365,6 +369,9 @@ void TestCanonicalJson() {
   CHECK_EQ(CanonicalJson(R"({"\u20ac":1,"\r":2,"\ufb33":3,"1":4,"\ud83d\ude00":5,"\u0080":6,"\u00f6":7})").ValueOrDie(),
            "{\"\\r\":2,\"1\":4,\"\xc2\x80\":6,\"\xc3\xb6\":7,\"\xe2\x82\xac\":1,\"\xf0\x9f\x98\x80\":5,\"\xef\xac\xb3\":3}");
   CHECK(!CanonicalJson("{not json").ok());
+  // Whole numbers beyond what a signed one holds, and numbers below zero with and without a fraction.
+  CHECK_EQ(CanonicalJson("[18446744073709551615, 9223372036854775808, -1.5, -2e-9, -123456789012, 1.5e300]").ValueOrDie(),
+           "[18446744073709552000,9223372036854776000,-1.5,-2e-9,-123456789012,1.5e+300]");
   // The parser holds no integer beyond 64 bits. That is said, and not that this is no JSON.
   CHECK(CanonicalJson("[18446744073709551616]").status().message().find("beyond 64 bits") != std::string::npos);
   CHECK(VerifyContext(R"({"a": 1e999})").status().message().find("too large for a double") != std::string::npos);
@@ -586,6 +593,16 @@ void TestFramedEntities() {
   CHECK(!DecodeFramedEntities(*with({"jsonld:context", "jsonld:context_sha256"}, {R"({"@vocab":"https://evil.example/"})", context.sha256})).ok());
   CHECK(!DecodeFramedEntities(*with({"jsonld:context"}, {R"("https://evil.example/c.jsonld")"})).ok());
   CHECK(!DecodeFramedEntities(*with({"jsonld:subject_template"}, {"https://example.org/{nope}"})).ok());
+  // A reference is made of one value, and of one that has a text.
+  const auto referring = [](std::shared_ptr<arrow::DataType> type, const char* text) {
+    const auto schema = arrow::schema({arrow::field("boss", std::move(type))->WithMetadata(arrow::key_value_metadata({"jsonld:iri_template"}, {text}))});
+    return DecodeFramedEntities(*arrow::RecordBatch::MakeEmpty(schema).ValueOrDie()).status().message();
+  };
+  CHECK(referring(arrow::utf8(), "https://example.org/{dept}/{id}").find("must use exactly one variable") != std::string::npos);
+  CHECK(referring(arrow::utf8(), "https://example.org/users").find("must use exactly one variable") != std::string::npos);
+  CHECK(referring(arrow::struct_({arrow::field("a", arrow::int8())}), "https://example.org/{id}").find("has nothing to work on: struct<a: int8> has no text for an IRI") != std::string::npos);
+  CHECK(referring(arrow::list(arrow::list(arrow::utf8())), "https://example.org/{id}").find("has no text for an IRI") != std::string::npos);
+  CHECK_EQ(referring(arrow::run_end_encoded(arrow::int32(), arrow::utf8()), "https://example.org/{id}"), "");
   CHECK(!DecodeFramedEntities(*with({"jsonld:type"}, {"@json"})).ok());
   CHECK(!DecodeFramedEntities(*with({"jsonld:type"}, {"Sales Order"})).ok());  // which only a context can make an IRI of
   CHECK(DecodeFramedEntities(*with({"jsonld:type", "jsonld:context"}, {"Sales Order", R"({"@vocab":"urn:x:","Sales Order":"urn:x:order"})"})).ok());

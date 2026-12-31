@@ -328,10 +328,15 @@ def test_a_handle_held_by_another_server(start, tmp_path, kinds):
         assert "smaller than its description says" in refused(lambda e: e["transport"].update(lengthBytes=e["transport"]["lengthBytes"] + (1 << 20)))
         assert "Could not reach the producer" in refused(lambda e: e["transport"].update(udsAncillaryPath="/tmp/nothing.sock"))
         assert "not one this server can check" in refused(lambda e: e["integrity"].pop("footerDigestHex"))
+        for missing in ("udsAncillaryPath", "transferToken", "lengthBytes"):
+            assert "its shared-memory description is incomplete" in refused(lambda e: e["transport"].pop(missing)), missing
     else:
         assert "not allowed to reach" in refused(lambda e: e["transport"]["endpoints"][0].update(locations=["grpc+tcp://203.0.113.9:443"]))
         assert "not issued by this server" in refused(lambda e: e["transport"]["endpoints"][0].update(ticketBase64="aGRsXw=="))
         assert "not base64" in refused(lambda e: e["transport"]["endpoints"][0].update(ticketBase64="not base64 at all!"))
+        for missing in ("ticketBase64", "locations"):
+            assert "its Flight description is incomplete" in refused(lambda e: e["transport"]["endpoints"][0].pop(missing)), missing
+        assert "its Flight description has no endpoints" in refused(lambda e: e["transport"].update(endpoints=[]))
         # A table can come in parts, each with a ticket of its own. Every one of them is looked at like the first.
         twice = copy.deepcopy(envelope)
         twice["transport"]["endpoints"] *= 2

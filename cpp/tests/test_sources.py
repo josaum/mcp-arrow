@@ -649,6 +649,16 @@ def test_a_description_whose_column_is_left_out(server, tmp_path):
     assert "held without the JSON-LD description of the files" in text_of(part) and "uses 'id'" in text_of(part)
 
 
+def test_a_directory_says_more_than_a_file(server, tmp_path):
+    """Where a file has a column of the name that its directories give a value for, the directory counts: that is how such data is found."""
+    for year, written in ((2023, 1999), (2024, 2024)):
+        (tmp_path / f"year={year}").mkdir()
+        pa.parquet.write_table(pa.table({"year": pa.array([written], pa.int16()), "n": [year]}), tmp_path / f"year={year}" / "part.parquet")
+    found = fetch(server.ok("scan_object_storage", {"uri": str(tmp_path)}))
+    assert sorted(zip(found["year"].to_pylist(), found["n"].to_pylist())) == [(2023, 2023), (2024, 2024)]
+    assert fetch(server.ok("scan_object_storage", {"uri": str(tmp_path), "filter": {"year": 2023}}))["n"].to_pylist() == [2023]
+
+
 def test_a_partition_can_be_null(server, tmp_path):
     """A dataset as pyarrow writes it, with a null among the values of its directories, reads as pyarrow reads it."""
     table = pa.table({"amount": [1.5, 2.5, 3.5], "year": pa.array([2023, 2024, None], pa.int32())})

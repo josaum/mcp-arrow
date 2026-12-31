@@ -27,7 +27,7 @@ ctest --test-dir cpp/build                 # three unit tests. The others are un
 
 GCC 13 and Clang 18 both build it without warnings. C++26 is used where CMake lists it for the compiler, which takes a CMake newer than 3.28 and Clang 17 or GCC 14 at least; `-DCMAKE_CXX_STANDARD=23` keeps it off. `-DARROW_MCP_SANITIZE=ON` builds with AddressSanitizer and UBSan.
 
-Two more options are off by default. `-DARROW_MCP_NATIVE=ON` tunes the program for the CPU it is built on, and it may then not run on another. `-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON` turns on link-time optimization, and the build takes longer. Both work, and neither makes much of a difference: the heavy work is done in Arrow's libraries and the drivers, which these options do not reach.
+Four more options are off by default. `-DARROW_MCP_WERROR=ON` makes a compiler warning an error, as CI does. `-DARROW_MCP_COVERAGE=ON` counts the lines that run: after the tests, `gcovr --root cpp --object-directory cpp/build --filter cpp/src/ --filter cpp/include/` says which ones did not, and CI fails below 95%. `-DARROW_MCP_NATIVE=ON` tunes the program for the CPU it is built on, and it may then not run on another. `-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON` turns on link-time optimization, and the build takes longer. Both work, and neither makes much of a difference: the heavy work is done in Arrow's libraries and the drivers, which these options do not reach.
 
 ## Drivers and connections
 

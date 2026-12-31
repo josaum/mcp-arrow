@@ -873,6 +873,7 @@ def test_a_change_over_flight_sql(server, need):
             if self.broken:
                 raise flight.FlightServerError("UNIQUE constraint failed: t.i")
             part = int(ticket.ticket.decode()[-1])
+            self.fetched.append(part)
             return flight.RecordBatchStream(pa.table({"part": [part], "i": [part]}, schema=self.sent[part]))
 
     with Late(2) as source:
@@ -882,6 +883,12 @@ def test_a_change_over_flight_sql(server, need):
             for sql in (question, change):
                 done = ask(sql)
                 assert not done.get("isError") and '{"part":0,"i":0}\n{"part":1,"i":1}' in text_of(done), text_of(done)
+        # A change has been made by the time its rows come. Those that are not kept are read all the same: the statement is not stopped.
+        source.said, source.sent = loose, (loose, loose)
+        for sql, read in ((question, 1), (change, 2)):
+            source.fetched = []
+            cut = server.ok("query_database", {"uri": f"flightsql://127.0.0.1:{source.port}", "sql": sql, "maxRows": 1})["structuredContent"]
+            assert (cut["rowCount"], cut["truncated"]) == (1, True) and len(source.fetched) >= read, (sql, source.fetched)
         source.broken = True
         for sql, unsure in ((question, False), (change, True)):
             said = ask(sql)
