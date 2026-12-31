@@ -336,6 +336,8 @@ void TestTargets() {
   for (const char* memory : {"duckdb://", "duckdb://:memory:", "duckdb://:memory:x", "sqlite://", "sqlite://:memory:", "sqlite://file::memory:?cache=shared", "sqlite://x?mode=memory"}) CHECK(MUST(ResolveTarget(memory)).in_memory);
   for (const char* kept : {"duckdb:///x", "sqlite:///x", "postgresql://h", "profile://x"}) CHECK(!MUST(ResolveTarget(kept)).in_memory);
   CHECK(MUST(ResolveTarget("Profile://ware-house_1")).profile == "profile://ware-house_1");
+  using mcp::adbc::MajorVersion;
+  CHECK(MajorVersion("v1.5.6") == 1 && MajorVersion("v2.0.1") == 2 && MajorVersion("2.1.0-dev21") == 2 && MajorVersion("v10.0") == 10 && MajorVersion("") == -1 && MajorVersion("main") == -1);
   for (const char* wrong : {"", "x", "://x", "/lib/evil.so://x", "a b://x", "profile://", "profile://a.b", "profile://../x", "profile://a/b", "duckdb:///x?threads=2"}) CHECK(!ResolveTarget(wrong).ok());
 }
 

@@ -52,6 +52,8 @@ A tool call names its database by URI. The scheme picks the driver by name; noth
 
 `duckdb://` and `sqlite://` without a file are databases in memory. They last for one call.
 
+DuckDB has to be 2.0 or newer, and the tests run with 2.0.1, the latest release. Older drivers are refused: with them, a load that fails can leave a part of its rows in the table.
+
 A **profile** keeps the address and the secrets out of the conversation. It is a TOML file, `name.toml`, in `~/.config/adbc/profiles/` or a directory listed in `ADBC_PROFILE_PATH`:
 
 ```toml

@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -222,6 +223,14 @@ inline Dialect DialectOf(std::string_view name) {
   if (says("postgres")) return Dialect::kPostgres;
   if (says("mysql") || says("mariadb")) return Dialect::kMySql;
   return Dialect::kOther;
+}
+
+/// The first number of a version such as "v2.0.1", or -1 when there is none.
+inline int MajorVersion(std::string_view version) {
+  if (version.starts_with('v')) version.remove_prefix(1);
+  int major = -1;
+  std::from_chars(version.data(), version.data() + version.size(), major);
+  return major;
 }
 
 /// One error slot for a run of ADBC calls. Drivers allocate the message; this frees it.
@@ -584,6 +593,9 @@ class Database {
   std::string profile_;
 };
 
+/// With the drivers before this version a load into a table that is there is no transaction. One that fails leaves its rows.
+inline constexpr int kOldestDuckDb = 2;
+
 /// One connection. It keeps its database open for as long as it lives.
 class Connection {
  public:
@@ -602,8 +614,16 @@ class Connection {
     ARROW_RETURN_NOT_OK(problem.ToStatus(AdbcConnectionNew(&connection->connection_, problem.slot()), "Could not connect"));
     connection->live_ = true;
     ARROW_RETURN_NOT_OK(source.Told(problem, AdbcConnectionInit(&connection->connection_, source.get(), problem.slot()), "Could not connect to the database"));
-    // A profile names its own driver, so there the database is asked what it is.
-    if (!source.dialect_) source.dialect_ = DialectOf(source.driver_.empty() ? connection->VendorName() : source.driver_);
+    if (!source.dialect_) {
+      // A profile names its own driver, so there the database is asked what it is. Not every driver answers that.
+      Dialect dialect = DialectOf(source.driver_.empty() ? connection->VendorName() : source.driver_);
+      if (dialect == Dialect::kOther && !source.profile_.empty()) dialect = DialectOf(DriverOfProfile(TextOfProfile(source.profile_)));
+      const std::string version = dialect == Dialect::kDuckDb ? connection->TextOf("select version()") : std::string();
+      if (const int major = MajorVersion(version); major >= 0 && major < kOldestDuckDb) {
+        return arrow::Status::Invalid("The DuckDB driver on this machine is ", version, ", and this server needs ", kOldestDuckDb, ".0 or newer: `dbc install duckdb` gets the current one");
+      }
+      source.dialect_ = dialect;
+    }
     if (source.dialect_ == Dialect::kSqlite) connection->Execute("PRAGMA busy_timeout = 5000");  // two calls may want to write to one file
     return connection;
   }
