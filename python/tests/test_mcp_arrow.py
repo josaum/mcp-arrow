@@ -148,6 +148,12 @@ def test_no_leaks():
 
 def wide_table() -> pa.Table:
     when = dt.datetime(2026, 12, 31, 5, 8, 0, 123456)
+    prices = pa.array([decimal.Decimal("-0.05"), None, decimal.Decimal("99999.99")], pa.decimal128(7, 2))
+    moments = pa.array([-1, 1_700_000_000_000_001, None], pa.timestamp("us", "UTC"))
+    stay = pa.StructArray.from_arrays([prices, pa.array([[-1, None], [], None], pa.list_(pa.timestamp("us")))], ["price", "days"], mask=pa.array([False, False, True]))
+    # A value of a union does not say which of its types it has.
+    either = pa.UnionArray.from_dense(pa.array([0, 1, 0, 2], pa.int8()), pa.array([0, 1, 2, 0], pa.int32()), [prices, moments, pa.array([2**60])], ["price", "moment", "count"])
+    both = pa.UnionArray.from_sparse(pa.array([1, 0, 0], pa.int8()), [prices, moments], ["price", "moment"])
     return pa.table({
         "big": pa.array([2**60, None, -5]),
         "u64": pa.array([2**63, 1, None], pa.uint64()),
@@ -162,6 +168,22 @@ def wide_table() -> pa.Table:
         "point": pa.array([{"x": 1, "y": "é"}, None, {"x": None, "y": ""}]),
         "large": pa.array(["a", None, "b"], pa.large_string()),
         "category": pa.array(["x", None, "x"]).dictionary_encode(),
+        "prices": pa.ListArray.from_arrays(pa.array([0, 2, 2, 3], pa.int32()), prices),
+        "moments": pa.FixedSizeListArray.from_arrays(moments, 1),
+        "stay": stay,
+        "stays": pa.LargeListArray.from_arrays(pa.array([0, 1, 1, 3], pa.int64()), stay),
+        "by price": pa.MapArray.from_arrays(pa.array([0, 1, 1, 2], pa.int32()), prices.drop_null(), moments.slice(0, 2)),
+        "by flag": pa.array([[(True, 1), (False, 2)], None, []], pa.map_(pa.bool_(), pa.int64())),
+        "by size": pa.array([[(1.0, 1), (0.5, 2), (-0.0, 3)], [(1e16, 4), (123456789012345.0, 5), (1e-5, 6), (1e-4, 7)], [(math.inf, 8), (5e-324, 9), (1.7976931348623157e308, 10)]],
+                            pa.map_(pa.float64(), pa.int64())),
+        "by weight": pa.array([[(1.5, 1), (16777216.0, 2)], None, [(0.1, 3)]], pa.map_(pa.float32(), pa.int64())),
+        "either": either.slice(1),
+        "both": both,
+        "eithers": pa.ListArray.from_arrays(pa.array([0, 3, 3, 4], pa.int32()), either),
+        "in both": pa.StructArray.from_arrays([both, prices], ["value", "price"], mask=pa.array([False, True, False])),
+        "by either": pa.MapArray.from_arrays(pa.array([0, 2, 2, 3], pa.int32()), pa.array([0.5, 1.0, 2.0]), both),
+        "pairs": pa.FixedSizeListArray.from_arrays(pa.concat_arrays([both, both]), 2),
+        "coded": pa.StructArray.from_arrays([pa.DictionaryArray.from_arrays(pa.array([2, None, 0], pa.int8()), prices)], ["price"]),
         "nothing": pa.nulls(3),
     })
 
@@ -185,9 +207,9 @@ def test_typescript_reads_and_rewrites_every_message():
 @needs_node
 @pytest.mark.parametrize("compression", [None, "lz4"])
 def test_both_languages_make_the_same_rows(compression):
-    table = pa.concat_tables([wide_table(), wide_table().slice(1)])
-    frame = encode(result({}), table, RowsAt("result", "rows"), compression=compression)
-    assert typescript(frame)[0][0]["result"]["structuredContent"]["rows"] == rows_from_table(table)
+    for table in (pa.concat_tables([wide_table(), wide_table().slice(1)]), wide_table().slice(0, 0)):
+        frame = encode(result({}), table, RowsAt("result", "rows"), compression=compression)
+        assert typescript(frame)[0][0]["result"]["structuredContent"]["rows"] == rows_from_table(table)
 
 
 def test_takes_pandas_polars_and_duckdb():

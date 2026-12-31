@@ -53,6 +53,18 @@ def numbers(rows: int, width: int = 64) -> pa.Table:
     })
 
 
+def scanty(rows: int) -> pa.Table:
+    """Lists without items, of unions and of UUIDs, as a file or a stream gives them: without the buffers of the unions."""
+    unions = pa.UnionArray.from_dense(pa.array([], pa.int8()), pa.array([], pa.int32()), [pa.array([], pa.int64()), pa.array([], pa.string())])
+    offsets = pa.array([0] * (rows + 1), pa.int32())
+    events, ids = (pa.ListArray.from_arrays(offsets, items) for items in (unions, pa.array([], pa.uuid())))
+    table = pa.table({"id": pa.array(range(rows), pa.int64()), "events": events, "ids": ids})
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table)
+    return pa.ipc.open_stream(sink.getvalue()).read_all()
+
+
 def make_server(name: str = "data", **settings):
     plane = DataPlane(**settings)
     server = MCPServer(name, extensions=[plane])
@@ -74,6 +86,17 @@ def make_server(name: str = "data", **settings):
         made = plane.result(ctx, pa.table({"id": pa.array([1, 2**53 + 1], pa.int64())}))
         made.structured_content["rows"] = [{"id": 1}, {"id": str(2**53 + 1)}]
         return made
+
+    @server.tool()
+    async def digits(ctx: Context) -> CallToolResult:
+        """A double with all its digits written out is an integer to Python, and one that Arrow has no room for."""
+        made = plane.result(ctx, pa.table({"x": [1.5e20]}))
+        made.structured_content["rows"] = [{"x": 150_000_000_000_000_000_000}]
+        return made
+
+    @server.tool()
+    async def scant(rows: int, ctx: Context) -> CallToolResult:
+        return plane.result(ctx, scanty(rows))
 
     @server.tool()
     async def head(handle: str, rows: int, ctx: Context) -> CallToolResult:
@@ -214,11 +237,30 @@ async def test_a_result_with_a_handle_and_its_rows(kind):
         assert await empty.table() is None  # no rows, so no types either
         exact, lost = await arrow.call_tool(client, "large"), await arrow.call_tool(client, "large")
         assert (await exact.table()).to_pylist() == [{"id": 1}, {"id": 2**53 + 1}]
+        assert (await (await arrow.call_tool(client, "digits")).table()).to_pylist() == [{"x": 1.5e20}]
         assert await arrow.release(client, lost) == 1
         with pytest.raises(ValueError):  # these rows make no table, so there is none
             await lost.table()
         with pytest.raises(ValueError):
             await alone.table()
+
+
+@EACH
+@pytest.mark.parametrize("rows", [3, 0])
+async def test_a_table_can_have_next_to_nothing_in_it(kind, rows):
+    """A union without rows and a table without rows are measured and fetched like any others, whatever their types are."""
+    async with session(transports=[kind], inline_threshold=0, client_settings={"inline_threshold": 0}) as (plane, arrow, client):
+        made = await arrow.call_tool(client, "scant", {"rows": rows})
+        table = await made.table()
+        assert table.schema == scanty(rows).schema and table.to_pylist() == [{"id": i, "events": [], "ids": []} for i in range(rows)]
+
+
+async def test_a_few_rows_of_a_large_table_are_a_small_result():
+    """What counts is the size of the rows, not of the buffers that they are a part of."""
+    async with session() as (plane, arrow, client):
+        made = await arrow.call_tool(client, "make", {"rows": 5000})
+        few = await arrow.call_tool(client, "head", {"handle": made.handle, "rows": 10})
+        assert few.handle is None and len(few.result.structured_content["rows"]) == 10
 
 
 @EACH
@@ -493,6 +535,20 @@ async def test_no_room_in_shared_memory_falls_back(monkeypatch):
     async with session(transports=["shm-memfd", "shm-posix"]) as (plane, arrow, client):
         made = await arrow.call_tool(client, "make", {"rows": 5000})
         assert made.handle is None and (await made.table()).num_rows == 5000  # nothing left to try: rows
+
+
+@posix
+@pytest.mark.parametrize("kind", [k for k in KINDS if k in ("shm-memfd", "flight-uds")])
+async def test_a_temporary_directory_deep_in_a_tree(kind, tmp_path, monkeypatch):
+    """The path of a Unix socket is short. Where the temporary directory leaves no room for one, the sockets go to /tmp."""
+    deep = tmp_path / ("d" * 100)
+    deep.mkdir()
+    monkeypatch.setattr("tempfile.tempdir", str(deep))
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    async with session(transports=[kind]) as (plane, arrow, client):
+        made = await arrow.call_tool(client, "make", {"rows": 5000})
+        assert made.envelope is not None and (await made.table()).num_rows == 5000
+        assert os.path.dirname(plane._directory) == "/tmp"
 
 
 def test_closing_frees_everything():

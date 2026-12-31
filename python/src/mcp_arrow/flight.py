@@ -41,7 +41,7 @@ from pydantic_core import to_json
 
 from .bridge import ANY, COLUMNS_META, Call, ColumnBridge, Options
 from .channels import serve
-from .codec import Message, RowsAt, portable, table_from_rows
+from .codec import Message, RowsAt, byte_size, portable, table_from_rows
 from .transport import ArrowTransport
 
 SESSION = b"mcp"
@@ -356,7 +356,7 @@ class FlightServer(fl.FlightServerBase):
             self._kept[ticket] = (now + self._keep_seconds, table)
             while self._kept and (len(self._kept) > 64 or next(iter(self._kept.values()))[0] < now):
                 self._kept.popitem(last=False)
-        return fl.FlightInfo(table.schema, descriptor, [fl.FlightEndpoint(ticket, [])], table.num_rows, table.nbytes)
+        return fl.FlightInfo(table.schema, descriptor, [fl.FlightEndpoint(ticket, [])], table.num_rows, byte_size(table))
 
     def do_get(self, context: Any, ticket: fl.Ticket) -> Any:
         if ticket.ticket.startswith(b"kept:"):
@@ -383,7 +383,7 @@ class FlightServer(fl.FlightServerBase):
         schema, batches, size = reader.schema, [], 0
         for chunk in reader:
             if chunk.data is not None:
-                size += chunk.data.nbytes
+                size += chunk.data.get_total_buffer_size()  # nbytes ends the process at a union without rows (Arrow 27)
                 if size > self._settings.max_memory:
                     raise fl.FlightServerError("The table is too large")
                 batches.append(chunk.data)

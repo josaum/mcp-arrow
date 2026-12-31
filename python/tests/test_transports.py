@@ -18,6 +18,8 @@ import pyarrow.flight as fl
 import pytest
 import uvicorn
 from mcp import Client
+from mcp.server.mcpserver import Context, MCPServer
+from mcp_types import CallToolResult
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "python/examples"), str(ROOT / "python/tests")]
@@ -25,7 +27,7 @@ from demo import COLUMN_TOOLS, create_server, make_orders, orders_frame  # noqa:
 from everything import check_everything_in_mcp, create_everything  # noqa: E402
 from test_mcp_arrow import check_everything, needs_node, pair, result  # noqa: E402
 
-from mcp_arrow import ArrowMiddleware, ArrowTransport, arrow_http, call_tool_with_columns, rows_from_table  # noqa: E402
+from mcp_arrow import ArrowMiddleware, ArrowTransport, arrow_http, call_tool_with_columns, columns_in, columns_out, rows_from_table  # noqa: E402
 from mcp_arrow.codec import RowsAt, decode, encode, portable  # noqa: E402
 from mcp_arrow.flight import FlightServer, flight_channel  # noqa: E402
 
@@ -169,6 +171,24 @@ def test_plain_flight_client(flight):
     [tools] = flight.do_action(("tools/list", b""))
     assert len(json.loads(tools.body.to_pybytes())["tools"]) == 3
     assert len(flight.list_actions()) > 5
+
+
+def test_flight_takes_and_returns_unions_without_rows():
+    server = MCPServer("odd")
+
+    @server.tool()
+    async def same(rows: list[dict], ctx: Context) -> CallToolResult:
+        return columns_out(ctx, columns_in(ctx, "rows", rows, {}), key="rows")
+
+    nothing = pa.UnionArray.from_sparse(pa.array([], pa.int8()), [pa.array([], pa.int64()), pa.array([], pa.string())])
+    table = pa.table({"events": pa.ListArray.from_arrays(pa.array([0, 0, 0], pa.int32()), nothing)})
+    with FlightServer(server, column_tools=["same"]) as served, fl.connect(f"grpc://127.0.0.1:{served.port}") as client:
+        writer, reader = client.do_exchange(command("same"))
+        with writer:
+            writer.begin(table.schema)
+            writer.write_table(table)
+            writer.done_writing()
+            assert reader.read_all().to_pylist() == [{"events": []}] * 2
 
 
 def test_plain_flight_errors(flight):
