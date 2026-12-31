@@ -186,7 +186,7 @@ Shared memory pays one copy at call time, to place the table in the shared pages
 | Node on Linux | No | Produce and fetch | Fetch |
 | Node elsewhere | No | No | Fetch |
 
-Node cannot receive file descriptors, and has no Flight server in this project.
+Node cannot receive file descriptors, and has no Flight server in this project. The Python rows are tested on each platform by the build workflow; Node is tested on Linux only.
 
 ## Notes on the design
 
