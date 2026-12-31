@@ -3,11 +3,22 @@ on:
   push:
   workflow_dispatch:
 
+# Nothing here writes to the repository, and no step is handed a token that could.
+permissions:
+  contents: read
+
+# A newer push to a branch ends the run of the one before it. Every commit of main is tested to its end.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   typescript:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with: { persist-credentials: false }
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
       - uses: actions/setup-python@v5
@@ -25,8 +36,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: cpp-server, options: "" }
-          - { name: cpp-server-sanitizers, options: "-DARROW_MCP_SANITIZE=ON" }
+          # A compiler warning fails the build in all of them.
+          - { name: cpp-server, options: "-DARROW_MCP_WERROR=ON" }
+          - { name: cpp-server-sanitizers, options: "-DARROW_MCP_SANITIZE=ON -DARROW_MCP_WERROR=ON" }
+          # Counts the lines that the tests run, and fails when they are fewer than before.
+          - { name: cpp-server-coverage, options: "-DARROW_MCP_COVERAGE=ON -DARROW_MCP_WERROR=ON", coverage: true }
+          # Another compiler finds other mistakes. It builds and runs the unit tests; the server tests are the same program.
+          - { name: cpp-server-clang, options: "-DCMAKE_CXX_COMPILER=clang++-18 -DARROW_MCP_WERROR=ON", build_only: true }
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -35,6 +51,7 @@ jobs:
       UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
     steps:
       - uses: actions/checkout@v4
+        with: { persist-credentials: false }
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
       - uses: actions/setup-python@v5
@@ -52,8 +69,13 @@ jobs:
       - run: cmake --build cpp/build
       - run: ctest --test-dir cpp/build --output-on-failure
       - name: ADBC drivers
+        if: ${{ !matrix.build_only }}
         run: |
-          curl -LsSf https://dbc.columnar.tech/install.sh | DBC_INSTALL_DIR="$RUNNER_TEMP/dbc" DBC_NO_MODIFY_PATH=1 sh -s -- --version 0.3.1
+          # The installer is a script from the network, so it is run only if it is the one that was read. When it changes,
+          # read the new one and put its checksum here.
+          curl -LsSf https://dbc.columnar.tech/install.sh -o "$RUNNER_TEMP/dbc-install.sh"
+          echo "01f14d1fdd72bc1d9d4e1253f1938de61bcd2539710bf25abd30d16f1567dcf8  $RUNNER_TEMP/dbc-install.sh" | sha256sum --check
+          DBC_INSTALL_DIR="$RUNNER_TEMP/dbc" DBC_NO_MODIFY_PATH=1 sh "$RUNNER_TEMP/dbc-install.sh" --version 0.3.1
           mkdir -p "$ADBC_DRIVER_PATH"
           # Drivers change what they say and which types they take, and the tests look at both.
           for driver in sqlite=1.13.0 duckdb=2.0.1 postgresql=1.13.0 flightsql=1.13.2 mysql=0.9.0; do "$RUNNER_TEMP/dbc/dbc" install "$driver"; done
@@ -61,21 +83,40 @@ jobs:
           mkdir "$RUNNER_TEMP/older"
           ADBC_DRIVER_PATH="$RUNNER_TEMP/older" "$RUNNER_TEMP/dbc/dbc" install postgresql=1.12.0
       - run: pip install "./python[dev]" -r cpp/tests/requirements.txt
+        if: ${{ !matrix.build_only }}
       - run: npm install --global azurite@3.38.0
+        if: ${{ !matrix.build_only }}
       - run: sudo systemctl start mysql  # it comes with the runner, with this user and password
+        if: ${{ !matrix.build_only }}
       # The tests start the server as a process, and bring up PostgreSQL and the S3 and Azure emulators themselves.
       # Elsewhere they skip what is not installed. Here everything is, so a skip is a failure. A test that hangs ends the run
       # after five minutes, and the log says which one it was.
       - run: python -m pytest cpp/tests -o faulthandler_timeout=300 -o faulthandler_exit_on_timeout=true
+        if: ${{ !matrix.build_only }}
         env:
           ARROW_MCP_TESTS_NO_SKIPS: "1"
           ARROW_MCP_TEST_MYSQL: mysql://root:root@127.0.0.1:3306
       # This driver begins no transaction on a connection that has answered a question, and does not say so. What a load that
       # fails leaves behind shows whether the server has asked one there.
       - name: A load that fails, with an older driver
+        if: ${{ !matrix.build_only }}
         run: ADBC_DRIVER_PATH="$RUNNER_TEMP/older:$ADBC_DRIVER_PATH" python -m pytest cpp/tests/test_ingest.py -k nothing_behind
         env:
           ARROW_MCP_TESTS_NO_SKIPS: "1"
+      # The tests ran 97% of the lines when this was written. Below 95% something has been added without a test, or a test
+      # has stopped running. The report says which lines, file by file.
+      - name: Lines that the tests run
+        if: ${{ matrix.coverage }}
+        run: |
+          pip install gcovr==8.9
+          mkdir coverage
+          gcovr --root cpp --object-directory cpp/build --filter cpp/src/ --filter cpp/include/ --merge-mode-functions=merge-use-line-min \
+            --fail-under-line 95 --txt --html-details coverage/index.html | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ matrix.coverage && !cancelled() }}
+        with:
+          name: coverage
+          path: coverage
 
   wheels:
     strategy:
@@ -83,9 +124,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - run: pipx run cibuildwheel python --output-dir wheels
+        with: { persist-credentials: false }
+      - run: pipx run cibuildwheel==4.4.0 python --output-dir wheels
         env:
           CIBW_BUILD: "cp311-* cp312-* cp313-* cp314-*"
           CIBW_SKIP: "*-musllinux_* *-win32 *-manylinux_i686"
