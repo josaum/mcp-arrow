@@ -37,6 +37,7 @@ jobs:
           # pyarrow brings its own Arrow libraries, so they must not be copied into the wheel.
           CIBW_REPAIR_WHEEL_COMMAND_LINUX: auditwheel repair --exclude "libarrow*.so*" -w {dest_dir} {wheel}
           CIBW_REPAIR_WHEEL_COMMAND_MACOS: cp {wheel} {dest_dir}
+          CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: copy {wheel} {dest_dir}
           CIBW_TEST_EXTRAS: dev
           CIBW_TEST_COMMAND: python -m pytest {package}/tests -k "not typescript and not both_languages"
       - uses: actions/upload-artifact@v4
