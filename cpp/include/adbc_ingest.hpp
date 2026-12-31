@@ -190,9 +190,15 @@ class FlightOwningRecordBatchReader final : public arrow::RecordBatchReader {
   std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
 
   arrow::Status ReadNext(std::shared_ptr<arrow::RecordBatch>* out) override {
-    ARROW_ASSIGN_OR_RAISE(auto chunk, stream_->Next());
-    *out = std::move(chunk.data);
-    return arrow::Status::OK();
+    // A message may carry application metadata and no rows. That is not the end of the stream: the end is a
+    // message with neither. (Arrow's own ToTable stops at the first, and loses the rows after it.)
+    while (true) {
+      ARROW_ASSIGN_OR_RAISE(auto chunk, stream_->Next());
+      if (chunk.data != nullptr || chunk.app_metadata == nullptr) {
+        *out = std::move(chunk.data);
+        return arrow::Status::OK();
+      }
+    }
   }
 
  private:
@@ -426,6 +432,10 @@ class SharedCursor {
   SharedCursor(std::shared_ptr<arrow::RecordBatchReader> source, int64_t max_rows) : source_(std::move(source)), left_(max_rows) {}
 
   /// The next batch with rows in it, or null when there are no more, or when anything has failed.
+  ///
+  /// The source is read no further than it takes to know the answer. A batch that had to be cut shows that
+  /// there were more rows, and ends the reading there. Only when the rows asked for end exactly with a
+  /// batch is one more read made, to learn whether the source had more.
   arrow::Status Next(std::shared_ptr<arrow::RecordBatch>* out) {
     const std::lock_guard lock(mutex_);
     *out = nullptr;
@@ -445,7 +455,7 @@ class SharedCursor {
       } else {
         if (batch->num_rows() > left_) {
           batch = batch->Slice(0, left_);
-          truncated_ = true;
+          done_ = truncated_ = true;
         }
         left_ -= batch->num_rows();
         rows_ += batch->num_rows();

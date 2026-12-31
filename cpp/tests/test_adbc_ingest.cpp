@@ -180,6 +180,25 @@ void TestPlan() {
 }
 
 /// Several readers of one cursor get every row exactly once between them, and stop together.
+/// A reader over another one that counts how often it is read, and can fail where the other one ends.
+class FailsAfter final : public arrow::RecordBatchReader {
+ public:
+  explicit FailsAfter(std::shared_ptr<arrow::RecordBatchReader> inner, bool fail_at_end = true) : inner_(std::move(inner)), fail_at_end_(fail_at_end) {}
+  std::shared_ptr<arrow::Schema> schema() const override { return inner_->schema(); }
+  arrow::Status ReadNext(std::shared_ptr<arrow::RecordBatch>* out) override {
+    ++reads_;
+    ARROW_RETURN_NOT_OK(inner_->ReadNext(out));
+    if (*out == nullptr && fail_at_end_) return arrow::Status::IOError("the source broke after its last batch");
+    return arrow::Status::OK();
+  }
+  [[nodiscard]] int reads() const { return reads_; }
+
+ private:
+  std::shared_ptr<arrow::RecordBatchReader> inner_;
+  bool fail_at_end_;
+  int reads_ = 0;
+};
+
 void TestSharedCursor() {
   constexpr int kBatches = 400, kRowsEach = 50, kReaders = 8;
   for (const int64_t cap : {int64_t{kBatches} * kRowsEach + 10, int64_t{7777}}) {
@@ -223,6 +242,26 @@ void TestSharedCursor() {
   cursor->Fail(arrow::Status::IOError("a later one"));
   CHECK(cursor->Next(&batch).ok() && batch == nullptr);
   CHECK(cursor->error().message() == "the first reason" && cursor->rows() == 10);
+
+  // Once a batch had to be cut, the rows asked for are all there and the source is known to have more:
+  // it is not read again. What it would have said next, an error included, has nothing to do with the write.
+  {
+    const auto broken = std::make_shared<FailsAfter>(Numbers(1, 3));
+    mcp::adbc::SharedCursor cut(broken, 2);
+    CHECK(cut.Next(&batch).ok() && batch != nullptr && batch->num_rows() == 2);
+    CHECK(cut.Next(&batch).ok() && batch == nullptr);
+    CHECK(broken->reads() == 1 && cut.truncated() && cut.error().ok() && cut.rows() == 2);
+  }
+  // Where the rows asked for end exactly with a batch, one more read is what tells whether there were more.
+  {
+    const auto whole = std::make_shared<FailsAfter>(Numbers(2, 3), /*fail_at_end=*/false);
+    mcp::adbc::SharedCursor exact(whole, 3);
+    CHECK(exact.Next(&batch).ok() && batch != nullptr && batch->num_rows() == 3);
+    CHECK(exact.Next(&batch).ok() && batch == nullptr && exact.truncated() && whole->reads() == 2);
+    const auto ends = std::make_shared<FailsAfter>(Numbers(1, 3), /*fail_at_end=*/false);
+    mcp::adbc::SharedCursor all(ends, 3);
+    CHECK(all.Next(&batch).ok() && batch != nullptr && all.Next(&batch).ok() && batch == nullptr && !all.truncated());
+  }
 }
 
 void TestWhatIsTrusted() {

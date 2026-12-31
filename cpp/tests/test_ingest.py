@@ -351,6 +351,72 @@ class Careless(flight.FlightServerBase):
         return flight.GeneratorStream(self.batch.schema, iter([self.batch]))
 
 
+def flight_data(header: bytes = b"", body: bytes = b"", app_metadata: bytes = b"") -> bytes:
+    """One arrow.flight.protocol.FlightData message, encoded by hand: data_header is field 2, app_metadata 3, data_body 1000."""
+    def varint(number: int) -> bytes:
+        out = bytearray()
+        while number >= 0x80:
+            out.append(number & 0x7F | 0x80)
+            number >>= 7
+        return bytes(out + bytes([number]))
+
+    def field(number: int, value: bytes) -> bytes:
+        return varint(number << 3 | 2) + varint(len(value)) + value if value else b""
+
+    return field(2, header) + field(3, app_metadata) + field(1000, body)
+
+
+def test_a_flight_message_without_rows_is_not_the_end(server, tmp_path):
+    """A producer may send application metadata alone between batches. The rows after it are still rows."""
+    grpc = pytest.importorskip("grpc")
+    from concurrent import futures
+
+    table = pa.table({"id": pa.array(range(6), pa.int64()), "name": ["a", "b", "c", "d", "e", "f"]})
+    first, second = table.to_batches(max_chunksize=3)
+    schema = pa.ipc.read_message(table.schema.serialize())
+    messages = [flight_data(schema.metadata.to_pybytes())]
+    for batch in (first, None, second, None):  # None: a message that carries nothing but application metadata
+        if batch is None:
+            messages.append(flight_data(app_metadata=b"progress"))
+        else:
+            message = pa.ipc.read_message(batch.serialize())
+            messages.append(flight_data(message.metadata.to_pybytes(), message.body.to_pybytes()))
+
+    class Producer(grpc.GenericRpcHandler):
+        def service(self, details):
+            if details.method == "/arrow.flight.protocol.FlightService/DoGet":
+                return grpc.unary_stream_rpc_method_handler(lambda request, context: iter(messages))
+            return None
+
+    producer = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+    producer.add_generic_rpc_handlers((Producer(),))
+    port = producer.add_insecure_port("127.0.0.1:0")
+    producer.start()
+    try:
+        with flight.connect(f"grpc+tcp://127.0.0.1:{port}") as client:  # what Arrow's own client sees, message by message
+            reader, seen = client.do_get(flight.Ticket(b"x")), []
+            while True:
+                try:
+                    chunk = reader.read_chunk()
+                except StopIteration:
+                    break
+                seen.append(chunk.data.num_rows if chunk.data is not None else chunk.app_metadata.to_pybytes())
+            assert seen == [3, b"progress", 3, b"progress"]
+        handle = "hdl_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+        envelope = {
+            "version": "1.0.0", "handleId": handle, "format": {"container": "arrow_ipc", "ipcFraming": "stream"},
+            "lease": {"expiresAt": "2099-01-01T00:00:00.000Z", "releasePolicy": "explicit_or_ttl"},
+            "transport": {"kind": "flight", "endpoints": [{"ticketBase64": "eA==", "locations": [f"grpc+tcp://127.0.0.1:{port}"]}]},
+        }
+        db = tmp_path / "out.db"
+        done = server.ok("ingest_arrow_handle", {"handleId": handle, "uri": f"sqlite:///{db}", "table": "t"}, meta={INPUTS: {handle: envelope}})
+        assert done["structuredContent"]["rowsWritten"] == 6 and read(db, "select id, name from t order by id") == list(zip(range(6), "abcdef"))
+        exported = json.loads(text_of(server.ok("export_handle_jsonld", {"handleId": handle}, meta={INPUTS: {handle: envelope}})))
+        assert [node["id"] for node in exported["@graph"]] == list(range(6))
+    finally:
+        producer.stop(0)
+
+
 @pytest.mark.parametrize("make", [bad_text, bad_offsets])
 def test_rows_from_elsewhere_are_checked_before_they_are_used(server, tmp_path, make):
     """Another server's bytes are validated in full; what fails goes no further, and this server carries on."""

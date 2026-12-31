@@ -235,3 +235,93 @@ def test_an_export_is_for_reading(server, tmp_path):
     cut = server.ok("export_handle_jsonld", {"handleId": hold("quads.arrow", quads), "maxRows": 500})
     values = json.loads(text_of(cut))[0]["https://example.org/p"]
     assert len(text_of(cut)) <= 256 * 1024 and 100 < len(values) < 500 and "more did not fit" in cut["content"][1]["text"]
+
+
+def no_name_twice(text: str):
+    """Parses JSON, and fails if any object in it has the same name twice."""
+    def one(pairs):
+        names = [name for name, _ in pairs]
+        assert len(names) == len(set(names)), f"an object has a name twice: {names}"
+        return dict(pairs)
+
+    return json.loads(text, object_pairs_hook=one)
+
+
+def test_names_in_the_data_are_never_keywords(server, tmp_path):
+    """A column, a struct field or a map key that looks like a JSON-LD keyword is data. No reader takes it for
+    one: nothing in a row can name the row, give it a type, or send whoever reads the document to fetch a context."""
+    fetched = []
+
+    def loader(url, options=None):
+        fetched.append(url)
+        raise jsonld.JsonLdError("This test fetches nothing", "jsonld.LoadDocumentError", {"url": url}, code="loading document failed")
+
+    def hold(name: str, table: pa.Table) -> str:
+        with pa.ipc.new_file(tmp_path / name, table.schema) as writer:
+            writer.write_table(table)
+        return server.ok("scan_object_storage", {"uri": str(tmp_path / name)})["structuredContent"]["handleId"]
+
+    table = pa.table({
+        "details": pa.array([{"@context": "https://unapproved.example/context", "@id": "https://example.org/victim", "name": "Ada"}],
+                            pa.struct([("@context", pa.string()), ("@id", pa.string()), ("name", pa.string())])),
+        "tags": pa.array([[("@context", "https://unapproved.example/map"), ("@type", "https://example.org/Admin"), ("k", "v")]], pa.map_(pa.string(), pa.string())),
+        "deep": pa.array([[{"@graph": "x", "inner": {"@reverse": "y", "_@reverse": "z"}}]],
+                         pa.list_(pa.struct([("@graph", pa.string()), ("inner", pa.struct([("@reverse", pa.string()), ("_@reverse", pa.string())]))]))),
+        "@id": ["first"], "_@id": ["second"], "__@id": ["third"], "_plain": ["fourth"],
+    })
+    text = text_of(server.ok("export_handle_jsonld", {"handleId": hold("names.arrow", table)}))
+    document = no_name_twice(text)
+    assert document["@graph"] == [{
+        "details": {"_@context": "https://unapproved.example/context", "_@id": "https://example.org/victim", "name": "Ada"},
+        "tags": {"_@context": "https://unapproved.example/map", "_@type": "https://example.org/Admin", "k": "v"},
+        "deep": [{"_@graph": "x", "inner": {"_@reverse": "y", "__@reverse": "z"}}],
+        "_@id": "first", "__@id": "second", "___@id": "third", "_plain": "fourth",  # one more "_" each, so no two names become one
+    }]
+    found = set()
+    for quads in jsonld.to_rdf(document, {"documentLoader": loader}).values():
+        for quad in quads:
+            assert quad["subject"]["type"] == "blank node" and quad["predicate"]["value"].startswith("urn:mcp:arrow:column:"), quad
+            if quad["object"]["type"] == "literal":
+                found.add((quad["predicate"]["value"].removeprefix("urn:mcp:arrow:column:"), quad["object"]["value"]))
+    assert fetched == []
+    assert found == {("_@context", "https://unapproved.example/context"), ("_@id", "https://example.org/victim"), ("name", "Ada"), ("_@context", "https://unapproved.example/map"),
+                     ("_@type", "https://example.org/Admin"), ("k", "v"), ("_@graph", "x"), ("_@reverse", "y"), ("__@reverse", "z"), ("_@id", "first"), ("__@id", "second"),
+                     ("___@id", "third"), ("_plain", "fourth")}
+
+    # In a table of statements the terms are the keys. One that is no IRI is refused, not written where a keyword would be read.
+    for column, value in (("predicate", "@context"), ("subject", "@id"), ("graph", "@graph"), ("object_datatype", "@json")):
+        row = {"subject": "https://example.org/s", "predicate": "https://example.org/p", "object": "https://unapproved.example/context", "object_datatype": None, "graph": None}
+        statements = pa.table({name: pa.array([value if name == column else term], pa.string()) for name, term in row.items()})
+        said = server.refused("export_handle_jsonld", {"handleId": hold(f"{column}.arrow", statements.replace_schema_metadata({"jsonld:layout": "rdf_quads"}))})
+        assert f"'{value}' where an IRI belongs" in said, said
+
+    # The rows the model is shown are plain JSON, where "@" means nothing: there the names stay as they are.
+    shown = server.ok("query_database", {"uri": "sqlite://", "sql": "select 1 as \"@id\""})
+    assert '{"@id":1}' in text_of(shown)
+
+
+def test_a_document_is_as_long_as_it_is_written(server, tmp_path):
+    """What may be exported is measured as written: text that takes more room in JSON than in the table is not let through at its length in the table."""
+    def hold(name: str, table: pa.Table) -> str:
+        with pa.ipc.new_file(tmp_path / name, table.schema) as writer:
+            writer.write_table(table)
+        return server.ok("scan_object_storage", {"uri": str(tmp_path / name)})["structuredContent"]["handleId"]
+
+    def quads(objects: list, subjects: list | None = None) -> pa.Table:
+        count = len(objects)
+        return pa.table({"subject": subjects or ["https://example.org/s"] * count, "predicate": ["https://example.org/p"] * count, "object": objects,
+                         "object_datatype": [XSD + "string"] * count}).replace_schema_metadata({"jsonld:layout": "rdf_quads"})
+
+    # A control character is one byte in the table and six in JSON.
+    grows = server.ok("export_handle_jsonld", {"handleId": hold("grows.arrow", quads([f"{n}" + "\x01" * 10_000 for n in range(40)])), "maxRows": 40})
+    values = json.loads(text_of(grows))[0]["https://example.org/p"]
+    assert len(text_of(grows).encode()) <= 256 * 1024 and len(values) == 4 and {value["@value"][0] for value in values} == set("0123")
+    assert grows["content"][1]["text"].startswith("This document has the first 4 rows of the table: more did not fit")
+    alone = server.refused("export_handle_jsonld", {"handleId": hold("alone.arrow", quads(["\x01" * 100_000]))})
+    assert "The first statement alone" in alone and "Read the table by its handle instead" in alone
+
+    # And what is written once is counted once: a long subject that five hundred statements share does not use the room up.
+    subject = "https://example.org/" + "s" * 1_000
+    shared = server.ok("export_handle_jsonld", {"handleId": hold("shared.arrow", quads([f"value {n}" for n in range(500)], [subject] * 500)), "maxRows": 500})
+    assert len(shared["content"]) == 1 and len(json.loads(text_of(shared))[0]["https://example.org/p"]) == 500
+

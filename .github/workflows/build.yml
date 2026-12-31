@@ -46,7 +46,7 @@ jobs:
           curl -LsSf https://dbc.columnar.tech/install.sh | DBC_INSTALL_DIR="$RUNNER_TEMP/dbc" DBC_NO_MODIFY_PATH=1 sh
           mkdir -p "$ADBC_DRIVER_PATH"
           for driver in sqlite duckdb postgresql flightsql; do "$RUNNER_TEMP/dbc/dbc" install "$driver"; done
-      - run: pip install "./python[dev]" pyld "moto[server]" azure-storage-blob adbc-driver-postgresql
+      - run: pip install "./python[dev]" pyld grpcio "moto[server]" azure-storage-blob adbc-driver-postgresql
       - run: npm install --global azurite
       # The tests start the server as a process, and bring up PostgreSQL and the S3 and Azure emulators themselves.
       # Elsewhere they skip what is not installed. Here everything is, so a skip is a failure.

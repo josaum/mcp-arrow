@@ -83,6 +83,10 @@ if(BUILD_TESTING)
   target_link_libraries(test_adbc_ingest PRIVATE arrow_mcp_options ArrowFlight::arrow_flight_shared ArrowCompute::arrow_compute_shared Arrow::arrow_shared
                                                  AdbcDriverManager::adbc_driver_manager_shared OpenSSL::Crypto Threads::Threads)
   add_test(NAME adbc_ingest COMMAND test_adbc_ingest)
+
+  add_executable(test_result_limits tests/test_result_limits.cpp)
+  target_link_libraries(test_result_limits PRIVATE arrow_mcp_options ArrowCompute::arrow_compute_shared Arrow::arrow_shared Threads::Threads)
+  add_test(NAME result_limits COMMAND test_result_limits)
 endif()
 
 include(GNUInstallDirs)

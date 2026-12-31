@@ -228,6 +228,28 @@ void TestFramedEntities() {
   bounded.max_bytes = 40;
   CHECK(DecodeFramedEntities(*schema, {batch}, bounded, &report).status().IsCapacityError());
 
+  // Names are data at every depth. None of them reads as a keyword, and no two of them become one.
+  CHECK(LooksLikeKeyword("@id") && LooksLikeKeyword("_@id") && LooksLikeKeyword("__@") && LooksLikeKeyword("@"));
+  CHECK(!LooksLikeKeyword("id") && !LooksLikeKeyword("_id") && !LooksLikeKeyword("a@b") && !LooksLikeKeyword("") && !LooksLikeKeyword("___"));
+  const auto inner = arrow::struct_({arrow::field("@context", arrow::utf8()), arrow::field("_@context", arrow::utf8()), arrow::field("plain", arrow::utf8())});
+  const auto keyed = arrow::map(arrow::utf8(), arrow::list(inner));
+  const auto names = arrow::RecordBatch::Make(
+      arrow::schema({arrow::field("@id", arrow::utf8()), arrow::field("_@id", arrow::utf8()), arrow::field("s", inner), arrow::field("m", keyed),
+                     arrow::field("big", arrow::map(arrow::large_utf8(), arrow::int8()))}),
+      1,
+      {Array(arrow::utf8(), R"(["a"])"), Array(arrow::utf8(), R"(["b"])"), Array(inner, R"([{"@context": "https://x.example/c", "_@context": "d", "plain": "e"}])"),
+       Array(keyed, R"([[["@graph", [{"@context": "f", "_@context": "g", "plain": "h"}]], ["k", []]]])"),
+       Array(arrow::map(arrow::large_utf8(), arrow::int8()), R"([[["@type", 1], ["__@type", 2]]])")});
+  CHECK(names->ValidateFull().ok());
+  CHECK_EQ(DecodeFramedEntities(*names).ValueOrDie(),
+           R"({"@context":{"@version":1.1,"@vocab":"urn:mcp:arrow:column:"},"@graph":[{"_@id":"a","__@id":"b",)"
+           R"("s":{"_@context":"https://x.example/c","__@context":"d","plain":"e"},)"
+           R"("m":{"_@graph":[{"_@context":"f","__@context":"g","plain":"h"}],"k":[]},"big":{"_@type":1,"___@type":2}}]})");
+  // As plain JSON, where "@" means nothing, a value keeps its names.
+  FastJsonWriter as_json;
+  CHECK(WriteJsonValue(*names->column(2), 0, as_json).ok());
+  CHECK_EQ(as_json.Finish(), R"({"@context":"https://x.example/c","_@context":"d","plain":"e"})");
+
   // Without metadata: blank nodes under the default vocabulary.
   const auto plain = arrow::RecordBatch::Make(arrow::schema({arrow::field("n", arrow::int32())}), 1, {Array(arrow::int32(), "[7]")});
   CHECK_EQ(DecodeFramedEntities(*plain).ValueOrDie(), R"({"@context":{"@version":1.1,"@vocab":"urn:mcp:arrow:column:"},"@graph":[{"n":7}]})");
@@ -304,6 +326,69 @@ void TestRdfQuads() {
       {Array(arrow::utf8(), R"(["a"])"), Array(arrow::utf8(), "[null]"), Array(arrow::utf8(), R"(["c"])")});
   CHECK(!DecodeRdfQuads(*hole, &quads).ok());
   CHECK(!DecodeJsonLd(*arrow::schema({}, arrow::key_value_metadata({"jsonld:layout"}, {"triples"})), {}).ok());
+
+  // A term that is no IRI is refused where it would be read as a keyword. As a literal it is text like any other.
+  const auto terms = [&](const char* subject, const char* predicate, const char* object, const char* datatype, const char* graph) {
+    const auto text = [](const char* value) { return Array(arrow::utf8(), value == nullptr ? std::string("[null]") : "[\"" + std::string(value) + "\"]"); };
+    return arrow::RecordBatch::Make(arrow::schema({arrow::field("subject", arrow::utf8()), arrow::field("predicate", arrow::utf8()), arrow::field("object", arrow::utf8()),
+                                                   arrow::field("object_datatype", arrow::utf8()), arrow::field("graph", arrow::utf8())}),
+                                    1, {text(subject), text(predicate), text(object), text(datatype), text(graph)});
+  };
+  quads.clear();
+  CHECK(DecodeRdfQuads(*terms("urn:s", "urn:p", "@context", "urn:d", nullptr), &quads).ok() && quads.size() == 1);
+  CHECK(!DecodeRdfQuads(*terms("@id", "urn:p", "urn:o", nullptr, nullptr), &quads).ok());
+  CHECK(!DecodeRdfQuads(*terms("urn:s", "@context", "https://x.example/c", nullptr, nullptr), &quads).ok());
+  CHECK(!DecodeRdfQuads(*terms("urn:s", "urn:p", "@graph", nullptr, nullptr), &quads).ok());
+  CHECK(!DecodeRdfQuads(*terms("urn:s", "urn:p", "o", "@json", nullptr), &quads).ok());
+  CHECK(!DecodeRdfQuads(*terms("urn:s", "urn:p", "urn:o", nullptr, "@default"), &quads).ok());
+  CHECK(quads.size() == 1);
+
+  // A document is as long as it is written. A control character is one byte in the table and six in
+  // JSON; a subject that many statements share is written once.
+  {
+    std::vector<std::string> texts;
+    for (int i = 0; i < 10; ++i) texts.push_back(std::to_string(i) + std::string(1000, '\x01'));
+    std::vector<RdfQuadView> grown;
+    for (const auto& text : texts) grown.push_back({"urn:s", "urn:p", text, {}, {}, {}, true});
+    FastJsonWriter all_of_it;
+    CHECK(QuadsToExpandedJsonLd(grown, all_of_it));
+    const std::string whole = all_of_it.Finish();
+    CHECK(whole.size() > 60000);
+    FastJsonWriter exactly, tight;
+    CHECK(QuadsToExpandedJsonLd(grown, exactly, whole.size()));
+    CHECK_EQ(exactly.Finish(), whole);
+    CHECK(!QuadsToExpandedJsonLd(grown, tight, whole.size() - 1));
+    CHECK(!QuadsToExpandedJsonLd(grown, tight, 100) && tight.size() < 2 * whole.size());  // it stops; it does not write everything to find out
+
+    arrow::StringBuilder subjects, predicates, objects, datatypes;
+    for (const auto& text : texts) {
+      CHECK(subjects.Append("urn:s").ok() && predicates.Append("urn:p").ok() && objects.Append(text).ok() && datatypes.Append(kXsdString).ok());
+    }
+    const auto statements_schema = arrow::schema({arrow::field("subject", arrow::utf8()), arrow::field("predicate", arrow::utf8()),
+                                                  arrow::field("object", arrow::utf8()), arrow::field("object_datatype", arrow::utf8())},
+                                                 arrow::key_value_metadata({"jsonld:layout"}, {"rdf_quads"}));
+    const auto statements = arrow::RecordBatch::Make(statements_schema, 10, {subjects.Finish().ValueOrDie(), predicates.Finish().ValueOrDie(),
+                                                                              objects.Finish().ValueOrDie(), datatypes.Finish().ValueOrDie()});
+    mcp::jsonld_arrow::DecodeReport measured;
+    DecodeOptions bounded;
+    bounded.max_rows = 100;
+    bounded.max_bytes = 20000;  // three statements of 6001 bytes and what goes around them; the fourth is too much
+    const std::string three = DecodeJsonLd(*statements_schema, {statements}, bounded, &measured).ValueOrDie();
+    CHECK(measured.rows == 3 && measured.cut_by_size && three.size() <= bounded.max_bytes && three.size() > 18000);
+    bounded.max_bytes = whole.size();
+    CHECK_EQ(DecodeJsonLd(*statements_schema, {statements}, bounded, &measured).ValueOrDie(), whole);
+    CHECK(measured.rows == 10 && !measured.cut_by_size);
+    bounded.max_bytes = 6000;
+    CHECK(DecodeJsonLd(*statements_schema, {statements}, bounded, &measured).status().IsCapacityError());
+
+    const std::string subject = "urn:" + std::string(500, 's');
+    std::vector<std::string> small;
+    for (int i = 0; i < 100; ++i) small.push_back("v" + std::to_string(i));
+    std::vector<RdfQuadView> shared;
+    for (const auto& value : small) shared.push_back({subject, "urn:p", value, {}, {}, {}, true});
+    FastJsonWriter once;
+    CHECK(QuadsToExpandedJsonLd(shared, once, 4000));  // 50 kB of terms in the table, and 2.5 kB of document
+  }
 
   // Bounded, a document of statements holds the first of them that fit.
   mcp::jsonld_arrow::DecodeReport report;

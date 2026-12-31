@@ -15,6 +15,7 @@
 
 #include "adbc_ingest.hpp"
 #include "jsonld_arrow.hpp"
+#include "result_limits.hpp"
 
 #include <arrow/api.h>
 #include <arrow/array/array_dict.h>
@@ -87,7 +88,11 @@ using arrow::Result;
 using arrow::Status;
 using Clock = std::chrono::system_clock;
 using Steady = std::chrono::steady_clock;
-using BatchVector = std::vector<std::shared_ptr<arrow::RecordBatch>>;
+using mcp::results::BatchVector;
+using mcp::results::Collector;
+using mcp::results::Fetched;
+using mcp::results::Limits;
+using mcp::results::OrderedParts;
 
 constexpr std::string_view kServerName = "arrow-mcp-hyperplane";
 constexpr std::string_view kServerVersion = ARROW_MCP_SERVER_VERSION;
@@ -759,52 +764,6 @@ class HandleFlightService final : public arrow::flight::FlightServerBase {
 
 // ============================================================================================ results
 
-struct Limits {
-  int64_t max_rows;
-  int64_t max_bytes;
-};
-
-/// What a source returned, before it becomes a handle.
-struct Fetched {
-  std::shared_ptr<arrow::Schema> schema;
-  BatchVector batches;
-  int64_t rows = 0;
-  int64_t bytes = 0;
-  bool truncated = false;      // the source had more than the limits let through
-  int64_t rows_affected = -1;  // for statements that change data, when the driver says
-};
-
-/// Collects batches up to the limits. Add() returns false once it turns a batch away; reading can stop then.
-class Collector {
- public:
-  explicit Collector(Limits limits) : limits_(limits) {}
-
-  bool Add(std::shared_ptr<arrow::RecordBatch> batch) {
-    if (batch->num_rows() == 0) return true;
-    if (out_.rows >= limits_.max_rows || out_.bytes >= limits_.max_bytes) {
-      out_.truncated = true;
-      return false;
-    }
-    if (out_.rows + batch->num_rows() > limits_.max_rows) {
-      batch = batch->Slice(0, limits_.max_rows - out_.rows);
-      out_.truncated = true;
-    }
-    out_.rows += batch->num_rows();
-    out_.bytes += arrow::util::TotalBufferSize(*batch);
-    out_.batches.push_back(std::move(batch));
-    return !out_.truncated;
-  }
-
-  Fetched Finish(std::shared_ptr<arrow::Schema> schema) {
-    out_.schema = std::move(schema);
-    return std::move(out_);
-  }
-
- private:
-  Limits limits_;
-  Fetched out_;
-};
-
 /// Checks what a source returned and makes it fit every transport. Nothing reaches a handle without this.
 Status Admit(Fetched& fetched) {
   for (const auto& batch : fetched.batches) {
@@ -833,7 +792,7 @@ Status Admit(Fetched& fetched) {
 /// interface gives each its own lifetime.
 Result<Fetched> Drain(ArrowArrayStream* stream, Limits limits) {
   ARROW_ASSIGN_OR_RAISE(auto reader, arrow::ImportRecordBatchReader(stream));
-  Collector collector(limits);
+  Collector collector(limits, BudgetPool::Instance());
   while (true) {
     ARROW_ASSIGN_OR_RAISE(auto batch, reader->Next());
     if (!batch || !collector.Add(std::move(batch))) break;
@@ -843,13 +802,21 @@ Result<Fetched> Drain(ArrowArrayStream* stream, Limits limits) {
   return collector.Finish(std::move(schema));
 }
 
-/// One partition of a result, on a connection of its own. Runs on a worker thread.
-Result<Fetched> ReadPartition(const std::shared_ptr<mcp::adbc::Database>& database, const uint8_t* descriptor, size_t length, Limits limits) {
+/// Reads one partition of a result, on a connection of its own, for as long as its rows are wanted.
+/// Runs on a worker thread.
+Status ReadPartition(const std::shared_ptr<mcp::adbc::Database>& database, const uint8_t* descriptor, size_t length, size_t index, OrderedParts& parts,
+                     std::shared_ptr<arrow::Schema>* schema) {
   ARROW_ASSIGN_OR_RAISE(const auto connection, mcp::adbc::Connection::Open(database));
   mcp::adbc::Problem problem;
   ArrowArrayStream stream{};
   ARROW_RETURN_NOT_OK(problem.ToStatus(AdbcConnectionReadPartition(connection->get(), descriptor, length, &stream, problem.slot()), "Could not read a partition"));
-  return Drain(&stream, limits);  // the stream is finished before the connection goes
+  ARROW_ASSIGN_OR_RAISE(auto reader, arrow::ImportRecordBatchReader(&stream));
+  *schema = reader->schema();
+  while (true) {
+    ARROW_ASSIGN_OR_RAISE(auto batch, reader->Next());
+    if (!batch || !parts.Add(index, std::move(batch))) break;
+  }
+  return reader->Close();  // the stream is finished before the connection goes
 }
 
 /// Runs SQL through whichever ADBC driver the URI names.
@@ -881,15 +848,18 @@ Result<Fetched> ExecuteSql(std::string_view uri, const std::string& sql, Limits 
     std::shared_ptr<arrow::Schema> schema;
     if (c_schema.release != nullptr) ARROW_ASSIGN_OR_RAISE(schema, arrow::ImportSchema(&c_schema));
 
+    // The partitions share what one result may hold: see OrderedParts.
     const size_t count = partitions.num_partitions;
-    std::vector<Result<Fetched>> parts(count);
+    OrderedParts parts(count, limits);
+    std::vector<Status> outcomes(count);
+    std::vector<std::shared_ptr<arrow::Schema>> schemas(count);
     std::atomic<size_t> next{0};
     std::atomic<bool> failed{false};
     const auto work = [&] {
       for (size_t i = next.fetch_add(1); i < count && !failed.load(); i = next.fetch_add(1)) {
-        // No partition can contribute more than the whole result may hold.
-        parts[i] = ReadPartition(database, partitions.partitions[i], partitions.partition_lengths[i], limits);
-        if (!parts[i].ok()) failed.store(true);
+        if (!parts.Wanted(i)) continue;
+        outcomes[i] = ReadPartition(database, partitions.partitions[i], partitions.partition_lengths[i], i, parts, &schemas[i]);
+        if (!outcomes[i].ok()) failed.store(true);
       }
     };
     {
@@ -899,27 +869,9 @@ Result<Fetched> ExecuteSql(std::string_view uri, const std::string& sql, Limits 
       work();
     }  // every worker has finished here, so the database outlives all of them
 
-    Collector collector(limits);
-    bool more = true, cut = false;
-    for (auto& part : parts) {
-      if (failed.load()) {
-        for (auto& other : parts) {
-          if (other.status().code() != arrow::StatusCode::UnknownError) ARROW_RETURN_NOT_OK(other.status());
-        }
-      }
-      ARROW_RETURN_NOT_OK(part.status());
-      if (!schema) schema = part->schema;
-      cut = cut || part->truncated;
-      for (auto& batch : part->batches) {
-        if (more) {
-          more = collector.Add(std::move(batch));
-        } else {
-          cut = true;
-        }
-      }
-    }
-    Fetched fetched = collector.Finish(schema ? schema : arrow::schema({}));
-    fetched.truncated = fetched.truncated || cut;
+    for (const Status& outcome : outcomes) ARROW_RETURN_NOT_OK(outcome);
+    for (size_t i = 0; i < count && !schema; ++i) schema = schemas[i];
+    Fetched fetched = parts.Finish(schema ? schema : arrow::schema({}), BudgetPool::Instance());
     fetched.rows_affected = rows_affected;
     return fetched;
   }
@@ -1022,7 +974,7 @@ Result<Fetched> ScanStorage(std::string uri, std::string_view format_name, const
   ARROW_ASSIGN_OR_RAISE(const auto scanner, builder->Finish());
   ARROW_ASSIGN_OR_RAISE(const auto reader, scanner->ToRecordBatchReader());
 
-  Collector collector(limits);
+  Collector collector(limits, BudgetPool::Instance());
   while (true) {
     ARROW_ASSIGN_OR_RAISE(auto batch, reader->Next());
     if (!batch || !collector.Add(std::move(batch))) break;

@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.flight as flight
 import pytest
 
@@ -255,12 +256,13 @@ def pg(postgres, need):
 
 
 class Warehouse(flight.FlightServerBase):
-    """A Flight SQL server that answers every query with `parts` partitions of a thousand rows each."""
+    """A Flight SQL server that answers every query with `parts` partitions of `rows` rows each, sent `chunk` rows at a time."""
 
-    def __init__(self, parts: int):
+    def __init__(self, parts: int, rows: int = 1000, chunk: int | None = None):
         super().__init__("grpc://127.0.0.1:0")
-        self.parts, self.executions, self.fetched = parts, 0, []
+        self.parts, self.rows, self.chunk, self.executions, self.fetched, self.sent = parts, rows, chunk or rows, 0, [], 0
         self.schema = pa.schema([("part", pa.int32()), ("i", pa.int64())])
+        self.numbers = pa.array(range(rows), pa.int64())
 
     def get_flight_info(self, context, descriptor):
         if b"CommandStatementQuery" not in descriptor.command:
@@ -272,8 +274,14 @@ class Warehouse(flight.FlightServerBase):
         part = int(ticket.ticket.decode().split("-")[1])
         self.fetched.append(part)
         time.sleep(0.2)  # long enough that partitions read one after the other would show
-        rows = range(part * 1000, part * 1000 + 1000)
-        return flight.RecordBatchStream(pa.table({"part": pa.array([part] * 1000, pa.int32()), "i": pa.array(rows, pa.int64())}))
+        table = pa.table({"part": pa.repeat(pa.scalar(part, pa.int32()), self.rows), "i": pc.add(self.numbers, part * self.rows)})
+
+        def batches():
+            for batch in table.to_batches(max_chunksize=self.chunk):
+                self.sent += 1  # counted as the reader takes them: a reader that stops is not sent the rest
+                yield batch
+
+        return flight.GeneratorStream(self.schema, batches())
 
     def do_action(self, context, action):
         return []
@@ -284,8 +292,8 @@ def warehouse(need):
     need("flightsql")
     started = []
 
-    def make(parts: int) -> Warehouse:
-        server = Warehouse(parts)
+    def make(parts: int, **shape) -> Warehouse:
+        server = Warehouse(parts, **shape)
         threading.Thread(target=server.serve, daemon=True).start()
         started.append(server)
         return server

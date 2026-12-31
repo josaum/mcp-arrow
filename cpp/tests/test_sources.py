@@ -122,6 +122,83 @@ def test_partitions_are_read_side_by_side(server, warehouse):
     assert nothing.executions == 1  # a result with no parts is a result: the query is not run a second time another way
 
 
+def peak_memory(server) -> int | None:
+    """The most memory the server process has had in use at one time, in bytes. None for a sanitizer build, which keeps freed memory."""
+    with open(f"/proc/{server.process.pid}/maps") as maps:
+        if any(library in maps.read() for library in ("libasan", "libtsan")):
+            return None
+    with open(f"/proc/{server.process.pid}/status") as status:
+        return next(int(line.split()[1]) * 1024 for line in status if line.startswith("VmHWM:"))
+
+
+def test_the_size_of_a_result_is_what_it_holds(start, tmp_path):
+    """A scanner hands a large batch out in slices of the same memory. That memory is in the result once."""
+    table = pa.table({"id": pa.array(range(1_000_000), pa.int64())})  # 8 MB, in one batch and one row group
+    with pa.ipc.new_file(tmp_path / "one.arrow", table.schema) as writer:
+        writer.write_table(table)
+    pa.parquet.write_table(table, tmp_path / "one.parquet", row_group_size=table.num_rows)
+    pa.csv.write_csv(table, tmp_path / "one.csv")
+    server = start("--max-result-bytes", 32 << 20)
+    for name, kind in (("one.arrow", "ipc"), ("one.parquet", "parquet"), ("one.csv", "csv")):
+        found = server.ok("scan_object_storage", {"uri": str(tmp_path / name), "format": kind})["structuredContent"]
+        assert found["rowCount"] == 1_000_000 and found["truncated"] is False, (name, found["rowCount"])
+        assert 8_000_000 <= found["byteSize"] <= 8_400_000, (name, found["byteSize"])
+
+
+def test_a_result_holds_no_more_than_it_may(start, tmp_path, warehouse):
+    """The batch that crosses the limit is cut, however large it is: a source decides how many rows it sends at once."""
+    limit = 4 << 20
+    server = start("--max-result-bytes", limit)
+
+    table = pa.table({"id": pa.array(range(2_000_000), pa.int64())})  # 16 MB in one batch
+    with pa.ipc.new_file(tmp_path / "one.arrow", table.schema) as writer:
+        writer.write_table(table)
+    scanned = server.ok("scan_object_storage", {"uri": str(tmp_path / "one.arrow"), "format": "ipc"})
+    said = scanned["structuredContent"]
+    assert said["rowCount"] == limit // 8 and said["byteSize"] == limit and said["truncated"] is True
+    assert "cut at this server's limit of 4.2 MB" in text_of(scanned)
+    assert fetch(scanned)["id"].to_pylist() == list(range(limit // 8))
+
+    one_batch = warehouse(1, rows=1_000_000)  # 12 MB, sent as one batch
+    queried = server.ok("query_database", {"uri": f"flightsql://127.0.0.1:{one_batch.port}", "sql": "select * from big"})
+    said = queried["structuredContent"]
+    assert said["truncated"] is True and said["byteSize"] <= limit
+    assert 0.9 * limit / 12 <= said["rowCount"] <= limit / 12  # an int32 and an int64 a row
+    assert fetch(queried)["i"].to_pylist() == list(range(said["rowCount"]))
+
+    # Rows that are asked for by number are copied out of their batch: twenty rows are not 12 MB.
+    few = server.ok("query_database", {"uri": f"flightsql://127.0.0.1:{one_batch.port}", "sql": "select * from big", "maxRows": 20})
+    assert few["structuredContent"]["rowCount"] == 20 and few["structuredContent"]["byteSize"] <= 20 * 12 + 16 and few["structuredContent"]["truncated"] is True
+
+
+def test_partitions_share_what_a_result_may_hold(start, warehouse):
+    """Sixteen partitions of 24 MB under a limit of 16 MiB: together they are held to the limit, not each of them."""
+    limit = 16 << 20
+    server = start("--max-result-bytes", limit)
+    small = warehouse(2)
+    assert server.ok("query_database", {"uri": f"flightsql://127.0.0.1:{small.port}", "sql": "select 1"})["structuredContent"]["rowCount"] == 2000
+    before = peak_memory(server)  # with the driver loaded and its connections made once
+
+    large = warehouse(16, rows=2_000_000, chunk=20_000)
+    found = server.ok("query_database", {"uri": f"flightsql://127.0.0.1:{large.port}", "sql": "select * from big", "maxRows": 50_000_000})
+    said = found["structuredContent"]
+    assert said["truncated"] is True and said["byteSize"] <= limit and 0.9 * limit / 12 <= said["rowCount"] <= limit / 12
+    if before is not None:
+        grew = peak_memory(server) - before
+        assert grew < 6 * limit, f"reading it took {grew >> 20} MiB more than the server had used before; one result may be {limit >> 20} MiB"
+    assert fetch(found)["i"].to_pylist() == list(range(said["rowCount"]))  # the start of the first partition
+    assert large.executions == 1
+    # A partition is read while its rows could still be part of the result, and no further: 1600 batches were there to be sent.
+    assert large.sent < 600, f"{large.sent} batches were read for a result of {limit // (20_000 * 12)}"
+
+    # A result that ends exactly where a partition does: whether there was more is still told exactly.
+    parts = warehouse(6)
+    uri = f"flightsql://127.0.0.1:{parts.port}"
+    for rows, cut in ((3000, True), (5999, True), (6000, False), (6001, False)):
+        said = server.ok("query_database", {"uri": uri, "sql": "select * from big", "maxRows": rows})["structuredContent"]
+        assert (said["rowCount"], said["truncated"]) == (min(rows, 6000), cut), (rows, said["rowCount"], said["truncated"])
+
+
 def write_lake(base: str, files=None) -> None:
     """One table in every shape this server reads: a Parquet file, a partitioned directory of them, Arrow and CSV."""
     pa.dataset.write_dataset(SALES, f"{base}/sales", filesystem=files, format="parquet", partitioning=["year", "month"], partitioning_flavor="hive")

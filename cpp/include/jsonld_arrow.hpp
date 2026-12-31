@@ -208,9 +208,32 @@ struct JsonValueOptions {
   int64_t max_list_items = std::numeric_limits<int64_t>::max();
   /// Values nested deeper than this are written as the string "...".
   int max_depth = 32;
+  /// Write the names of struct fields and the keys of maps so that none can be read as a JSON-LD keyword:
+  /// see LooksLikeKeyword. For values that become part of a JSON-LD document.
+  bool escape_keywords = false;
 };
 
+/// True for a name that a JSON-LD document must not use for data: "@" and what follows, after any number
+/// of "_". JSON-LD reads a key that starts with "@" as one of its own words wherever the key is - @context
+/// makes every reader fetch what it names, @id and @type say what a node is - so such a name is written
+/// with "_" in front. Names that already look like that get one more "_" too, and so no two names become one.
+inline bool LooksLikeKeyword(std::string_view name) {
+  const size_t at = name.find_first_not_of('_');
+  return at != std::string_view::npos && name[at] == '@';
+}
+
 namespace detail {
+
+/// `"name":` for a struct field or a map key.
+inline void WriteMemberName(std::string_view name, FastJsonWriter& w, const JsonValueOptions& options) {
+  if (options.escape_keywords && LooksLikeKeyword(name)) {
+    w.WriteRaw("\"_");
+    w.AppendEscaped(name);
+    w.WriteRaw("\":");
+  } else {
+    w.WriteKey(name);
+  }
+}
 
 inline void WriteText(std::string_view text, FastJsonWriter& w, const JsonValueOptions& options) {
   if (text.size() <= options.max_string_bytes) return w.WriteJsonString(text);
@@ -321,8 +344,9 @@ inline arrow::Status WriteJsonValue(const arrow::Array& array, int64_t i, FastJs
       for (int64_t k = 0; k < entries->length(); ++k) {
         if (k > 0) w.WriteByte(',');
         if (text_keys) {
-          ARROW_RETURN_NOT_OK(WriteJsonValue(*keys, k, w, {}, depth + 1));
-          w.WriteByte(':');
+          detail::WriteMemberName(keys->type_id() == Type::STRING ? static_cast<const arrow::StringArray&>(*keys).GetView(k)
+                                                                  : static_cast<const arrow::LargeStringArray&>(*keys).GetView(k),
+                                  w, options);
           ARROW_RETURN_NOT_OK(WriteJsonValue(*values, k, w, options, depth + 1));
         } else {
           w.WriteRaw("{\"key\":");
@@ -340,7 +364,7 @@ inline arrow::Status WriteJsonValue(const arrow::Array& array, int64_t i, FastJs
       w.WriteByte('{');
       for (int f = 0; f < record.num_fields(); ++f) {
         if (f > 0) w.WriteByte(',');
-        w.WriteKey(record.struct_type()->field(f)->name());
+        detail::WriteMemberName(record.struct_type()->field(f)->name(), w, options);
         ARROW_RETURN_NOT_OK(WriteJsonValue(*record.field(f), i, w, options, depth + 1));
       }
       w.WriteByte('}');
@@ -949,8 +973,10 @@ struct DecodeReport {
 ///
 /// A row's @id comes from the subject template in the schema metadata. Without a template, or where a
 /// column the template uses is null, the row is a blank node. Null cells are left out, since JSON-LD has
-/// no null. A column whose name starts with '@' is written with a leading '_', so that it cannot be read
-/// as a JSON-LD keyword. A column with jsonld:iri_template reads as a reference: {"@id": "..."}.
+/// no null. A column with jsonld:iri_template reads as a reference: {"@id": "..."}.
+///
+/// Only the schema metadata speaks JSON-LD. The name of a column, of a struct field or of a map key is
+/// data, at any depth, and one that looks like a keyword is written with a leading '_': see LooksLikeKeyword.
 inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& schema,
                                                        const std::vector<std::shared_ptr<arrow::RecordBatch>>& batches,
                                                        const DecodeOptions& options = {}, DecodeReport* report = nullptr) {
@@ -971,8 +997,10 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
   // Per column: the `"name":` that starts each of its values, written once, and its IRI template if it has one.
   std::vector<std::string> headers;
   std::vector<std::optional<Rfc6570Template>> references(static_cast<size_t>(schema.num_fields()));
+  JsonValueOptions nested;
+  nested.escape_keywords = true;
   for (auto& name : UniqueFieldNames(schema)) {
-    if (!name.empty() && name.front() == '@') name.insert(name.begin(), '_');
+    if (LooksLikeKeyword(name)) name.insert(name.begin(), '_');  // after the names were told apart: this keeps them apart
     FastJsonWriter header(name.size() + 4);
     header.WriteKey(name);
     headers.push_back(header.Finish());
@@ -1045,7 +1073,7 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
           w.WriteJsonString(iri);
           w.WriteByte('}');
         } else {
-          ARROW_RETURN_NOT_OK(WriteJsonValue(column, row, w));
+          ARROW_RETURN_NOT_OK(WriteJsonValue(column, row, w, nested));
         }
       }
       w.WriteByte('}');
@@ -1128,6 +1156,13 @@ inline arrow::Status DecodeRdfQuads(const arrow::RecordBatch& batch, std::vector
       quad.object_is_literal = true;
     }
     if (graph != nullptr && graph->IsValid(row)) quad.graph = detail::TextView(*graph, row);
+    // An IRI or a blank node label never starts with "@". As a key or a type of the document, a term that
+    // does would be read as a JSON-LD keyword.
+    for (const std::string_view term : {quad.subject, quad.predicate, quad.datatype, quad.graph, quad.object_is_literal ? std::string_view() : quad.object}) {
+      if (!term.empty() && term.front() == '@') {
+        return arrow::Status::Invalid("Row ", row, " of the rdf_quads table has '", term.substr(0, 64), "' where an IRI belongs");
+      }
+    }
     out->push_back(quad);
   }
   return arrow::Status::OK();
@@ -1159,13 +1194,19 @@ inline void WriteQuadObject(const RdfQuadView& quad, FastJsonWriter& w) {
   w.WriteByte('}');
 }
 
+/// True while the document is within `budget` and stays there with `next` more bytes: the least a term of
+/// that length takes when written.
+inline bool HasRoom(const FastJsonWriter& w, size_t budget, size_t next) { return w.size() <= budget && next <= budget - w.size(); }
+
 /// The nodes of one graph. In the default graph, a node that names a graph also carries that graph.
-inline void WriteQuadNodes(std::span<const RdfQuadView> quads, const std::vector<uint32_t>& order, size_t begin, size_t end,
-                           std::vector<QuadGraph>* named, FastJsonWriter& w) {
+/// False if it stopped because the document got longer than `budget`.
+inline bool WriteQuadNodes(std::span<const RdfQuadView> quads, const std::vector<uint32_t>& order, size_t begin, size_t end,
+                           std::vector<QuadGraph>* named, FastJsonWriter& w, size_t budget) {
   for (size_t i = begin; i < end;) {
     const std::string_view subject = quads[order[i]].subject;
     size_t stop = i;
     while (stop < end && quads[order[stop]].subject == subject) ++stop;
+    if (!HasRoom(w, budget, subject.size())) return false;
     if (i > begin) w.WriteByte(',');
     w.WriteRaw("{\"@id\":");
     w.WriteJsonString(subject);
@@ -1179,6 +1220,7 @@ inline void WriteQuadNodes(std::span<const RdfQuadView> quads, const std::vector
         if (types > k) {
           w.WriteRaw(",\"@type\":[");
           for (size_t t = k; t < types; ++t) {
+            if (!HasRoom(w, budget, quads[order[t]].object.size())) return false;
             if (t > k) w.WriteByte(',');
             w.WriteJsonString(quads[order[t]].object);
           }
@@ -1187,10 +1229,12 @@ inline void WriteQuadNodes(std::span<const RdfQuadView> quads, const std::vector
         k = types;
         if (k == last) continue;
       }
+      if (!HasRoom(w, budget, predicate.size())) return false;
       w.WriteByte(',');
       w.WriteKey(predicate);
       w.WriteByte('[');
       for (size_t v = k; v < last; ++v) {
+        if (!HasRoom(w, budget, quads[order[v]].object.size())) return false;
         if (v > k) w.WriteByte(',');
         WriteQuadObject(quads[order[v]], w);
       }
@@ -1201,7 +1245,7 @@ inline void WriteQuadNodes(std::span<const RdfQuadView> quads, const std::vector
       const auto graph = std::lower_bound(named->begin(), named->end(), subject, [](const QuadGraph& g, std::string_view name) { return g.name < name; });
       if (graph != named->end() && graph->name == subject) {
         w.WriteRaw(",\"@graph\":[");
-        WriteQuadNodes(quads, order, graph->begin, graph->end, nullptr, w);
+        if (!WriteQuadNodes(quads, order, graph->begin, graph->end, nullptr, w, budget)) return false;
         w.WriteByte(']');
         graph->written = true;
       }
@@ -1209,6 +1253,7 @@ inline void WriteQuadNodes(std::span<const RdfQuadView> quads, const std::vector
     w.WriteByte('}');
     i = stop;
   }
+  return true;
 }
 
 }  // namespace detail
@@ -1218,7 +1263,10 @@ inline void WriteQuadNodes(std::span<const RdfQuadView> quads, const std::vector
 ///
 /// The statements are grouped by sorting one list of row numbers; no statement is copied. A statement
 /// given twice is written once. rdf:first/rdf:rest chains stay as they are; they are not folded into @list.
-inline void QuadsToExpandedJsonLd(std::span<const RdfQuadView> quads, FastJsonWriter& w) {
+///
+/// With a `budget`, writing stops soon after the document has become longer than that, and the answer is
+/// false: what `w` then holds is not a document.
+inline bool QuadsToExpandedJsonLd(std::span<const RdfQuadView> quads, FastJsonWriter& w, size_t budget = std::numeric_limits<size_t>::max()) {
   std::vector<uint32_t> order(quads.size());
   std::iota(order.begin(), order.end(), uint32_t{0});
   const auto key = [&](uint32_t i) {
@@ -1242,18 +1290,20 @@ inline void QuadsToExpandedJsonLd(std::span<const RdfQuadView> quads, FastJsonWr
     i = stop;
   }
   w.WriteByte('[');
-  detail::WriteQuadNodes(quads, order, 0, default_end, &named, w);
+  if (!detail::WriteQuadNodes(quads, order, 0, default_end, &named, w, budget)) return false;
   bool first = default_end == 0;
   for (const auto& graph : named) {
     if (graph.written) continue;
+    if (!detail::HasRoom(w, budget, graph.name.size())) return false;
     if (!std::exchange(first, false)) w.WriteByte(',');
     w.WriteRaw("{\"@id\":");
     w.WriteJsonString(graph.name);
     w.WriteRaw(",\"@graph\":[");
-    detail::WriteQuadNodes(quads, order, graph.begin, graph.end, nullptr, w);
+    if (!detail::WriteQuadNodes(quads, order, graph.begin, graph.end, nullptr, w, budget)) return false;
     w.WriteRaw("]}");
   }
   w.WriteByte(']');
+  return w.size() <= budget;
 }
 
 // ---------------------------------------------------------------------------------------- either layout
@@ -1269,21 +1319,42 @@ inline arrow::Result<std::string> DecodeJsonLd(const arrow::Schema& schema, cons
     if (static_cast<int64_t>(quads.size()) >= options.max_rows) break;
     ARROW_RETURN_NOT_OK(DecodeRdfQuads(*batch, &quads, options.max_rows));
   }
-  // A statement is about as long in the document as its terms are, and a little more for the punctuation.
-  size_t size = 0, fit = 0;
-  for (; fit < quads.size(); ++fit) {
-    const auto& quad = quads[fit];
-    size += quad.subject.size() + quad.predicate.size() + quad.object.size() + quad.datatype.size() + quad.language.size() + quad.graph.size() + 48;
-    if (size > options.max_bytes) break;
-  }
-  if (fit == 0 && !quads.empty()) {
-    return arrow::Status::CapacityError("The first statement alone is about ", size, " bytes of JSON-LD, more than the ", options.max_bytes, " a document may be here");
+  // The document is measured as it is written: a term can be several times as long in JSON as in the
+  // table, and a subject that many statements share is written once. Adding a statement never makes the
+  // document shorter, so the longest run of statements that fits can be searched for.
+  const auto written = [&](size_t count) -> std::optional<std::string> {
+    FastJsonWriter w(std::min<size_t>(count * 96 + 16, size_t{1} << 20));
+    if (!QuadsToExpandedJsonLd(std::span<const RdfQuadView>(quads.data(), count), w, options.max_bytes)) return std::nullopt;
+    return w.Finish();
+  };
+  size_t fit = quads.size();
+  std::optional<std::string> document = written(fit);
+  if (!document) {
+    size_t too_many = fit;
+    fit = 0;
+    for (size_t count = 1; count < too_many; count *= 2) {  // doubling, so that little more than what fits is ever written
+      if (auto shorter = written(count)) {
+        fit = count;
+        document = std::move(shorter);
+      } else {
+        too_many = count;
+      }
+    }
+    while (too_many - fit > 1) {
+      const size_t middle = fit + (too_many - fit) / 2;
+      if (auto shorter = written(middle)) {
+        fit = middle;
+        document = std::move(shorter);
+      } else {
+        too_many = middle;
+      }
+    }
+    if (fit == 0) {
+      return arrow::Status::CapacityError("The first statement alone is more than the ", options.max_bytes, " bytes of JSON-LD a document may be here");
+    }
   }
   if (report != nullptr) *report = {static_cast<int64_t>(fit), fit < quads.size()};
-  quads.resize(fit);
-  FastJsonWriter w(quads.size() * 96 + 16);
-  QuadsToExpandedJsonLd(quads, w);
-  return w.Finish();
+  return std::move(*document);
 }
 
 }  // namespace mcp::jsonld_arrow

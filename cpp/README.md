@@ -18,7 +18,7 @@ sudo apt install -y cmake ninja-build g++ libssl-dev libsimdjson-dev libadbc-dri
 
 cmake -S cpp -B cpp/build -G Ninja
 cmake --build cpp/build
-ctest --test-dir cpp/build                 # two unit tests
+ctest --test-dir cpp/build                 # three unit tests
 python -m pytest cpp/tests                 # the server as a process: see "Tested" below
 ```
 
@@ -94,7 +94,7 @@ All 2 rows:
 
 **Writing.** `mode` is `create`, `append`, `replace` or `create_append`; `columns`, `rename` and `maxRows` choose what is written. With one connection, the default, the write is one transaction: a failure rolls back, and the error says so. `parallelConnections` up to 16 writes over several connections at once; that is faster on a database server, is not one transaction, and the error then says how many rows may have stayed. Layouts that most drivers cannot bind (string and binary views, list views, dictionaries, run-end encoding) are rewritten to plain ones first, except for DuckDB, which takes them as they are. What a driver has no type for is refused by the driver: PostgreSQL has no struct, SQLite no lists, DuckDB no half floats.
 
-**JSON-LD.** `query_database` takes `jsonldSubjectTemplate` (RFC 6570 levels 1 and 2 over column names), `jsonldContext`, `jsonldType` and `jsonldLayout`, and stores them in the table's schema metadata (`jsonld:*`), where files can carry them too. `framed_entities` gives a node per row. `rdf_quads` reads columns `subject`, `predicate`, `object` and optionally `object_datatype`, `object_language` and `graph`, and gives expanded JSON-LD. A context is pinned by the SHA-256 of its canonical form (RFC 8785), and one that refers to another context by address is refused unless that address is given with `--allow-context`: an export never makes its reader fetch something. A document is at most 256 kB of whole rows; a second text block says what was left out.
+**JSON-LD.** `query_database` takes `jsonldSubjectTemplate` (RFC 6570 levels 1 and 2 over column names), `jsonldContext`, `jsonldType` and `jsonldLayout`, and stores them in the table's schema metadata (`jsonld:*`), where files can carry them too. `framed_entities` gives a node per row. `rdf_quads` reads columns `subject`, `predicate`, `object` and optionally `object_datatype`, `object_language` and `graph`, and gives expanded JSON-LD. A context is pinned by the SHA-256 of its canonical form (RFC 8785), and one that refers to another context by address is refused unless that address is given with `--allow-context`: an export never makes its reader fetch something. Only that metadata speaks JSON-LD: the name of a column, of a struct field or of a map key is data at any depth, and one that looks like a keyword (`@context`, `@id`) is written with a leading `_`, as is one that already looks escaped (`_@id` becomes `__@id`), so no two names become one. In `rdf_quads` a term that is not an IRI is refused where it would be read as a keyword. A document is at most 256 kB as written, of whole rows or statements; a second text block says what was left out.
 
 ## Fetching the rows
 
@@ -113,7 +113,8 @@ All 2 rows:
 --flight-advertise URI   The address clients should use, if it differs.
 --lease-seconds N        Default 180.
 --inline-threshold N     Default 32768 bytes. The larger of this and the client's applies.
---max-result-bytes N     Default 1 GiB for one result; the answer says when it was cut.
+--max-result-bytes N     Default 1 GiB for one result, counted as the memory it keeps. The batch that crosses it is cut,
+                         partitions read side by side share it, and the answer says when it was cut.
 --max-held-bytes N       Default 4 GiB for all handles; the oldest go first.
 ```
 
