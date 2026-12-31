@@ -337,7 +337,7 @@ def test_a_duckdb_file_by_any_other_name(server, tmp_path, need, producer):
                 connection.execute("create table b (x int)")
         other = producer(numbers(200_000))
         calls = [ingest(HANDED, f"duckdb://{os.path.relpath(file)}", meta=other.meta)]
-        until(other.asked.is_set)  # the first has made the file, and has it open
+        until(lambda: other.asked.is_set() and file.exists())  # the first has it open now, and goes on when it is told to
         calls.append(second(file))
         if second in (attached, attached_to_another):
             server.silent()  # it waits until the file is free
