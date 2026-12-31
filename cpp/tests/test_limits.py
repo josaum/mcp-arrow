@@ -59,6 +59,24 @@ def test_rows_of_another_server_stay_within_the_memory_limit(start, tmp_path, pe
     assert '{"x":2}' in text_of(server.ok("export_handle_jsonld", {"handleId": HANDED}, meta=fine.meta))  # nothing of it is left behind
 
 
+def test_an_export_holds_no_more_than_a_result(start, peer):
+    """Only the start of a table is exported. What its rows bring along that is not in the document can be large, and counts."""
+    server = start("--max-result-bytes", 10_000_000)
+    schema = pa.schema([("subject", pa.string()), ("predicate", pa.string()), ("object", pa.string()), ("photo", pa.binary())], metadata={"jsonld:layout": "rdf_quads"})
+    sent = []
+
+    def rows(photo):
+        for n in range(200):
+            sent.append(n)
+            yield pa.record_batch([[f"https://a.example/{n}"], ["https://a.example/after"], [f"https://a.example/{n + 1}"], [photo]], schema=schema)
+
+    exported = server.ok("export_handle_jsonld", {"handleId": HANDED, "maxRows": 200}, meta=peer(schema, lambda: rows(b"x" * 1_000_000)).meta)
+    document = json.loads(text_of(exported))
+    assert 5 <= len(document) <= 10 and len(sent) < 60, (len(document), len(sent))  # some more are on their way when the reading stops
+    assert f"the first {len(document)} rows of the table, and the table has more (what is read of it is limited by --max-result-bytes)" in exported["content"][1]["text"]
+    assert "The first row alone takes more memory" in server.refused("export_handle_jsonld", {"handleId": HANDED}, meta=peer(schema, lambda: rows(b"x" * 11_000_000)).meta)
+
+
 def test_messages_without_rows_come_to_an_end(server, tmp_path, peer):
     empty = pa.record_batch({"x": pa.array([], pa.int64())})
 

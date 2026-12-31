@@ -2334,16 +2334,23 @@ class Server {
     return target;
   }
 
-  /// The same for SQLite, which has no setting for it. ATTACH and VACUUM INTO are the statements that open a file.
+  /// Whether a statement stays in the file that it is for. SQLite opens others with ATTACH and VACUUM INTO, and has no
+  /// setting against that. So with --allow only a statement whose first word is known to do nothing of the kind is
+  /// let through, and not everything but those two: SQLite may read a text in another way than this program does.
   [[nodiscard]] Status CheckSql(std::string_view uri, std::string_view sql) const {
     if (config_.allow.empty() || SchemeOf(uri) != "sqlite") return Status::OK();
     mcp::adbc::SqlWords words(sql, {.brackets = true});
     std::string word = words.Next();
     while (word == ";") word = words.Next();
-    const bool vacuum = word == "vacuum";
-    if (word != "attach" && !vacuum) return Status::OK();
-    while (vacuum && !word.empty() && word != "into") word = words.Next();
-    return word.empty() ? Status::OK() : Status::Invalid("This server only opens the sources it was started with, and this statement opens another file");
+    if (word.empty() || mcp::adbc::OneOf(word, {"select", "with", "values", "insert", "replace", "update", "delete", "create", "drop", "alter", "pragma", "explain", "analyze", "reindex",
+                                                "begin", "commit", "end", "rollback", "savepoint", "release", "detach"})) {
+      return Status::OK();
+    }
+    if (word == "vacuum") {
+      while (!word.empty() && word != "into") word = words.Next();
+      if (word.empty()) return Status::OK();
+    }
+    return Status::Invalid("This server only opens the sources it was started with, and this statement may open another file");
   }
 
   std::string QueryDatabase(const Call& call, dom::element args) {
@@ -2595,15 +2602,20 @@ class Server {
     if (source->local) {
       batches = &source->local->batches;
       rows = source->local->rows;
-    } else {  // another server's table: read no more than tells whether it goes on after the rows to write, and check it first
-      while (rows <= options.max_rows) {
+    } else {
+      // Another server's table: read no more than tells whether it goes on after the rows to write, check it first, and
+      // hold no more of it than of any result.
+      Collector collector({options.max_rows + 1, config_.max_result_bytes}, BudgetPool::Instance());
+      for (bool room = true; room && rows <= options.max_rows;) {
         std::shared_ptr<arrow::RecordBatch> batch;
         if (const Status read = source->reader->ReadNext(&batch); !read.ok()) return ToolError(call, read.message());
         if (!batch) break;
         if (const Status valid = batch->ValidateFull(); !valid.ok()) return ToolError(call, std::format("The other server sent data that is not valid Arrow ({})", valid.message()));
         rows += batch->num_rows();
-        fetched.push_back(std::move(batch));
+        room = collector.Add(std::move(batch));
       }
+      fetched = collector.Finish(source->reader->schema()).batches;
+      if (fetched.empty() && rows > 0) return ToolError(call, "The first row alone takes more memory than a result may take here. Read the table by its handle instead");
     }
     options.max_bytes = kExportBytes;
     mcp::jsonld_arrow::DecodeReport report;
@@ -2618,7 +2630,8 @@ class Server {
                          Grouped(report.rows), report.rows == 1 ? "row" : "rows", HumanBytes(kExportBytes));
     } else if (report.rows < rows) {
       note = source->local ? std::format("This document has the first {} of the table's {} rows (maxRows).", Grouped(report.rows), Grouped(rows))
-                           : std::format("This document has the first {} {} of the table, and the table has more (maxRows).", Grouped(report.rows), report.rows == 1 ? "row" : "rows");
+                           : std::format("This document has the first {} {} of the table, and the table has more ({}).", Grouped(report.rows), report.rows == 1 ? "row" : "rows",
+                                         report.rows < options.max_rows ? "what is read of it is limited by --max-result-bytes" : "maxRows");
     }
     if (source->local && source->local->truncated) {
       note += std::format("{}The table itself was cut when it was made: its source has more rows.", note.empty() ? "" : " ");

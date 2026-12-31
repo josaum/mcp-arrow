@@ -99,9 +99,11 @@ class SqlWords {
         SkipQuoted(']', false);
       } else if (c == '$') {
         SkipDollars();
+      } else if (const size_t blank = Blank(); blank > 0) {
+        at_ += blank;
       } else if (IsLetter(c)) {
         const size_t start = at_;
-        while (at_ < sql_.size() && (IsLetter(sql_[at_]) || std::isdigit(static_cast<unsigned char>(sql_[at_])))) ++at_;
+        while (at_ < sql_.size() && Blank() == 0 && (IsLetter(sql_[at_]) || std::isdigit(static_cast<unsigned char>(sql_[at_])))) ++at_;
         std::string word = Lower(sql_.substr(start, at_ - start));
         if (word != "e" || at_ == sql_.size() || sql_[at_] != '\'') return word;
         SkipQuoted('\'', true);  // E'it\'s', in PostgreSQL and DuckDB
@@ -117,6 +119,18 @@ class SqlWords {
 
  private:
   static bool IsLetter(char c) { return std::isalpha(static_cast<unsigned char>(c)) || c == '_' || static_cast<unsigned char>(c) >= 0x80; }
+
+  /// The length of a blank beyond ASCII here, or 0. SQLite skips a byte order mark wherever it stands, and DuckDB the
+  /// other ones, which come along when a statement is copied from a page: U+00A0, U+2000 to U+200D, U+202F, U+205F,
+  /// U+2060, U+3000.
+  [[nodiscard]] size_t Blank() const {
+    const auto byte = [&](size_t i) { return at_ + i < sql_.size() ? static_cast<unsigned char>(sql_[at_ + i]) : 0; };
+    if (byte(0) == 0xC2) return byte(1) == 0xA0 ? 2 : 0;
+    if (byte(0) == 0xE2 && byte(1) == 0x80) return (byte(2) >= 0x80 && byte(2) <= 0x8D) || byte(2) == 0xAF ? 3 : 0;
+    if (byte(0) == 0xE2 && byte(1) == 0x81) return byte(2) == 0x9F || byte(2) == 0xA0 ? 3 : 0;
+    if (byte(0) == 0xE3) return byte(1) == 0x80 && byte(2) == 0x80 ? 3 : 0;
+    return byte(0) == 0xEF && byte(1) == 0xBB && byte(2) == 0xBF ? 3 : 0;
+  }
 
   /// From an opening quote to after the closing one. A quote inside is written twice, which reads as two quoted
   /// parts side by side.

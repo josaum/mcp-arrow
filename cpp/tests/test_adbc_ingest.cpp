@@ -304,6 +304,10 @@ void TestStatements() {
   using mcp::adbc::Mentions;
   CHECK(Mentions("ATTACH 'x.db' as x", "attach") && Mentions("set threads = 1; attach 'x.db'", "attach"));
   CHECK(!Mentions("select 'attach', attachment /* attach */ from t", "attach"));
+  for (const char* blank : {"\u00a0", "\u2003", "\u200b", "\u202f", "\u205f", "\u3000", "\ufeff"}) {  // which some databases skip, and others take for letters
+    CHECK(Mentions(std::string(blank) + "attach" + blank + "'x.db'", "attach") && !MayChangeData(std::string(blank) + "select 1"));
+  }
+  CHECK(!Mentions("select \u00e9attach, \u4ef7attach from t", "attach"));  // letters stay letters
   using mcp::adbc::WithoutEnd;
   CHECK(WithoutEnd("select 1;") == "select 1" && WithoutEnd("select 1 ; ;\n -- done; or\n") == "select 1 " && WithoutEnd("select ';'") == "select ';'");
   CHECK(WithoutEnd("select E'a\\'; '") == "select E'a\\'; '" && WithoutEnd("select 1 -- one") == "select 1 -- one" && WithoutEnd("select 1; select 2") == "select 1; select 2");

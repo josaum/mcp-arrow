@@ -685,9 +685,11 @@ def test_a_list_of_sources_is_not_left_by_other_ways(start, tmp_path, need):
     assert both.ok("scan_object_storage", {"uri": f"{inside}/link.parquet"}) and "sources" not in both.refused("query_database", {"uri": f"{db}x?port=2", "sql": "select 1"})
     for sql in (f"select * from read_parquet('{outside}/one.parquet')", f"attach '{outside}/own.duckdb' as o", f"copy t to '{outside}/made.csv'", "set enable_external_access = true"):
         assert server.refused("query_database", {**own, "sql": sql}), sql
-    for sql in (f"attach '{outside}/x.db' as o", f"/* */ vacuum into '{outside}/copy.db'"):
-        assert "this statement opens another file" in server.refused("query_database", {"uri": f"sqlite://{inside}/x.db", "sql": sql}), sql
-    server.ok("query_database", {"uri": f"sqlite://{inside}/x.db", "sql": "vacuum"})
+    # SQLite skips a byte order mark. What begins with a word that is not known may do anything.
+    for sql in (f"attach '{outside}/x.db' as o", f"/* */ vacuum into '{outside}/copy.db'", f"\ufeffvacuum\ufeff into '{outside}/copy.db'", f"-- \n\ufeff;ATTACH '{outside}/x.db' as o", "frobnicate"):
+        assert "this statement may open another file" in server.refused("query_database", {"uri": f"sqlite://{inside}/x.db", "sql": sql}), sql
+    for sql in ("vacuum", "\ufeffselect 1", "pragma user_version", "with a as (select 1) select * from a", "create table if not exists kept (a)", "REPLACE into kept values (1)"):
+        server.ok("query_database", {"uri": f"sqlite://{inside}/x.db", "sql": sql})
     assert sorted(path.name for path in outside.iterdir()) == ["one.parquet", "own.duckdb"]
 
 
