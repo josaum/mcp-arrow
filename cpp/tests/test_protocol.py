@@ -191,6 +191,9 @@ def test_wrong_arguments_are_for_the_model_to_fix(server):
         ("ingest_arrow_handle", {"handleId": "hdl_" + "0" * 26, "uri": "sqlite://"}, "'handleId', 'uri' and 'table' are required"),
         ("ingest_arrow_handle", {"handleId": "hdl_" + "0" * 26, "uri": "sqlite://", "table": "t", "mode": "upsert"}, "create, append, replace or create_append"),
         ("ingest_arrow_handle", {"handleId": "hdl_" + "0" * 26, "uri": "sqlite://", "table": "t", "parallelConnections": 64}, "from 1 to 16"),
+        ("ingest_arrow_handle", {"handleId": "hdl_" + "0" * 26, "uri": "sqlite://", "table": "t", "mode": 7}, "create, append, replace or create_append"),
+        ("ingest_arrow_handle", {"handleId": "hdl_" + "0" * 26, "uri": "sqlite://", "table": "t", "schema": 7}, "'schema' must be a string"),
+        ("ingest_arrow_handle", {"handleId": "hdl_" + "0" * 26, "uri": "sqlite://", "table": "t", "catalog": ["main"]}, "'catalog' must be a string"),
         ("ingest_arrow_handle", {"handleId": "hdl_" + "0" * 26, "uri": "sqlite:///tmp/x.db", "table": "t"}, "Unknown or expired"),
     ]:
         assert says in server.refused(name, arguments), (name, arguments)
@@ -397,3 +400,10 @@ def test_a_server_keeps_the_name_it_was_started_by(tmp_path):
         assert b'"id":1' in server.stdout.readline() and open(f"/proc/{server.pid}/comm").read().strip() == "mcp-arrow"
         server.stdin.close()
         assert server.wait(30) == 0
+
+
+def test_a_version_that_is_no_text(server):
+    """The version of the protocol is a string. A number there is refused, and not taken for the old handshake."""
+    server.send({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": 20260728}}})
+    refused = server.read()
+    assert refused["error"]["code"] == -32602 and "['io.modelcontextprotocol/protocolVersion'] must be a string" in refused["error"]["message"]

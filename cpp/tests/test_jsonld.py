@@ -177,6 +177,9 @@ def test_every_value_has_its_literal(server, tmp_path):
     lists = server.ok("export_handle_jsonld", {"handleId": hold(server, tmp_path / "lists.arrow", pa.table({"l": [[nan, 1.0], [inf], None], "s": [{"a": 2.0}, {"a": -inf}, {"a": None}]}))})
     assert json.loads(text_of(lists))["@graph"] == [{"l": [None, 1], "s": {"a": 2}}, {"l": [None], "s": {"a": None}}, {"s": {"a": None}}]
     assert [block["text"] for block in lists["content"][1:]] == ["3 of the numbers in lists, structs and maps are NaN or infinite. JSON has no such numbers, and the document has null there."]
+    one = server.ok("export_handle_jsonld", {"handleId": hold(server, tmp_path / "one.arrow", pa.table({"l": [[nan]] * 3})), "maxRows": 1})
+    assert [block["text"] for block in one["content"][1:]] == ["This document has the first 1 of the table's 3 rows (maxRows). 1 of the numbers in lists, structs and maps is NaN or infinite. "
+                                                               "JSON has no such numbers, and the document has null there."]
 
 
 def test_subjects_types_and_a_context(server):
@@ -581,3 +584,10 @@ def test_a_document_is_as_long_as_it_is_written(server, tmp_path):
     shared = server.ok("export_handle_jsonld", {"handleId": hold(server, tmp_path / "shared.arrow", quads([f"value {n}" for n in range(500)], [subject] * 500)), "maxRows": 500})
     assert len(shared["content"]) == 1 and len(json.loads(text_of(shared))[0]["https://example.org/p"]) == 500
 
+
+def test_a_list_is_no_part_of_an_iri(server, need):
+    """A subject template takes values that have a text. A list has none, and the table is held without the description."""
+    need("duckdb")
+    held = server.ok("query_database", {"uri": "duckdb://", "sql": "select [1, 2] as id, 'x' as name", "jsonldSubjectTemplate": "https://example.org/{id}"})
+    assert "uses 'id', and a value of type list<" in text_of(held) and "has no text for an IRI" in text_of(held)
+    assert "It is held without the JSON-LD description" in text_of(held) and held["structuredContent"]["rowCount"] == 1
