@@ -1,0 +1,89 @@
+cmake_minimum_required(VERSION 3.25)
+project(arrow_mcp_hyperplane VERSION 0.1.0 LANGUAGES CXX)
+
+# C++23 is what the code needs. C++26 is used where the compiler has it (Clang 17+, GCC 14+).
+if(NOT DEFINED CMAKE_CXX_STANDARD)
+  if("cxx_std_26" IN_LIST CMAKE_CXX_COMPILE_FEATURES)
+    set(CMAKE_CXX_STANDARD 26)
+  else()
+    set(CMAKE_CXX_STANDARD 23)
+  endif()
+endif()
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+option(ARROW_MCP_NATIVE "Tune for this machine's CPU. The binary may then not run on another." OFF)
+option(ARROW_MCP_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+
+# Arrow 27 is the first release with Azure and Google Cloud Storage as modules of their own (S3 since 26).
+# The server loads those at run time, the first time a URI needs one, so none of them is linked here.
+find_package(Arrow 27 REQUIRED)
+find_package(ArrowCompute REQUIRED)
+find_package(Parquet REQUIRED)
+find_package(ArrowDataset REQUIRED)
+find_package(ArrowFlight REQUIRED)
+find_package(AdbcDriverManager REQUIRED)
+find_package(simdjson REQUIRED)
+find_package(OpenSSL REQUIRED)
+find_package(Threads REQUIRED)
+
+add_library(arrow_mcp_options INTERFACE)
+target_compile_options(arrow_mcp_options INTERFACE -Wall -Wextra -Wpedantic)
+target_include_directories(arrow_mcp_options INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+# simdjson is linked statically and kept out of the dynamic symbol table. Arrow's libparquet.so exports
+# a copy of simdjson of its own, and a program that links both dynamically runs a mixture of the two.
+# include/simdjson_private.hpp has the other half of this.
+if(TARGET simdjson::simdjson_static)
+  set(ARROW_MCP_SIMDJSON simdjson::simdjson_static)
+else()
+  get_target_property(ARROW_MCP_SIMDJSON_TYPE simdjson::simdjson TYPE)
+  if(NOT ARROW_MCP_SIMDJSON_TYPE STREQUAL "STATIC_LIBRARY")
+    message(FATAL_ERROR "simdjson was found as a shared library only. A static one is needed: libparquet exports its own simdjson, and the two must not mix.")
+  endif()
+  set(ARROW_MCP_SIMDJSON simdjson::simdjson)
+endif()
+target_link_libraries(arrow_mcp_options INTERFACE ${ARROW_MCP_SIMDJSON})
+target_compile_options(arrow_mcp_options INTERFACE -fvisibility=hidden -fvisibility-inlines-hidden)  # these are programs: nothing of theirs is for others to bind to
+if(NOT APPLE)
+  target_link_options(arrow_mcp_options INTERFACE LINKER:--exclude-libs,ALL)
+endif()
+if(ARROW_MCP_NATIVE)
+  target_compile_options(arrow_mcp_options INTERFACE -march=native)
+endif()
+if(ARROW_MCP_SANITIZE)
+  target_compile_options(arrow_mcp_options INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
+  target_link_options(arrow_mcp_options INTERFACE -fsanitize=address,undefined)
+endif()
+
+add_executable(arrow_mcp_server src/arrow_mcp_server.cpp)
+target_compile_definitions(arrow_mcp_server PRIVATE ARROW_MCP_SERVER_VERSION="${PROJECT_VERSION}")
+target_link_libraries(
+  arrow_mcp_server
+  PRIVATE arrow_mcp_options
+          ArrowFlight::arrow_flight_shared
+          ArrowDataset::arrow_dataset_shared
+          Parquet::parquet_shared
+          ArrowCompute::arrow_compute_shared
+          Arrow::arrow_shared
+          AdbcDriverManager::adbc_driver_manager_shared
+          OpenSSL::Crypto
+          Threads::Threads)
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(test_jsonld_arrow tests/test_jsonld_arrow.cpp)
+  target_link_libraries(test_jsonld_arrow PRIVATE arrow_mcp_options Arrow::arrow_shared OpenSSL::Crypto)
+  add_test(NAME jsonld_arrow COMMAND test_jsonld_arrow)
+
+  add_executable(test_adbc_ingest tests/test_adbc_ingest.cpp)
+  target_link_libraries(test_adbc_ingest PRIVATE arrow_mcp_options ArrowFlight::arrow_flight_shared ArrowCompute::arrow_compute_shared Arrow::arrow_shared
+                                                 AdbcDriverManager::adbc_driver_manager_shared OpenSSL::Crypto Threads::Threads)
+  add_test(NAME adbc_ingest COMMAND test_adbc_ingest)
+endif()
+
+include(GNUInstallDirs)
+install(TARGETS arrow_mcp_server RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

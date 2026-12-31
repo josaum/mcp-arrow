@@ -185,8 +185,9 @@ Shared memory pays one copy at call time, to place the table in the shared pages
 | Python on Windows | No | No | Produce and fetch (TCP) |
 | Node on Linux | No | Produce and fetch | Fetch |
 | Node elsewhere | No | No | Fetch |
+| C++ server on Linux ([`cpp/`](../cpp/README.md)) | Produce and fetch | No | Produce and fetch |
 
-Node cannot receive file descriptors, and has no Flight server in this project. The Python rows are tested on each platform by the build workflow; Node is tested on Linux only.
+Node cannot receive file descriptors, and has no Flight server in this project. The Python rows are tested on each platform by the build workflow; Node and the C++ server are tested on Linux only.
 
 ## Notes on the design
 

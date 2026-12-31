@@ -34,6 +34,8 @@ PYTHON=python npm test                                   # also tests against th
 
 The Python package is in [`python/`](python/README.md).
 
+[`cpp/`](cpp/README.md) has a server in C++ that puts databases and object storage behind the same handles: SQL through Arrow ADBC, Parquet, Arrow IPC and CSV from S3, Azure and disk, and writes into database tables, all without the rows passing through the model.
+
 ## Handles: large tables without large messages
 
 ```python

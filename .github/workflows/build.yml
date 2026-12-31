@@ -19,6 +19,39 @@ jobs:
       - run: python -m pytest python/tests
       - run: npm run build
 
+  cpp-server:
+    runs-on: ubuntu-24.04
+    env:
+      ADBC_DRIVER_PATH: ${{ github.workspace }}/adbc-drivers
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - name: Arrow 27 and ADBC 25 from the Apache APT repository
+        run: |
+          wget -q https://packages.apache.org/artifactory/arrow/ubuntu/apache-arrow-apt-source-latest-noble.deb
+          sudo apt-get install -y ./apache-arrow-apt-source-latest-noble.deb
+          # The repository moves on to later releases; this build is against these two.
+          printf 'Package: libarrow* libparquet*\nPin: version 27.0.0-*\nPin-Priority: 1001\n\nPackage: libadbc*\nPin: version 25-*\nPin-Priority: 1001\n' | sudo tee /etc/apt/preferences.d/arrow
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libssl-dev libsimdjson-dev libadbc-driver-manager-dev libarrow-dev libarrow-compute-dev \
+            libarrow-dataset-dev libarrow-flight-dev libparquet-dev libarrow-s3-dev libarrow-azure-dev
+      - run: cmake -S cpp -B cpp/build -G Ninja
+      - run: cmake --build cpp/build
+      - run: ctest --test-dir cpp/build --output-on-failure
+      - name: ADBC drivers
+        run: |
+          curl -LsSf https://dbc.columnar.tech/install.sh | DBC_INSTALL_DIR="$RUNNER_TEMP/dbc" DBC_NO_MODIFY_PATH=1 sh
+          mkdir -p "$ADBC_DRIVER_PATH"
+          for driver in sqlite duckdb postgresql flightsql; do "$RUNNER_TEMP/dbc/dbc" install "$driver"; done
+      - run: pip install "./python[dev]" pyld "moto[server]" azure-storage-blob adbc-driver-postgresql
+      - run: npm install --global azurite
+      # The tests start the server as a process. They bring up PostgreSQL and the S3 and Azure emulators themselves,
+      # and skip what is not installed; the summary shows any that were.
+      - run: python -m pytest cpp/tests -rs
+
   wheels:
     strategy:
       fail-fast: false
