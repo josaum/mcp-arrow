@@ -1,0 +1,45 @@
+name: Build and test
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  typescript:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - run: npm ci
+      - run: pip install "./python[dev]" uvicorn
+      - run: npx vitest run
+        env: { PYTHON: python }
+      - run: python -m pytest python/tests
+      - run: npm run build
+
+  wheels:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: pipx run cibuildwheel python --output-dir wheels
+        env:
+          CIBW_BUILD: "cp311-* cp312-* cp313-* cp314-*"
+          CIBW_SKIP: "*-musllinux_* *-win32 *-manylinux_i686"
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+          CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+          # pyarrow brings its own Arrow libraries, so they must not be copied into the wheel.
+          CIBW_REPAIR_WHEEL_COMMAND_LINUX: auditwheel repair --exclude "libarrow*.so*" -w {dest_dir} {wheel}
+          CIBW_REPAIR_WHEEL_COMMAND_MACOS: cp {wheel} {dest_dir}
+          CIBW_TEST_EXTRAS: dev
+          CIBW_TEST_COMMAND: python -m pytest {package}/tests -k "not typescript and not both_languages"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}
+          path: wheels/*.whl

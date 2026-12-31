@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77", "pybind11>=3", "pyarrow==27.*"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcp-arrow"
+version = "2.2.0"
+description = "MCP messages carried as Apache Arrow IPC streams, with tools that read and return tables"
+readme = "README.md"
+requires-python = ">=3.11"
+# The extension links to the Arrow C++ library inside pyarrow, which changes with each major version.
+dependencies = ["mcp>=2.4.1", "pyarrow==27.*", "anyio>=4"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "uvicorn>=0.30", "pandas>=2.2", "polars>=1", "duckdb>=1"]
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+packages = ["mcp_arrow"]
+
+[tool.setuptools.package-data]
+mcp_arrow = ["py.typed", "*.pyi"]
+
+[tool.setuptools.exclude-package-data]
+mcp_arrow = ["*.cpp"]

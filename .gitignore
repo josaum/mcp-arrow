@@ -1,0 +1,10 @@
+node_modules
+dist
+*.arrows
+.env*
+python/build
+python/**/*.egg-info
+__pycache__
+.pytest_cache
+.vitest
+python/wheels
