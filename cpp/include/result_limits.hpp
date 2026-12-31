@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -39,7 +40,31 @@ struct Fetched {
   std::string remark = {};     // anything else the caller should know, as sentences
   std::string lost = {};       // why the rows of a statement that has changed data are not here
   bool pooled = false;         // the batches were allocated from the pool that has a limit
+  bool no_memory = false;      // it was cut because there was no memory for more, and not at a limit
 };
+
+/// `data` with an empty buffer wherever a union has none.
+inline std::shared_ptr<arrow::ArrayData> WithUnionBuffers(const arrow::ArrayData& data) {
+  auto copy = data.Copy();
+  if (arrow::is_union(data.type->id())) {
+    for (size_t i = 1; i < copy->buffers.size(); ++i) {  // the first is for validity bits, which a union does not have
+      if (copy->buffers[i] == nullptr) copy->buffers[i] = std::make_shared<arrow::Buffer>(std::string_view());
+    }
+  }
+  for (auto& child : copy->child_data) child = WithUnionBuffers(*child);
+  if (copy->dictionary != nullptr) copy->dictionary = WithUnionBuffers(*copy->dictionary);
+  return copy;
+}
+
+/// The bytes that the rows of `batch` refer to, which are fewer than its buffers have when it is a slice.
+///
+/// A union without rows has no buffers when it was read from a file, as in a column of lists that are all empty.
+/// Arrow's function (27.0.0) looks into them all the same, and that ends the process.
+inline arrow::Result<int64_t> ReferencedBytes(const arrow::RecordBatch& batch) {
+  arrow::ArrayDataVector columns;
+  for (const auto& column : batch.column_data()) columns.push_back(WithUnionBuffers(*column));
+  return arrow::util::ReferencedBufferSize(*arrow::RecordBatch::Make(batch.schema(), batch.num_rows(), std::move(columns)));
+}
 
 /// Counts the memory that batches keep alive.
 ///
@@ -134,8 +159,15 @@ class Collector {
     return false;
   }
 
+  /// Why rows were turned away that the limits would have let through: there was no memory to copy them.
+  [[nodiscard]] const arrow::Status& failure() const { return failure_; }
+
+  /// What is kept so far takes this much.
+  [[nodiscard]] int64_t bytes() const { return out_.bytes; }
+
   Fetched Finish(std::shared_ptr<arrow::Schema> schema) {
     out_.schema = std::move(schema);
+    out_.no_memory = !failure_.ok();
     return std::move(out_);
   }
 
@@ -152,7 +184,7 @@ class Collector {
     // What a copy of the first `count` rows refers to. Close to what the copy takes, and never falling
     // as `count` grows, so the longest prefix that fits can be searched for.
     const auto estimate = [&](int64_t count) {
-      return arrow::util::ReferencedBufferSize(*batch.Slice(0, count)).ValueOr(std::numeric_limits<int64_t>::max());
+      return ReferencedBytes(*batch.Slice(0, count)).ValueOr(std::numeric_limits<int64_t>::max());
     };
     int64_t fit = rows;
     if (estimate(rows) > bytes) {
@@ -165,6 +197,7 @@ class Collector {
     }
     while (fit > 0) {
       auto copy = Copy(*batch.Slice(0, fit));
+      failure_ = copy.status();
       if (!copy.ok()) break;
       const int64_t added = ledger_.Add(**copy);
       if (added <= bytes) {
@@ -181,6 +214,7 @@ class Collector {
       auto slice = batch.Slice(0, rows);
       const int64_t added = ledger_.Add(*slice);
       if (added <= bytes) {
+        failure_ = arrow::Status::OK();
         Keep(std::move(slice), added);
         return rows;
       }
@@ -203,6 +237,7 @@ class Collector {
   Limits limits_;
   arrow::MemoryPool* pool_;
   BufferLedger ledger_;
+  arrow::Status failure_;
   Fetched out_;
 };
 

@@ -13,6 +13,7 @@
 #include <arrow-adbc/adbc_driver_manager.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <chrono>
@@ -22,6 +23,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -31,6 +33,8 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -71,7 +75,7 @@ inline std::string PercentDecoded(std::string_view text) {
 
 /// How a database reads quotes. They differ in it, and a setting can change it.
 struct Quoting {
-  bool escapes = false;   // a backslash takes the character after it along, and "#" starts a comment, as in MySQL
+  bool escapes = false;   // as in MySQL: a backslash takes the character after it along, "#" starts a comment, and "--" only with a blank
   bool brackets = false;  // [a name], as in SQLite and SQL Server
 };
 
@@ -88,7 +92,7 @@ class SqlWords {
         ++at_;
         return ";";
       }
-      if (sql_.substr(at_).starts_with("--") || (c == '#' && quoting_.escapes)) {
+      if (StartsComment()) {
         at_ = std::min(sql_.find('\n', at_), sql_.size());
       } else if (sql_.substr(at_).starts_with("/*")) {
         const size_t end = sql_.find("*/", at_ + 2);
@@ -103,7 +107,7 @@ class SqlWords {
         at_ += blank;
       } else if (IsLetter(c)) {
         const size_t start = at_;
-        while (at_ < sql_.size() && Blank() == 0 && (IsLetter(sql_[at_]) || std::isdigit(static_cast<unsigned char>(sql_[at_])))) ++at_;
+        while (at_ < sql_.size() && Blank() == 0 && (IsLetter(sql_[at_]) || std::isdigit(static_cast<unsigned char>(sql_[at_])) || sql_[at_] == '$')) ++at_;
         std::string word = Lower(sql_.substr(start, at_ - start));
         if (word != "e" || at_ == sql_.size() || sql_[at_] != '\'') return word;
         SkipQuoted('\'', true);  // E'it\'s', in PostgreSQL and DuckDB
@@ -132,6 +136,12 @@ class SqlWords {
     return byte(0) == 0xEF && byte(1) == 0xBB && byte(2) == 0xBF ? 3 : 0;
   }
 
+  /// Whether the rest of the line is a comment.
+  [[nodiscard]] bool StartsComment() const {
+    if (!quoting_.escapes) return sql_.substr(at_).starts_with("--");
+    return sql_[at_] == '#' || (sql_.substr(at_).starts_with("--") && (at_ + 2 == sql_.size() || std::isspace(static_cast<unsigned char>(sql_[at_ + 2])) != 0));
+  }
+
   /// From an opening quote to after the closing one. A quote inside is written twice, which reads as two quoted
   /// parts side by side.
   void SkipQuoted(char close, bool escapes) {
@@ -157,8 +167,8 @@ class SqlWords {
 
 inline bool OneOf(std::string_view word, std::initializer_list<std::string_view> words) { return std::find(words.begin(), words.end(), word) != words.end(); }
 
-/// Whether a statement may change something. A SELECT that calls a function with side effects is not told from
-/// any other; everything that is not plainly a question is taken for a change.
+/// Whether a statement may change something. Everything that is not plainly a question is taken for a change. A SELECT that
+/// calls a function with side effects is not told from any other: see CalledFunctions.
 inline bool MayChangeData(std::string_view sql) {
   const std::string first = SqlWords(sql).Next();
   if (first != "with") return !OneOf(first, {"select", "values", "table", "from", "show", "explain", "describe", "desc", "summarize", "pragma"});
@@ -210,7 +220,26 @@ inline std::vector<std::string> CalledFunctions(std::string_view sql) {
     const size_t next = sql.find_first_not_of(" \t\r\n", words.at());
     if (next != std::string_view::npos && sql[next] == '(' && word != ";") names.push_back(word);
   }
+  for (size_t bracket = sql.find('('); bracket != std::string_view::npos; bracket = sql.find('(', bracket + 1)) {  // and those in quotes
+    const size_t last = sql.substr(0, bracket).find_last_not_of(" \t\r\n");
+    if (last == std::string_view::npos || last == 0 || (sql[last] != '"' && sql[last] != '`')) continue;
+    if (const size_t first = sql.rfind(sql[last], last - 1); first != std::string_view::npos) names.push_back(Lower(sql.substr(first + 1, last - first - 1)));
+  }
   return names;
+}
+
+/// The last statement of a SQL text, for a database that runs all of them and returns what the last one does.
+inline std::string_view LastStatement(std::string_view sql) {
+  SqlWords words(sql);
+  size_t start = 0, next = 0;
+  for (std::string word = words.Next(); !word.empty(); word = words.Next()) {
+    if (word == ";") {
+      next = words.at();
+    } else {
+      start = next;
+    }
+  }
+  return sql.substr(start);
 }
 
 /// A SQL text without the ";" at its end and what follows that, for a database that puts it into brackets.
@@ -455,9 +484,8 @@ namespace detail {
 /// Who has which DuckDB file open in this process. See Database::Open.
 struct Places {
   struct Place {
-    std::weak_ptr<Database> database;
+    std::weak_ptr<Database> database;                          // empty while it is being opened
     std::vector<std::pair<std::string, std::string>> options;  // what it is opened with, but for the path
-    bool taken = false;                                        // from before it is opened until it has been released
   };
   struct Profile {
     bool duckdb = false;
@@ -467,9 +495,8 @@ struct Places {
   std::mutex mutex;
   std::condition_variable_any changed;
   uint64_t changes = 0;
-  std::map<std::string, Place> files;
+  std::map<std::string, Place> files;       // each from before it is opened until it has been released
   std::map<std::string, Profile> profiles;  // those that have been used, as far as they may lead to DuckDB, by name and text
-  int open = 0;                             // how many of `files` are taken
   bool alone = false;                       // one call has all of DuckDB to itself
 
   static Places& All() {
@@ -495,8 +522,7 @@ class Hold {
     if (file_.empty()) {
       places.alone = false;
     } else {
-      places.files[file_].taken = false;
-      --places.open;
+      places.files.erase(file_);
     }
     places.Changed();
   }
@@ -561,11 +587,17 @@ class Database {
     if (code == ADBC_STATUS_NOT_FOUND && status.message().find("Profile not found") != std::string::npos) {
       return arrow::Status::IOError("There is no profile of that name on this machine: ", profile_);
     }
-    if (const std::string driver = DriverOfProfile(TextOfProfile(profile_));
-        code == ADBC_STATUS_NOT_FOUND && !driver.empty() && std::all_of(driver.begin(), driver.end(), [](unsigned char c) { return std::isalnum(c) != 0 || c == '_' || c == '-'; })) {
+    const std::string driver = DriverOfProfile(TextOfProfile(profile_));
+    const bool name = !driver.empty() && std::all_of(driver.begin(), driver.end(), [](unsigned char c) { return std::isalnum(c) != 0 || c == '_' || c == '-'; });  // and no path
+    if (DriverIsMissing(problem, code) && name) {
       return arrow::Status::IOError("There is no '", driver, "' driver on this machine, which ", profile_, " names (`dbc install ", driver, "` may get it)");
     }
     return arrow::Status::IOError(step, " that ", profile_, " names", problem.SqlState(), ". Why is in the error output of this server, and not here, because it may quote the address and the password");
+  }
+
+  /// Whether there is no manifest and no library of the driver's name. Drivers themselves say NOT_FOUND of a database that is not there.
+  static bool DriverIsMissing(const Problem& problem, AdbcStatusCode code) {
+    return code == ADBC_STATUS_NOT_FOUND && problem.ToStatus(code, "").message().find("[Driver Manager]") != std::string::npos;
   }
 
   arrow::Status Init(const Target& target, const std::string* driver, bool* driver_missing) {
@@ -589,9 +621,9 @@ class Database {
       ARROW_RETURN_NOT_OK(problem.ToStatus(AdbcDatabaseSetOption(&database_, name.c_str(), value.c_str(), problem.slot()), "Could not set the source"));
     }
     const AdbcStatusCode code = AdbcDatabaseInit(&database_, problem.slot());
-    // The driver manager loads the driver here, and says NOT_FOUND when no manifest or library has that
-    // name. Any other failure is the database's: most drivers connect here, or open the file.
-    *driver_missing = code == ADBC_STATUS_NOT_FOUND;
+    // The driver manager loads the driver here. Any failure but a missing driver is the database's: most
+    // drivers connect here, or open the file.
+    *driver_missing = DriverIsMissing(problem, code);
     if (*driver_missing && driver != nullptr) {
       return problem.ToStatus(code, "There is no '" + *driver + "' driver on this machine (`dbc install " + *driver + "` gets one)");
     }
@@ -730,16 +762,16 @@ inline arrow::Result<std::shared_ptr<Database>> Database::Open(const Target& tar
   detail::Places& places = detail::Places::All();
   const std::string text = target.profile.empty() ? std::string() : TextOfProfile(target.profile);
   const std::string profile = target.profile + "\n" + text;  // the file may be edited while this process runs
-  const Dialect said = DialectOf(!target.profile.empty() ? DriverOfProfile(text) : target.drivers.empty() ? std::string() : target.drivers.front());
-  const bool may_lead = !target.profile.empty() && (said == Dialect::kDuckDb || said == Dialect::kOther);
+  const std::string driver = !target.profile.empty() ? DriverOfProfile(text) : target.drivers.empty() ? std::string() : target.drivers.front();
+  const Dialect said = DialectOf(driver);
+  // A driver can be installed under any name. These are the names of others.
+  const bool may_lead = !target.profile.empty() && (said == Dialect::kDuckDb || (said == Dialect::kOther && !OneOf(driver, {"mssql", "databricks", "flightsql"})));
   auto options = target.options;
   std::erase_if(options, [](const auto& option) { return option.first == "path"; });  // that is `file`, by one of its names
 
   // Takes the place of a file. With the lock.
   const auto take = [&](const std::string& file) {
-    detail::Places::Place& place = places.files[file];
-    place = {.database = {}, .options = options, .taken = true};
-    ++places.open;
+    places.files[file] = {.database = {}, .options = options};
     return std::make_unique<detail::Hold>(file);
   };
 
@@ -758,7 +790,7 @@ inline arrow::Result<std::shared_ptr<Database>> Database::Open(const Target& tar
     }
     std::string busy;
     if (unknown || (duckdb && target.attaches)) {
-      if (places.open == 0 && !places.alone) {
+      if (places.files.empty() && !places.alone) {
         places.alone = true;
         hold = std::make_unique<detail::Hold>("");
         break;
@@ -771,10 +803,10 @@ inline arrow::Result<std::shared_ptr<Database>> Database::Open(const Target& tar
     } else {
       for (const auto& [name, place] : places.files) {  // a file can have several names
         std::error_code ignored;
-        if (place.taken && std::filesystem::equivalent(name, file, ignored)) file = name;
+        if (std::filesystem::equivalent(name, file, ignored)) file = name;
       }
       const auto place = places.files.find(file);
-      if (place == places.files.end() || !place->second.taken) {
+      if (place == places.files.end()) {
         hold = take(file);
         break;
       }
@@ -814,12 +846,44 @@ inline arrow::Result<std::shared_ptr<Database>> Database::Open(const Target& tar
   opened->hold_ = std::move(hold);
   std::shared_ptr<Database> database(std::move(opened));
   lock.lock();
-  if (const auto place = places.files.find(file); place != places.files.end() && place->second.taken && !places.alone) {
+  if (const auto place = places.files.find(file); place != places.files.end()) {
     place->second.database = database;
     places.Changed();
   }
   return database;
 }
+
+/// Asks a database to stop when `stop` says so, and again every 200 ms for as long as this object is there. A database
+/// stops what it is doing at the moment when it is asked, and between two messages of its driver that is nothing.
+///
+/// It asks on a thread of its own. A database that hangs does not answer this either, and whoever told the call to stop
+/// has other things to do: that may be the thread that reads the input.
+class Interrupter {
+ public:
+  Interrupter(const std::stop_token& stop, std::function<void()> ask)
+      : ask_(std::move(ask)), on_stop_(stop, [this] {
+          try {
+            asking_ = std::jthread([this](const std::stop_token& over) { Ask(over); });
+          } catch (const std::system_error&) {  // there are no more threads
+            ask_();
+          }
+        }) {}
+
+ private:
+  void Ask(const std::stop_token& over) {
+    std::mutex mutex;
+    std::condition_variable_any pause;
+    std::unique_lock lock(mutex);
+    while (!over.stop_requested()) {
+      ask_();
+      pause.wait_for(lock, over, std::chrono::milliseconds(200), [] { return false; });
+    }
+  }
+
+  const std::function<void()> ask_;
+  std::jthread asking_;
+  std::stop_callback<std::function<void()>> on_stop_;  // last, and so the first to go: nothing starts the thread after that
+};
 
 /// One statement on a connection, which has to outlive it.
 class Statement {
@@ -847,9 +911,13 @@ class Statement {
 
   /// Asks the database to stop this statement. For another thread than the one that waits for it.
   void Cancel() {
+    cancelled_ = true;
     Problem ignored;
     (void)AdbcStatementCancel(&statement_, ignored.slot());
   }
+
+  /// Whether it was told to stop, whatever its driver made of that.
+  [[nodiscard]] bool cancelled() const { return cancelled_; }
 
   arrow::Status SetQuery(const std::string& sql) {
     Problem problem;
@@ -865,6 +933,7 @@ class Statement {
   Statement() = default;
 
   AdbcStatement statement_{};
+  std::atomic<bool> cancelled_{false};
   bool live_ = false;
 };
 

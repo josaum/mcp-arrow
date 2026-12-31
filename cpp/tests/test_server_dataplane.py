@@ -10,6 +10,7 @@ import signal
 import socket
 import stat
 import subprocess
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -25,6 +26,7 @@ from mcp import Client, MCPError, StdioServerParameters
 from mcp_arrow import DataClient
 from mcp_arrow.codec import portable
 from mcp_arrow.envelope import HANDLE_RE, file_digest, host_id
+from test_databases import Relay, until
 
 SCHEMA = json.loads((ROOT / "docs/schemas/transport-envelope.schema.json").read_text())
 KINDS = ["shm-memfd", "flight-uds", "flight-grpc"]
@@ -184,6 +186,8 @@ async def test_a_client_that_no_transport_reaches_gets_the_rows():
     async with Client(stdio(), extensions=[arrow]) as client:
         found = await arrow.call_tool(client, "query_database", {"uri": "sqlite://", "sql": NUMBERS})
         assert found.envelope is None and (await found.table()).to_pylist() == numbers().to_pylist()
+        large = await arrow.call_tool(client, "query_database", {"uri": "sqlite://", "sql": "select 1.2345678901234568e20 as x union all select 9007199254740994.0 union all select 0.5"})
+        assert (await large.table()).to_pylist() == [{"x": 1.2345678901234568e20}, {"x": 9007199254740994.0}, {"x": 0.5}]  # with all its digits, the first is no number that a table could have
         assert "Every row is in structuredContent.rows" in found.result.content[0].text
         many = await arrow.call_tool(client, "query_database", {"uri": "sqlite://", "sql": NUMBERS.replace(str(ROWS), "300000").replace("'row '", "'a longer text for row '")})
         assert many.envelope is None and "rows" not in many.result.structured_content and many.result.structured_content["rowCount"] == 300_000
@@ -252,10 +256,10 @@ async def test_leases(kind):
     arrow = DataClient(transports=[kind], inline_threshold=0)
     async with Client(stdio("--lease-seconds", "2", "--inline-threshold", "0"), extensions=[arrow]) as client:
         kept = await arrow.call_tool(client, "query_database", {"uri": "sqlite://", "sql": NUMBERS})
-        gone = await arrow.call_tool(client, "query_database", {"uri": "sqlite://", "sql": "select 1 as one"})
-        freed = await arrow.call_tool(client, "query_database", {"uri": "sqlite://", "sql": "select 2 as two"})
         before = kept.envelope["lease"]["expiresAt"]
         assert await arrow.extend_lease(client, kept, 20) > before
+        gone = await arrow.call_tool(client, "query_database", {"uri": "sqlite://", "sql": "select 1 as one"})
+        freed = await arrow.call_tool(client, "query_database", {"uri": "sqlite://", "sql": "select 2 as two"})
 
         freed_envelope = dict(freed.envelope)
         assert await arrow.release(client, freed) == 1 and await arrow.release(client, freed_envelope) == 0
@@ -465,6 +469,48 @@ def test_rows_on_their_way_arrive_after_the_input_has_ended(start, tmp_path):
         patient.process.wait(1)
     patient.process.terminate()
     assert patient.process.wait(60) == 0 and len(stalled) == 2
+    # Nor is one that has connected and says nothing.
+    other = start()
+    port = int(other.ok("query_database", {"uri": "sqlite://", "sql": "select 1 as one"})["structuredContent"]["flightLocation"].rsplit(":", 1)[1])
+    with socket.create_connection(("127.0.0.1", port)):
+        assert other.close(timeout=15) == 0
+
+
+def test_rows_on_a_slow_way_arrive_after_the_input_has_ended(start, tmp_path):
+    """The last rows can have left the server and be a long way from the client. It does not close the connection before they are there."""
+    table = pa.table({"x": pa.array([b"x" * (1 << 16)] * 512)})
+    with pa.ipc.new_file(tmp_path / "wide.arrow", table.schema) as writer:
+        writer.write_table(table, max_chunksize=1)
+    server = start()
+    made = server.ok("scan_object_storage", {"uri": str(tmp_path / "wide.arrow")})["structuredContent"]
+    held, go_on = threading.Event(), threading.Event()
+    door = socket.create_server(("127.0.0.1", 0))
+
+    def pass_on():
+        near, far = door.accept()[0], socket.socket()
+        far.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 15)  # what is not taken from here stays with the server
+        far.connect(("127.0.0.1", int(made["flightLocation"].rsplit(":", 1)[1])))
+        threading.Thread(target=Relay.pump, args=(near, far), daemon=True).start()
+        left = table.nbytes - (1 << 18)
+        while data := far.recv(1 << 14):
+            left -= len(data)
+            if left < 0 and not held.is_set():
+                held.set()
+                go_on.wait(60)
+            near.sendall(data)
+
+    threading.Thread(target=pass_on, daemon=True).start()
+    reader = flight.connect(f"grpc+tcp://127.0.0.1:{door.getsockname()[1]}").do_get(flight.Ticket(made["handleId"].encode()))
+    rows = [reader.read_chunk().data.num_rows]
+    threading.Thread(target=lambda: rows.append(reader.read_all().num_rows), daemon=True).start()
+    assert held.wait(30)
+    server.process.stdin.close()
+    with pytest.raises(subprocess.TimeoutExpired):
+        server.process.wait(2)
+    go_on.set()
+    assert server.process.wait(20) == 0
+    until(lambda: sum(rows) == 512)
+    door.close()
 
 
 def test_what_killed_servers_left_is_removed(place, start):

@@ -1,11 +1,16 @@
 """query_database and scan_object_storage: each source answers the same way, and none of them can hurt the server."""
 
+import bz2
+import csv
 import datetime
 import decimal
+import gzip
 import json
 import os
+import subprocess
 import threading
 import time
+import uuid
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -15,7 +20,7 @@ import pyarrow.flight as flight
 import pyarrow.ipc
 import pyarrow.parquet
 import pytest
-from conftest import EXT, text_of
+from conftest import BINARY, EXT, text_of
 from mcp_arrow.fetch import fetch as fetch_envelope
 from mcp_arrow.envelope import host_id
 from test_databases import until
@@ -110,17 +115,25 @@ def test_postgresql(server, pg):
 def test_partitions_are_read_side_by_side(server, warehouse):
     """A warehouse that splits its result is read on as many connections as there are parts, and asked only once."""
     split = warehouse(6)
-    started = time.monotonic()
+    together, alone = threading.Barrier(2), split.do_get
+
+    def do_get(context, ticket):
+        together.wait(30)  # until another part is asked for as well, which fails the query if none is
+        return alone(context, ticket)
+
+    split.do_get = do_get
     found = server.ok("query_database", {"uri": f"flightsql://127.0.0.1:{split.port}", "sql": "select * from big"})
-    took = time.monotonic() - started
+    split.do_get = alone
     table = fetch(found)
     assert split.executions == 1 and sorted(split.fetched) == list(range(6))
-    assert took < 0.9, f"six parts of 0.2 s each took {took:.2f} s: they were not read together"
     assert table.num_rows == 6000 and table["i"].to_pylist() == list(range(6000))  # in the order of the parts, whichever arrived first
 
     cut = server.ok("query_database", {"uri": f"flightsql://127.0.0.1:{split.port}", "sql": "select * from big", "maxRows": 2500})
     assert cut["structuredContent"]["rowCount"] == 2500 and cut["structuredContent"]["truncated"] is True
     assert fetch(cut)["i"].to_pylist() == list(range(2500))
+    many = warehouse(200, rows=10)
+    first = server.ok("query_database", {"uri": f"flightsql://127.0.0.1:{many.port}", "sql": "select * from big", "maxRows": 1})
+    assert fetch(first)["i"].to_pylist() == [0] and len(many.fetched) < 200  # nobody asks for the parts behind the rows that are wanted
 
     whole = warehouse(1)
     assert fetch(server.ok("query_database", {"uri": f"flightsql://127.0.0.1:{whole.port}", "sql": "select 1"})).num_rows == 1000 and whole.executions == 1
@@ -130,11 +143,23 @@ def test_partitions_are_read_side_by_side(server, warehouse):
     assert nothing.executions == 1  # a result with no parts is a result: the query is not run a second time another way
 
 
+def test_a_question_changes_no_rows(server, need, warehouse):
+    """A Flight SQL server says how many rows a result has where others say how many were changed. And DuckDB takes a comment for a statement, without a result."""
+    need("duckdb")
+    source = warehouse(2)
+    told = source.get_flight_info
+    source.get_flight_info = lambda context, descriptor: flight.FlightInfo(source.schema, descriptor, told(context, descriptor).endpoints, 2000, -1)
+    found = server.ok("query_database", {"uri": f"flightsql://127.0.0.1:{source.port}", "sql": "select * from big"})["structuredContent"]
+    assert found["rowCount"] == 2000 and "rowsAffected" not in found
+    assert "It returned no table." in text_of(server.ok("query_database", {"uri": "duckdb://", "sql": "-- nothing yet"}))
+
+
 def peak_memory(server) -> int | None:
     """The most memory the server process has had in use at one time, in bytes. None for a sanitizer build, which keeps freed memory."""
     with open(f"/proc/{server.process.pid}/maps") as maps:
-        if any(library in maps.read() for library in ("libasan", "libtsan")):
-            return None
+        libraries = maps.read()
+    if "libasan" in libraries or "libtsan" in libraries:
+        return None
     with open(f"/proc/{server.process.pid}/status") as status:
         return next(int(line.split()[1]) * 1024 for line in status if line.startswith("VmHWM:"))
 
@@ -151,6 +176,12 @@ def test_the_size_of_a_result_is_what_it_holds(start, tmp_path):
         found = server.ok("scan_object_storage", {"uri": str(tmp_path / name), "format": kind})["structuredContent"]
         assert found["rowCount"] == 1_000_000 and found["truncated"] is False, (name, found["rowCount"])
         assert 8_000_000 <= found["byteSize"] <= 8_400_000, (name, found["byteSize"])
+
+    # Nor are the words of a category there once for every batch: 4 MB of indices, and 0.9 MB of words.
+    words = pa.DictionaryArray.from_arrays(pa.array([n % 40_000 for n in range(1_000_000)], pa.int32()), pa.array([f"word number {n:06}" for n in range(40_000)]))
+    pa.parquet.write_table(pa.table({"word": words}), tmp_path / "words.parquet")
+    found = start("--max-result-bytes", 6 << 20).ok("scan_object_storage", {"uri": str(tmp_path / "words.parquet")})["structuredContent"]
+    assert found["rowCount"] == 1_000_000 and found["byteSize"] < 5_000_000
 
 
 def test_a_result_holds_no_more_than_it_may(start, tmp_path, warehouse):
@@ -208,21 +239,28 @@ def test_partitions_share_what_a_result_may_hold(start, warehouse):
 
 
 class Requests:
-    """The requests a store gets for the files of one folder. They wait for each other until those for `together` files are there at once, or until `patience` seconds have shown that more do not come."""
+    """The requests a store gets for the files of one folder. They wait for each other until those for `together` files are there at once, or until `patience` seconds have shown that more do not come.
 
-    def __init__(self, folder: str, together: int = 0, patience: float = 0):
-        self.folder, self.together, self.patience = folder, together, patience
-        self.paths, self.now, self.most = [], [], 0
+    A Parquet file is asked what is in it first, and for its rows after that. With `rows`, only the latter are counted, and wait."""
+
+    def __init__(self, folder: str, together: int = 0, patience: float = 0, rows: bool = False):
+        self.folder, self.together, self.patience, self.rows = folder, together, patience, rows
+        self.paths, self.now, self.most, self.asked = [], [], 0, set()
         self.changed = threading.Condition()
 
     def answer(self, path: str, respond):
+        with self.changed:
+            first = path not in self.asked
+            self.asked.add(path)
+        if self.rows and first:
+            return respond()
         with self.changed:
             self.paths.append(path)
             self.now.append(path)
             self.most = max(self.most, len(set(self.now)))  # files, not requests: a client asks again when it has waited for long
             self.changed.notify_all()
-            # Up to two files are looked at alone, before the others: the first says what columns there are, and the largest how many rows a file has.
-            if path not in list(dict.fromkeys(self.paths))[:2] and not self.changed.wait_for(lambda: self.most >= self.together, self.patience):
+            # One file is looked at alone, before the others. It says what columns there are.
+            if path != self.paths[0] and not self.changed.wait_for(lambda: self.most >= self.together, self.patience):
                 self.together = 0
         try:
             return respond()
@@ -328,6 +366,23 @@ def test_s3(server, s3):
     assert "sekret" not in said
 
 
+def test_the_key_of_a_store_is_not_repeated(server):
+    """Such keys have slashes. They have to be escaped in a URI, and where they are not, Arrow quotes all of it in its error."""
+    key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    for uri, shown in ((f"s3://AKIDEXAMPLE:{key}@lake/x@y.parquet", "s3://AKIDEXAMPLE:***@lake/x@y.parquet"), (f"abfss://account:{key}==@lake/x.parquet", "abfss://account:***@lake/x.parquet")):
+        said = server.refused("scan_object_storage", {"uri": uri})
+        assert shown in said and not any(part in said for part in key.split("/")), said
+
+
+def test_a_uri_with_characters_that_need_escapes(server, s3):
+    """The answer says what is wrong with the URI, and not that something is missing on the machine."""
+    pa.parquet.write_table(SALES, "lake/my sales/100%.parquet", filesystem=s3.files)
+    for uri, wrong in ((s3("my sales/100%.parquet"), "Cannot parse URI"), (s3("why?.parquet"), "Unexpected query parameter")):
+        said = server.refused("scan_object_storage", {"uri": uri})
+        assert wrong in said and "a space is %20" in said and "module" not in said, said
+    assert fetch(server.ok("scan_object_storage", {"uri": s3("my%20sales/100%25.parquet")})).equals(SALES)
+
+
 def test_azure(server, azure):
     write_lake("lake/az", azure.files)
     whole = server.ok("scan_object_storage", {"uri": azure("az/one.parquet")})
@@ -360,6 +415,7 @@ def test_dictionaries_that_differ_from_file_to_file(start, tmp_path):
         "half floats": [pa.DictionaryArray.from_arrays(pa.array(order, pa.int32()), half) for order in ([0, 1, 2], [2, 0, 0])] + [pa.DictionaryArray.from_arrays(pa.array([1, 0], pa.int32()), half[1:])],
         "in lists": [pa.ListArray.from_arrays(pa.array([0, 2, 3]), pa.array(values).dictionary_encode()) for values in (["a", "b", "a"], ["c", "a", "c"])],
         "zeros": [pa.DictionaryArray.from_arrays(pa.array([0, 1], pa.int8()), pa.array(values)) for values in ([0.0, float("nan")], [-0.0, float("nan")])],
+        "beside UUIDs": [pa.StructArray.from_arrays([ids(2), pa.DictionaryArray.from_arrays(pa.array([0, 1], pa.int8()), pa.array(values))], ["id", "word"]) for values in (["a", None], [None, "c"])],
     }.items():
         folder = tmp_path / name
         folder.mkdir()
@@ -371,6 +427,226 @@ def test_dictionaries_that_differ_from_file_to_file(start, tmp_path):
         assert result["structuredContent"]["rowCount"] == len(expected), name
         for table in (fetch(result), fetch_envelope(result["_meta"][EXT])):  # over Flight, and from the IPC file in shared memory
             assert repr(table["v"].to_pylist()) == repr(expected), name  # repr: a NaN is itself, and -0.0 is not 0.0
+
+
+def test_a_dictionary_is_read_as_what_it_is(start, tmp_path):
+    """Arrow takes dictionary types for the same that both have a UUID in their values. The decimals beside it are converted all the same, and files that differ are not mixed up."""
+    server = start("--inline-threshold", "0")
+    accounts = pa.StructArray.from_arrays([ids(4), pa.array([decimal.Decimal(text) for text in ("10.50", "20.25", "30.75", "40.00")], pa.decimal64(10, 2))], ["customer", "balance"])
+    (tmp_path / "files").mkdir()
+
+    def write(name, indices, values):
+        table = pa.table({"account": pa.DictionaryArray.from_arrays(indices, values)})
+        with pa.ipc.new_file(tmp_path / name, table.schema) as writer:
+            writer.write_table(table)
+        return table["account"].to_pylist()
+
+    expected = write("files/1.arrow", pa.array([0, 1, 2, 3, 0, None], pa.int8()), accounts)
+    for kind in ("shm-memfd", "flight-grpc"):
+        result = server.ok("scan_object_storage", {"uri": str(tmp_path / "files/1.arrow"), "previewRows": 6}, meta={EXT: {"version": "1.0.0", "transports": [kind], "hostId": host_id()}})
+        assert fetch_envelope(result["_meta"][EXT])["account"].to_pylist() == expected, kind
+        assert [row["account"] and row["account"]["balance"] for row in rows_of(result)] == ["10.50", "20.25", "30.75", "40.00", "10.50", None], kind
+
+    for indices, values in ((pa.array([1, 0], pa.int32()), accounts), (pa.array([1, 0], pa.int8()), pa.ListArray.from_arrays([0, 1, 2], ids(2)))):
+        write("files/2.arrow", indices, values)
+        assert "changed its columns between batches" in server.refused("scan_object_storage", {"uri": str(tmp_path / "files"), "format": "ipc"})
+
+
+def test_partitions_that_differ_are_refused(server, warehouse):
+    """Every partition is a stream with types of its own. These two are the same to Arrow, but cannot be parts of one column."""
+    values = pa.ListArray.from_arrays([0, 1, 2], ids(2)), pa.StructArray.from_arrays([ids(2)], ["id"])
+    parts = [pa.table({"account": pa.DictionaryArray.from_arrays(pa.array([1, 0], pa.int8()), each)}) for each in values]
+    source = warehouse(2)
+    source.schema = parts[0].schema
+    source.do_get = lambda context, ticket: flight.RecordBatchStream(parts[int(ticket.ticket.decode().split("-")[1])])
+    assert "changed its columns between batches" in server.refused("query_database", {"uri": f"flightsql://127.0.0.1:{source.port}", "sql": "select 1"})
+
+
+def ids(count: int) -> pa.Array:
+    return pa.array([uuid.UUID(int=n + 1).bytes for n in range(count)], pa.uuid())
+
+
+def converted(kind: pa.DataType) -> bool:
+    """Whether a type is one that every Arrow library reads: no run ends, no list views and no narrow decimals, at any depth."""
+    if pa.types.is_dictionary(kind):
+        return converted(kind.value_type)
+    if isinstance(kind, pa.BaseExtensionType):
+        return converted(kind.storage_type)
+    odd = (pa.types.is_run_end_encoded, pa.types.is_list_view, pa.types.is_large_list_view, pa.types.is_decimal32, pa.types.is_decimal64)
+    return not any(test(kind) for test in odd) and all(converted(kind.field(n).type) for n in range(kind.num_fields))
+
+
+def test_layouts_are_converted_wherever_they_are(server, tmp_path):
+    """Values of every type, in run ends and in list views that are out of order, by themselves and inside other types. They come as they were, and so do the types that say what they mean."""
+    from test_transports import every_type
+
+    values = {name: column.combine_chunks() for name, column in zip(every_type().column_names, every_type().columns)}
+    notes = pa.array(["{}", None, '"a note of more than twelve letters"'], pa.string_view())
+    values |= {"flag": pa.ExtensionArray.from_storage(pa.bool8(), pa.array([1, None, 0], pa.int8())), "notes": pa.ExtensionArray.from_storage(pa.json_(pa.string_view()), notes)}
+    layouts = {
+        "runs": lambda a: pa.RunEndEncodedArray.from_arrays(pa.array([1, 3, 4], pa.int16()), a),
+        "views": lambda a: pa.ListViewArray.from_arrays(pa.array([1, 0, 0, 2], pa.int32()), pa.array([2, 1, 3, 0], pa.int32()), a),
+    }
+    around = {
+        "": lambda a: a,
+        "struct of ": lambda a: pa.StructArray.from_arrays([a], ["f"]),
+        "dictionary of ": lambda a: pa.DictionaryArray.from_arrays(pa.array([3, 0, None, 0], pa.int8()), a),
+        "union of ": lambda a: pa.UnionArray.from_sparse(pa.array([0, 1, 0, 0], pa.int8()), [a, pa.array([1, 2, 3, 4])]),
+        "extension of ": lambda a: pa.ExtensionArray.from_storage(pa.opaque(a.type, "odd", "test"), a),
+    }
+    table = pa.table({f"{outer}{layout} of {name}": wrap(make(column)) for outer, wrap in around.items() for layout, make in layouts.items() for name, column in values.items()
+                      if layout == "views" or outer not in ("dictionary of ", "extension of ")})  # Arrow cannot write a dictionary of runs, nor one extension type as the storage of another
+    with pa.ipc.new_file(tmp_path / "every.arrow", table.schema) as writer:
+        writer.write_table(table)
+    found = fetch(server.ok("scan_object_storage", {"uri": str(tmp_path / "every.arrow"), "previewRows": 0}))
+    for name in table.column_names:
+        assert converted(found.schema.field(name).type) and repr(found[name].to_pylist()) == repr(table[name].to_pylist()), (name, found.schema.field(name).type)
+
+
+def test_lists_without_items_are_cut_like_any_others(start, tmp_path):
+    """A union that has no rows in a file has no buffers there. Lists of those are cut at the rows and at the bytes that a result may have."""
+    members = [pa.array([], pa.int64()), pa.array([], pa.string())]
+    unions = {"dense": pa.UnionArray.from_dense(pa.array([], pa.int8()), pa.array([], pa.int32()), members), "sparse": pa.UnionArray.from_sparse(pa.array([], pa.int8()), members)}
+    table = pa.table({"id": range(1000), **{name: pa.ListArray.from_arrays(pa.array([0] * 1001, pa.int32()), union) for name, union in unions.items()}})
+    with pa.ipc.new_file(tmp_path / "empty.arrow", table.schema) as writer:
+        writer.write_table(table)
+    for limit, wanted, rows in ((1 << 20, 1000, 1000), (1 << 20, 2, 2), (8000, 1000, 499)):  # 16 bytes a row, and 8 for the ends of the last lists
+        result = start("--max-result-bytes", limit).ok("scan_object_storage", {"uri": str(tmp_path / "empty.arrow"), "maxRows": wanted})
+        assert result["structuredContent"]["truncated"] is (rows < 1000) and fetch(result).to_pylist() == table.slice(0, rows).to_pylist()
+
+
+def test_files_need_not_have_the_same_columns(server, tmp_path):
+    """A column that was added later is there, and is null before. One whose type has changed has a type that holds both."""
+    day, moment = datetime.date(2024, 1, 31), datetime.datetime(2024, 2, 1, 5, 30)
+    months = [
+        pa.table({"id": pa.array([1], pa.int32()), "amount": [10], "price": [7], "note": pa.nulls(1), "day": [day], "tags": [{"a": 1}]}),
+        pa.table({"id": pa.array([2**40], pa.int64()), "amount": [30.5], "price": [decimal.Decimal("3.50")], "note": ["late"], "day": pa.array([moment], pa.timestamp("us")), "tags": [{"a": 2, "b": "x"}], "added": ["new"]}),
+        pa.table({"id": pa.array([3], pa.int64())}),
+    ]
+    rows = [
+        {"id": 1, "amount": 10.0, "price": decimal.Decimal("7.00"), "note": None, "day": datetime.datetime(2024, 1, 31), "tags": {"a": 1, "b": None}, "added": None},
+        {"id": 2**40, "amount": 30.5, "price": decimal.Decimal("3.50"), "note": "late", "day": moment, "tags": {"a": 2, "b": "x"}, "added": "new"},
+        {"id": 3, "amount": None, "price": None, "note": None, "day": None, "tags": None, "added": None},
+    ]
+    for kind in ("parquet", "ipc"):
+        folder = tmp_path / kind
+        folder.mkdir()
+        for n, month in enumerate(months):
+            if kind == "parquet":
+                pa.parquet.write_table(month, folder / f"{n}")
+            else:
+                with pa.ipc.new_file(folder / f"{n}", month.schema) as writer:
+                    writer.write_table(month)
+        source = {"uri": str(folder), "format": kind}
+        assert fetch(server.ok("scan_object_storage", source)).to_pylist() == rows, kind
+        assert fetch(server.ok("scan_object_storage", {**source, "columns": ["added", "id"], "filter": {"amount": 30.5}})).to_pylist() == [{"added": "new", "id": 2**40}]
+        assert fetch(server.ok("scan_object_storage", {**source, "columns": ["id"], "filter": {"price": 7}})).to_pylist() == [{"id": 1}]
+
+    # Text and numbers have no such type. What is in the first file decides, and the answer says so.
+    for name, column in (("a", ["5"]), ("b", [6])):
+        (tmp_path / "mixed").mkdir(exist_ok=True)
+        pa.parquet.write_table(pa.table({"code": column, f"only {name}": [1]}), tmp_path / "mixed" / f"{name}.parquet")
+    mixed = server.ok("scan_object_storage", {"uri": str(tmp_path / "mixed")})
+    assert fetch(mixed).to_pylist() == [{"code": "5", "only a": 1, "only b": None}, {"code": "6", "only a": None, "only b": 1}]
+    assert "do not have the same type in all files, and are read as in the first: 'code' as string." in text_of(mixed)
+    assert "same type" not in text_of(server.ok("scan_object_storage", {"uri": str(tmp_path / "mixed"), "columns": ["only a"]})) + text_of(server.ok("scan_object_storage", {"uri": str(tmp_path / "parquet")}))
+
+
+def test_a_store_is_asked_for_the_columns_of_some_files(server, s3, watch):
+    """Each file takes a request. Of a large number some are asked, the last among them, and the answer says so."""
+    for n in range(100):
+        pa.parquet.write_table(pa.table({"n": [n], **({"added": ["x"]} if n == 99 else {})}), f"lake/hundred/{n:02}.parquet", filesystem=s3.files)
+    requests = watch("hundred")
+    few = server.ok("scan_object_storage", {"uri": s3("hundred"), "maxRows": 1})
+    assert fetch(few).to_pylist() == [{"n": 0, "added": None}] and len(set(requests.paths)) <= 65
+    assert "The columns are those of 64 of the 100 files." in text_of(few)
+    assert "100 files" not in text_of(server.ok("scan_object_storage", {"uri": s3("hundred"), "columns": ["n"], "maxRows": 1}))
+    assert "no single column named 'other' there. The columns are: n, added. The columns are those of 64" in server.refused("scan_object_storage", {"uri": s3("hundred"), "columns": ["other"], "maxRows": 1})
+    whole = fetch(server.ok("scan_object_storage", {"uri": s3("hundred")}))
+    assert whole["n"].to_pylist() == list(range(100)) and whole["added"].to_pylist() == [None] * 99 + ["x"]
+
+
+def test_a_place_without_anything_to_read(server, tmp_path):
+    """That is an error, and not a table without columns."""
+    (tmp_path / "skipped" / "_temporary").mkdir(parents=True)
+    (tmp_path / "skipped" / "_SUCCESS").write_text("")
+    (tmp_path / "skipped" / "_temporary" / "x.parquet").write_text("half of a file")
+    for arguments in ({}, {"columns": ["n"]}, {"filter": {"n": 1}}, {"format": "csv"}):
+        assert "There are no files to read at that location" in server.refused("scan_object_storage", {"uri": str(tmp_path / "skipped"), **arguments})
+    pa.parquet.write_table(SALES.select([]), tmp_path / "bare.parquet")
+    assert "no columns" in server.refused("scan_object_storage", {"uri": str(tmp_path / "bare.parquet")})
+
+
+def test_a_file_with_two_columns_of_one_name(server, tmp_path, need):
+    """Arrow does not scan it. The answer names the columns, and another way to read them."""
+    need("duckdb")
+    twice = pa.Table.from_arrays([pa.array([1]), pa.array([2]), pa.array([3]), pa.array([4])], names=["id", "b", "id", "b"])
+    pa.parquet.write_table(twice, tmp_path / "twice.parquet")
+    said = server.refused("scan_object_storage", {"uri": str(tmp_path / "twice.parquet")})
+    assert "several columns of one name" in said and "in this one that is 'b', 'id'. Rename them" in said
+    assert rows_of(server.ok("query_database", {"uri": "duckdb://", "sql": said[said.index("select * from read_parquet"):]})) == [{"id": 1, "b": 2, "id_1": 3, "b_1": 4}]
+
+
+def test_csv_files_as_people_have_them(server, tmp_path):
+    """With line breaks in their values, compressed, with tabs, and with types that differ from month to month."""
+    addresses = [[str(n), f"{n} Main Street\nSpringfield"] for n in range(60_000)]
+    with open(tmp_path / "addresses.csv", "w", newline="") as file:  # 2 MB, and the reader takes 1 MB at a time
+        csv.writer(file).writerows([["id", "address"], *addresses])
+    found = fetch(server.ok("scan_object_storage", {"uri": str(tmp_path / "addresses.csv")}))
+    assert found["id"].to_pylist() == list(range(60_000)) and found["address"].to_pylist() == [row[1] for row in addresses]
+
+    plain, zstd = b"id,city\n1,Oslo\n2,Rome\n", pa.BufferOutputStream()
+    with pa.CompressedOutputStream(zstd, "zstd") as file:
+        file.write(plain)
+    tabs = plain.replace(b",", b"\t")
+    for ending, data in {".csv.gz": gzip.compress(plain), ".csv.bz2": bz2.compress(plain), ".csv.zst": zstd.getvalue().to_pybytes(), ".tsv": tabs,
+                         ".tsv.gz": gzip.compress(tabs), ".CSV": plain}.items():
+        folder = tmp_path / ending.replace(".", "-")
+        folder.mkdir()
+        for name in ("a", "b"):
+            (folder / (name + ending)).write_bytes(data)
+        assert fetch(server.ok("scan_object_storage", {"uri": f"{folder}/a{ending}"})).to_pydict() == {"id": [1, 2], "city": ["Oslo", "Rome"]}, ending
+        assert fetch(server.ok("scan_object_storage", {"uri": f"{folder}/", "format": "csv"})).to_pydict() == {"id": [1, 2, 1, 2], "city": ["Oslo", "Rome"] * 2}, ending
+
+    (tmp_path / "semicolons.csv").write_text("id;city\n1;Oslo\n")
+    said = text_of(server.ok("scan_object_storage", {"uri": str(tmp_path / "semicolons.csv")}))
+    assert "these values are not separated by commas" in said and f"read_csv('{tmp_path}/semicolons.csv')" in said, said
+    assert "separated" not in text_of(server.ok("scan_object_storage", {"uri": str(tmp_path / "-csv-gz"), "format": "csv"}))
+    (tmp_path / "prices.csv").write_text("id;price\n1;1,5\n")  # where a comma is in the numbers
+    assert "these values may be separated by something else than commas" in server.refused("scan_object_storage", {"uri": str(tmp_path / "prices.csv")})
+
+    (tmp_path / "months").mkdir()
+    for name, text in {"1": "id,amount,zip,note\n1,10,12345,\n", "2": "id,amount,zip,note\n2,10.5,K1A 0B1,late\n"}.items():
+        (tmp_path / "months" / f"{name}.csv").write_text(text)
+    assert fetch(server.ok("scan_object_storage", {"uri": str(tmp_path / "months"), "format": "csv"})).to_pydict() == {"id": [1, 2], "amount": [10.0, 10.5], "zip": ["12345", "K1A 0B1"], "note": ["", "late"]}
+
+
+def test_a_csv_column_that_changes_its_type_late(server, tmp_path, need):
+    """The types come from the first megabyte. The answer names two ways to get at the rows."""
+    need("duckdb")
+    (tmp_path / "late.csv").write_text("id,code\n" + "1,1\n" * 300_000 + "2,K1A 0B1\n")
+    said = server.refused("scan_object_storage", {"uri": str(tmp_path / "late.csv")})
+    assert said.startswith("Column 'code' of late.csv looked like int64 in the first megabyte") and "K1A 0B1" in said
+    assert "Leave the column out with 'columns'" in said
+    assert server.ok("scan_object_storage", {"uri": str(tmp_path / "late.csv"), "columns": ["id"]})["structuredContent"]["rowCount"] == 300_001
+    text = server.ok("query_database", {"uri": "duckdb://", "sql": said[said.index("select * from read_csv"):]})
+    assert fetch(text)["code"].to_pylist()[-2:] == ["1", "K1A 0B1"]
+
+
+def test_a_description_whose_column_is_left_out(server, tmp_path):
+    """A file can say how its rows read as JSON-LD. Without a column that this needs, the table is held without it, and the answer says why."""
+    table = pa.table({"id": [1, 2], "name": ["a", "b"]}).replace_schema_metadata({"owner": "me", "jsonld:subject_template": "https://example.org/c/{id}", "jsonld:type": "https://example.org/Customer"})
+    pa.parquet.write_table(table, tmp_path / "t.parquet")
+
+    def scan(**more):
+        found = server.ok("scan_object_storage", {"uri": str(tmp_path / "t.parquet"), **more})
+        return found, text_of(server.ok("export_handle_jsonld", {"handleId": found["structuredContent"]["handleId"]}))
+
+    whole, exported = scan()
+    assert '"@id":"https://example.org/c/1"' in exported and "without" not in text_of(whole)
+    part, exported = scan(columns=["name"])
+    assert '"@graph":[{"name":"a"},{"name":"b"}]' in exported and fetch(part).schema.metadata == {b"owner": b"me"}
+    assert "held without the JSON-LD description of the files" in text_of(part) and "uses 'id'" in text_of(part)
 
 
 def test_a_partition_can_be_null(server, tmp_path):
@@ -413,6 +689,16 @@ def test_a_filter_keeps_the_rows_that_have_the_values(server, tmp_path):
         assert rows("t.parquet", wanted) == found and rows("t.arrow", wanted) == found, wanted
     assert rows("t.parquet", {"n": [3, 4]}, maxRows=1) == [3]  # the rows that are counted are those that were asked for
 
+    # An answer shows all of these as null, and only one is. The others have names of their own.
+    pa.parquet.write_table(pa.table({"n": range(4), "x": [float("nan"), float("inf"), float("-inf"), None]}), tmp_path / "x.parquet")
+    for wanted, found in (("NaN", [0]), ("inf", [1]), ("-inf", [2]), (None, [3])):
+        assert rows("x.parquet", {"x": wanted}) == found, wanted
+    # A file outside the key=value directories has none of the rows with that value, however few are wanted.
+    (tmp_path / "keyed" / "year=2024").mkdir(parents=True)
+    pa.parquet.write_table(pa.table({"n": range(100)}), tmp_path / "keyed" / "a.parquet")
+    pa.parquet.write_table(pa.table({"n": range(100, 200)}), tmp_path / "keyed" / "year=2024" / "b.parquet")
+    assert rows("keyed", {"year": 2024}, maxRows=2) == [100, 101] and rows("keyed", {"year": None}, maxRows=2) == [0, 1]
+
     (tmp_path / "t.csv").write_text("n,city,day\n1,Oslo,2024-01-31\n2,Rome,2024-02-01\n3,Oslo,\n")
     assert rows("t.csv", {"city": "Oslo"}) == [1, 3] and rows("t.csv", {"day": "2024-02-01"}) == [2] and rows("t.csv", {"day": None}) == [3]
 
@@ -433,6 +719,8 @@ def test_a_filter_takes_files_of_every_type(server, tmp_path):
     odd = pa.table({
         "n": [0, 1, 2, 3], "view": pa.array(words, pa.string_view()), "in a list": pa.array([[word] for word in words], pa.list_(pa.string_view())),
         "coded": pa.DictionaryArray.from_arrays(pa.array([0, 1, None, 0], pa.uint32()), pa.array(words[:2], pa.string_view())), "runs": pc.run_end_encode(pa.array(words)),
+        "ids": pa.RunEndEncodedArray.from_arrays(pa.array([1, 2, 4], pa.int32()), ids(3)),
+        "notes": pa.ExtensionArray.from_storage(pa.json_(pa.string_view()), pa.array(["{}", "[]", None, "1"], pa.string_view())),
     })
     with pa.ipc.new_file(tmp_path / "odd.arrow", odd.schema) as writer:
         writer.write_table(odd, max_chunksize=3)
@@ -442,6 +730,8 @@ def test_a_filter_takes_files_of_every_type(server, tmp_path):
             for word, rows in ((words[1], [1]), ("a", [0, 3]), (None, [2])):
                 found = fetch(server.ok("scan_object_storage", {"uri": str(tmp_path / name), "filter": {column: word}}))
                 assert found["n"].to_pylist() == rows and found["in a list"].to_pylist() == [[word]] * len(rows), (name, column, word)
+    beside = fetch(server.ok("scan_object_storage", {"uri": str(tmp_path / "odd.arrow"), "filter": {"n": [1, 3]}}))
+    assert beside["ids"].to_pylist() == ids(3).take(pa.array([1, 2])).to_pylist() and beside["notes"].to_pylist() == ["[]", "1"]  # which still are UUIDs and JSON
 
 
 def test_a_filter_that_cannot_work_says_why(server, tmp_path):
@@ -514,6 +804,22 @@ def test_a_filter_reads_only_what_can_have_the_rows(server, tmp_path, s3, watch)
         assert opened == {"days/day=1/region=eu", *(f"days/{place}" for place in places)}, wanted  # the first file says what columns there are
 
 
+def test_a_filter_does_not_read_the_columns_that_are_left_out(server, tmp_path):
+    """Arrow takes a list of as many columns as an Arrow file has for all of them, even if one of them is in it twice: because it was asked for, and is filtered by."""
+    noise = pa.FixedSizeBinaryArray.from_buffers(pa.binary(1024), 20 << 10, [None, pa.py_buffer(os.urandom(20 << 20))])
+    table = pa.table({"id": pa.array(range(20 << 10)), "noise": noise})
+    for year in (2023, 2024):
+        (tmp_path / f"year={year}").mkdir()
+        with pa.ipc.new_file(tmp_path / f"year={year}" / "part.arrow", table.schema) as writer:
+            writer.write_table(table, max_chunksize=1024)
+    for uri, columns, rows in ((tmp_path / "year=2024" / "part.arrow", ["id"], [{"id": 7}]), (tmp_path, ["id", "year"], [{"id": 7, "year": 2023}, {"id": 7, "year": 2024}])):
+        before = bytes_read(server)
+        found = server.ok("scan_object_storage", {"uri": str(uri), "format": "ipc", "columns": columns, "filter": {"id": 7}})
+        assert sorted(fetch(found).to_pylist(), key=str) == rows
+        took = bytes_read(server) - before
+        assert took < 4 << 20, f"{took >> 20} MiB were read for a column of 160 kB"
+
+
 def test_small_files_are_read_side_by_side_from_a_store(start, s3, watch):
     """A request to a store is mostly waiting, so many small files are waited for at once. Not where a few files have the rows that are wanted, though, and not where files are large, on the store or in memory."""
     def write(folder, count, columns):
@@ -529,9 +835,17 @@ def test_small_files_are_read_side_by_side_from_a_store(start, s3, watch):
     found = start().ok("scan_object_storage", {"uri": s3("small"), "previewRows": 0})
     assert requests.most >= 16, f"at most {requests.most} files were being read at once"
     assert fetch(found)["n"].to_pylist() == [n for n in range(48) for _ in range(100)]  # in the order of the files, whichever arrived first
+    requests = watch("small", together=16, patience=20, rows=True)
+    assert start().ok("scan_object_storage", {"uri": s3("small"), "previewRows": 0})["structuredContent"]["rowCount"] == 4800
+    assert requests.most >= 16, f"the rows of at most {requests.most} files were being read at once"
+
+    # To ask what columns there are is nothing but waiting, also where only a few rows are wanted.
+    requests = watch("small", together=16, patience=20)
+    assert start().ok("scan_object_storage", {"uri": s3("small"), "maxRows": 5})["structuredContent"]["rowCount"] == 5
+    assert requests.most >= 16, f"at most {requests.most} files were being asked for their columns at once"
 
     for folder, limit, rows in (("few", 1 << 30, 5), ("large", 1 << 20, 5_000_000), ("dense", 1 << 20, 5_000_000)):
-        requests = watch(folder, together=5, patience=0.5)
+        requests = watch(folder, together=5, patience=0.5, rows=True)
         found = start("--max-result-bytes", limit).ok("scan_object_storage", {"uri": s3(folder), "maxRows": rows, "previewRows": 0})
         assert found["structuredContent"]["truncated"] is True
         assert requests.most <= 4, f"{requests.most} files of '{folder}' were being read at once"
@@ -555,7 +869,7 @@ def test_a_cancelled_scan_asks_for_no_more_files(server, s3, watch):
 
 
 def test_the_bytes_of_a_file_count_against_the_limit(start, tmp_path, s3):
-    """What is read from a file is in memory before anything is decoded from it. A file that is too large for the server is refused before it is read."""
+    """What is read from a file is in memory before anything is decoded from it. A record batch that is too large for the server is refused before it is read. A row group is read in parts, and may have any size."""
     noise = pa.table({"noise": pa.FixedSizeBinaryArray.from_buffers(pa.binary(1024), 64 << 10, [None, pa.py_buffer(os.urandom(64 << 20))])})
     for folder, files in ((str(tmp_path), None), ("lake/raw", s3.files)):
         pa.parquet.write_table(noise, f"{folder}/one.parquet", filesystem=files, compression="none", use_dictionary=False)
@@ -566,11 +880,87 @@ def test_the_bytes_of_a_file_count_against_the_limit(start, tmp_path, s3):
             server = start("--max-result-bytes", 8 << 20, "--max-held-bytes", 8 << 20)
             server.result("server/discover")
             before = peak_memory(server)
-            said = server.refused("scan_object_storage", {"uri": uri})
-            assert said.startswith("Reading this would take more memory than the server allows (16.8 MB for all scans together; 67."), (uri, said)
+            if name == "one.arrow":
+                said = server.refused("scan_object_storage", {"uri": uri})
+                assert said.startswith("Reading this would take more memory than the server allows (16.8 MB for all scans together; 67.") and "fewer rows may not help" in said, (uri, said)
+            else:
+                few = server.ok("scan_object_storage", {"uri": uri, "maxRows": 10})
+                assert fetch(few)["noise"].to_pylist() == noise["noise"].slice(0, 10).to_pylist(), uri
+                before = before and peak_memory(server)  # with the module for the store loaded
+                cut = server.ok("scan_object_storage", {"uri": uri, "previewRows": 0})["structuredContent"]
+                assert (cut["rowCount"], cut["byteSize"], cut["truncated"]) == (8 << 10, 8 << 20, True), uri
             if before is not None:
                 grew = peak_memory(server) - before
-                assert grew < 32 << 20, f"{uri}: {grew >> 20} MiB were used to refuse 64 MiB"
+                assert grew < 32 << 20, f"{uri}: {grew >> 20} MiB were used for 64 MiB"
+
+
+def test_a_column_that_is_not_needed_is_not_read(start, tmp_path):
+    """An Arrow file with an id and an embedding: to find an id, the embeddings stay where they are, however large they are."""
+    embeddings = pa.FixedSizeBinaryArray.from_buffers(pa.binary(1024), 20_000, [None, pa.py_buffer(bytes(20_000 << 10))])
+    table = pa.table({"id": pa.array(range(20_000), pa.int64()), "embedding": embeddings})
+    with pa.ipc.new_file(tmp_path / "t.arrow", table.schema) as writer:
+        writer.write_table(table)
+    server = start("--max-result-bytes", 4 << 20, "--max-held-bytes", 4 << 20)
+    uri = str(tmp_path / "t.arrow")
+    assert "more memory than the server allows" in server.refused("scan_object_storage", {"uri": uri, "filter": {"id": 7}})
+    assert server.ok("scan_object_storage", {"uri": uri, "columns": ["id"]})["structuredContent"]["rowCount"] == 20_000
+    assert rows_of(server.ok("scan_object_storage", {"uri": uri, "columns": ["id"], "filter": {"id": 7}})) == [{"id": 7}]
+
+
+def test_only_the_names_of_directories_are_wanted(start, tmp_path):
+    """Then the rows are counted, and what is in the files stays there."""
+    for year in (2023, 2024):
+        (tmp_path / f"year={year}").mkdir()
+        table = pa.table({"text": pa.array(["x" * 1000] * 8000), "n": pa.array([1] * 8000, pa.int8())})
+        with pa.ipc.new_file(tmp_path / f"year={year}" / "t.arrow", table.schema) as writer:
+            writer.write_table(table)
+    server = start("--max-result-bytes", 2 << 20, "--max-held-bytes", 2 << 20)
+    found = fetch(server.ok("scan_object_storage", {"uri": str(tmp_path), "format": "ipc", "columns": ["year"]}))
+    assert found["year"].to_pylist() == [2023] * 8000 + [2024] * 8000
+
+
+def test_a_scan_that_runs_out_of_memory_is_not_cut_there(start, tmp_path):
+    """The record batch fits, and a copy of its first 10 MB does not fit beside it. To return what was copied up to then, as if it ended at a limit, would be wrong."""
+    table = pa.table({"n": pa.array(range(1_500_000), pa.int64())})  # 12 MB
+    with pa.ipc.new_file(tmp_path / "one.arrow", table.schema) as writer:
+        writer.write_table(table)
+    server = start("--max-result-bytes", 10_000_000, "--max-held-bytes", 10_000_000)
+    assert "more memory than the server allows (20.0 MB" in server.refused("scan_object_storage", {"uri": str(tmp_path / "one.arrow")})
+    found = server.ok("scan_object_storage", {"uri": str(tmp_path / "one.arrow"), "maxRows": 500_000})
+    assert found["structuredContent"]["rowCount"] == 500_000 and "cut at maxRows=500000" in text_of(found)
+
+
+def test_a_small_file_can_take_much_memory(start, tmp_path):
+    """Compressed, a text of 60 MB is a few kilobytes. It is counted when it is decoded, and refused."""
+    for kind in ("parquet", "ipc"):
+        texts = pa.table({"text": ["-" * (60 << 20)]})
+        if kind == "parquet":
+            pa.parquet.write_table(texts, tmp_path / kind, compression="zstd", use_dictionary=False)
+        else:
+            with pa.ipc.new_file(tmp_path / kind, texts.schema, options=pa.ipc.IpcWriteOptions(compression="zstd")) as writer:
+                writer.write_table(texts)
+        assert os.path.getsize(tmp_path / kind) < 1 << 16
+        server = start("--max-result-bytes", 1 << 20, "--max-held-bytes", 1 << 20)
+        server.result("server/discover")
+        before = peak_memory(server)
+        assert "more memory than the server allows (2.1 MB" in server.refused("scan_object_storage", {"uri": str(tmp_path / kind), "format": kind, "maxRows": 1})
+        if before is not None:
+            assert peak_memory(server) - before < 32 << 20, kind
+
+
+def test_a_scan_takes_little_memory_beside_its_result(start, tmp_path):
+    """However large the row groups are, and however many files there are. It works every time, and ends at the same row."""
+    (tmp_path / "large").mkdir()
+    for n in range(4):
+        table = pa.table({"n": pa.array(range(n * 500_000, (n + 1) * 500_000)), "noise": pa.FixedSizeBinaryArray.from_buffers(pa.binary(16), 500_000, [None, pa.py_buffer(os.urandom(8_000_000))])})
+        pa.parquet.write_table(table, tmp_path / "large" / f"{n}.parquet", compression="none", use_dictionary=False)  # 12 MB in one row group
+    server = start("--max-result-bytes", 8_000_000, "--max-held-bytes", 8_000_000)
+    whole = [server.ok("scan_object_storage", {"uri": str(tmp_path / "large"), "previewRows": 0}) for _ in range(5)]
+    assert len({result["structuredContent"]["rowCount"] for result in whole}) == 1 and whole[0]["structuredContent"]["byteSize"] > 7_900_000
+    assert "cut at this server's limit of 8.0 MB" in text_of(whole[0])
+    for _ in range(5):
+        assert fetch(server.ok("scan_object_storage", {"uri": str(tmp_path / "large"), "maxRows": 10}))["n"].to_pylist() == list(range(10))
+        assert fetch(server.ok("scan_object_storage", {"uri": str(tmp_path / "large"), "filter": {"n": [3, 1_999_999]}}))["n"].to_pylist() == [3, 1_999_999]
 
 
 def test_files_that_are_not_what_they_say(server, tmp_path):
@@ -622,8 +1012,11 @@ def test_only_listed_sources(start, tmp_path):
     assert fetch(server.ok("scan_object_storage", {"uri": f"{inside}/one.parquet"})).equals(SALES)
     assert fetch(server.ok("scan_object_storage", {"uri": f"file://{outside}/one.parquet"})).equals(SALES)  # exactly what was listed
     assert server.ok("query_database", {"uri": "sqlite://:memory:", "sql": "select 1 as one"})["structuredContent"]["rowCount"] == 1
-    for elsewhere in (f"{outside}/one.parquet", f"{tmp_path}/inside-too/one.parquet", f"{inside}/../outside/one.parquet", f"{inside}/%2e%2e/outside/one.parquet",
-                      f"file://{inside}/one.parquet", f"file://{outside}/one.parquet?x=1", "/etc/passwd", str(tmp_path), "s3://bucket/key.parquet"):
+    # A listed place is listed however it is written: as a path or a URI, with "/" at its end or without.
+    for same in (str(inside), f"file://{inside}", f"file://{inside}/", f"file://{inside}/one.parquet", f"{outside}/one.parquet"):
+        assert fetch(server.ok("scan_object_storage", {"uri": same})).equals(SALES), same
+    for elsewhere in (str(outside), f"{outside}/two.parquet", f"{tmp_path}/inside-too/one.parquet", f"{tmp_path}/inside-too", f"{inside}/../outside/one.parquet", f"{inside}/%2e%2e/outside/one.parquet",
+                      f"file://{outside}/one.parquet?x=1", "/etc/passwd", str(tmp_path), "s3://bucket/key.parquet"):
         assert "sources" in server.refused("scan_object_storage", {"uri": elsewhere}), elsewhere
     for elsewhere in (f"sqlite:///{tmp_path}/x.db", "sqlite://", "duckdb://", "postgresql://u:hunter2@db.example/x", "profile://warehouse"):
         said = server.refused("query_database", {"uri": elsewhere, "sql": "select 1"})
@@ -635,6 +1028,22 @@ def test_only_listed_sources(start, tmp_path):
     assert wide.ok("query_database", {"uri": f"sqlite:///{tmp_path}/y.db", "sql": "select 1 as one"})["structuredContent"]["rowCount"] == 1
     assert "There is no profile of that name" in wide.refused("query_database", {"uri": "profile://warehouse", "sql": "select 1"})  # allowed, and looked for
     assert "sources" in wide.refused("query_database", {"uri": "duckdb://", "sql": "select 1"})
+
+    # An entry without anything in it is a mistake, as a variable that is not set makes it. It must not open everything.
+    for entries in ([""], ["", f"{inside}/"]):
+        failed = subprocess.run([str(BINARY), *(part for entry in entries for part in ("--allow", entry))], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        assert failed.returncode == 2 and "--allow needs a source" in failed.stderr, entries
+
+
+def test_a_bucket_is_listed_with_or_without_its_slash(start, s3):
+    """The address of a store like S3 is for whoever starts the server to say, and then the URIs need no parameter for it."""
+    pa.parquet.write_table(SALES, "lake/listed/one.parquet", filesystem=s3.files)
+    address = s3("").split("endpoint_override=")[1].split("&")[0]
+    server = start("--allow", "s3://lake/listed/", env={"AWS_ENDPOINT_URL": f"http://{address}", "AWS_ACCESS_KEY_ID": "AKIDEXAMPLE", "AWS_SECRET_ACCESS_KEY": "sekret-key-value"})
+    for uri in ("s3://lake/listed", "s3://lake/listed/", "s3://lake/listed?region=us-east-1", "s3://lake/listed/one.parquet?region=us-east-1"):
+        assert fetch(server.ok("scan_object_storage", {"uri": uri})).equals(SALES), uri
+    for elsewhere in ("s3://lake", "s3://lake/", "s3://lake/listed-too/one.parquet", s3("listed/one.parquet")):
+        assert "sources" in server.refused("scan_object_storage", {"uri": elsewhere}), elsewhere
 
 
 def test_a_list_of_sources_is_not_left_by_other_ways(start, tmp_path, need):
@@ -659,6 +1068,12 @@ def test_a_list_of_sources_is_not_left_by_other_ways(start, tmp_path, need):
         assert "in the URI could lead to another one" in said, parameter
     for parameter in ("blob_storage_authority=127.0.0.1:1", "dfs_storage_authority=127.0.0.1:1", "enable_tls=false"):
         assert "could lead to another one" in server.refused("scan_object_storage", {"uri": f"abfss://lake@acct.dfs.core.windows.net/q.parquet?{parameter}"}), parameter
+    # What Azure is told about who is asking names no server: it is the parameter after those that is refused.
+    for signs_in in ("sv=2024-08-04&ss=b&srt=co&sp=rl&se=2027-01-01T00:00:00Z&spr=https&sig=abc%2Bdef%3D", "credential_kind=environment", "tenant_id=t&client_id=c&client_secret=s3cret"):
+        said = server.refused("scan_object_storage", {"uri": f"abfss://lake@acct.dfs.core.windows.net/q.parquet?{signs_in}&dfs_storage_authority=127.0.0.1:1"})
+        assert "'dfs_storage_authority' in the URI could lead" in said, said
+        assert "in the URI could lead to another one" in server.refused("scan_object_storage", {"uri": f"s3://reports/q.parquet?{signs_in}"})  # it means nothing to other stores
+    assert "'sslmode' in the URI could make the connection less secure" in server.refused("query_database", {"uri": f"{db}x?sslmode=disable", "sql": "select 1"})
     for parameter in ("host=other", "hostaddr=10.0.0.1", "port=2", "service=other", "application_name=a#&host=other", "options=-csearch_path=x"):
         assert "could lead to another one" in server.refused("query_database", {"uri": f"{db}x?{parameter}", "sql": "select 1"}), parameter
         assert "could lead to another one" in server.refused("ingest_arrow_handle", {"handleId": "hdl_" + "0" * 26, "uri": f"{db}x?{parameter}", "table": "t"}), parameter
@@ -668,11 +1083,23 @@ def test_a_list_of_sources_is_not_left_by_other_ways(start, tmp_path, need):
     assert server.ok("scan_object_storage", {"uri": f"{inside}/same.parquet"})["structuredContent"]["rowCount"] == SALES.num_rows
     for path in ("link.parquet", "more/one.parquet"):
         assert "a link on this path leads out of them" in server.refused("scan_object_storage", {"uri": f"{inside}/{path}"}), path
-    # The directory itself has such links in it. One that stays inside does no harm.
+    # What follows a "#" in a URI is no part of the path: the link is followed all the same. In a path it is a letter like any other.
+    assert "a link on this path leads out of them" in server.refused("scan_object_storage", {"uri": f"file://{inside}/link.parquet#part"})
+    assert "nothing at that location" in server.refused("scan_object_storage", {"uri": f"{inside}/link.parquet#part"})
+    # The directory itself has such links in it. One that stays inside does no harm, nor does one in a place that is skipped.
     assert "a link in this directory that leads out of them" in server.refused("scan_object_storage", {"uri": f"{inside}/"})
-    os.mkdir(inside / "plain")
+    os.makedirs(inside / "plain" / ".cache")
     os.symlink(inside / "one.parquet", inside / "plain" / "again.parquet")
+    os.symlink(outside / "one.parquet", inside / "plain" / ".cache" / "link.parquet")
     assert server.ok("scan_object_storage", {"uri": f"{inside}/plain"})["structuredContent"]["rowCount"] == SALES.num_rows
+    # Where every file is allowed, a link in a directory does not matter.
+    os.mkdir(tmp_path / "linked")
+    os.symlink(outside / "one.parquet", tmp_path / "linked" / "link.parquet")
+    for everything in ("file://", "file:", "file:///", "/"):
+        wide = start("--allow", everything)
+        for uri in (f"file://{tmp_path}/linked", f"{tmp_path}/linked"):
+            assert wide.ok("scan_object_storage", {"uri": uri})["structuredContent"]["rowCount"] == SALES.num_rows, (everything, uri)
+        assert "sources" in wide.refused("query_database", {"uri": f"duckdb://{tmp_path}/own.duckdb", "sql": "select 1"})
     assert "a link on this path" in server.refused("query_database", {"uri": f"duckdb://{inside}/more/own.duckdb", "sql": "select * from t"})
     assert "a link on this path" in server.refused("query_database", {"uri": f"sqlite://{inside}/more/new.db", "sql": "create table t (a)"})
 

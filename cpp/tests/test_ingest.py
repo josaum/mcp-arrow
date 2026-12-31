@@ -20,6 +20,7 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp_arrow import DataClient, DataPlane
 from mcp_arrow.envelope import file_digest
 from mcp_types import CallToolResult
+from test_databases import until
 
 PEOPLE = pa.table({"id": pa.array([1, 2, 3], pa.int64()), "name": ["Ada", "Grace", None], "score": [36.5, None, 1.0]})
 NOBODY = "hdl_" + "0" * 26
@@ -265,6 +266,36 @@ def test_several_connections_at_once(server, tmp_path, pg):
     said = server.refused("ingest_arrow_handle", {"handleId": bad, "uri": pg.uri, "table": "partial", "mode": "replace", "parallelConnections": 4})
     assert "4 connections were writing without a transaction" in said and "stay there" in said, said
     assert pg("select count(*) as n from partial").to_pylist()[0]["n"] <= int(re.search(r"up to (\d+) rows", said)[1]) <= 50_000
+    again = server.refused("ingest_arrow_handle", {"handleId": bad, "uri": pg.uri, "table": "partial", "mode": "replace", "parallelConnections": 4})
+    assert "The table that was there before is gone" in again and "is gone" not in said, again
+
+
+def test_writers_stop_when_one_of_them_has_failed(server, tmp_path, mysql):
+    """What the others would still write, somebody has to remove again. MySQL's driver learns with the first rows that they are refused."""
+    rows = 100_000
+    poisoned = pa.table({"id": pa.array(range(rows), pa.int64()), "price": [float("nan")] + [1.5] * (rows - 1)})  # MySQL has no NaN
+    handle = hold(server, poisoned, tmp_path / "bad.arrow", max_chunksize=50)
+    mysql("drop table if exists stopped")
+    mysql("create table stopped (id bigint, price double)")
+    said = server.refused("ingest_arrow_handle", {"handleId": handle, "uri": mysql.uri, "table": "stopped", "mode": "append", "parallelConnections": 4})
+    [(there,)] = mysql("select count(*) from stopped")
+    assert "Out of range value" in said and there <= int(re.search(r"up to (\d+) rows", said)[1]) < rows, said
+
+
+def test_a_load_that_waits_can_be_cancelled(server, tmp_path, pg):
+    """Its rows are here already. So there is only the statement that can be stopped, which waits for somebody's lock."""
+    dbapi = pytest.importorskip("adbc_driver_postgresql.dbapi")
+    handle = hold(server, numbers(10), tmp_path / "n.arrow")
+    pg("drop table if exists locked")
+    pg("create table locked as select 1::bigint as id, 'old' as name")
+    waiting = lambda: pg("select count(*) as n from pg_stat_activity where wait_event_type = 'Lock' and query like 'COPY%locked%'").to_pylist()[0]["n"]  # noqa: E731
+    with dbapi.connect(pg.uri) as somebody, somebody.cursor() as cursor:
+        cursor.execute("lock table locked")
+        load = server.post("tools/call", {"name": "ingest_arrow_handle", "arguments": {"handleId": handle, "uri": pg.uri, "table": "locked", "mode": "append"}})
+        until(lambda: waiting() == 1)
+        server.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": load}})
+        until(lambda: waiting() == 0)
+    assert pg("select name from locked").to_pylist() == [{"name": "old"}]
 
 
 @pytest.mark.parametrize("kinds", [["shm-memfd"], ["flight-uds"], ["flight-grpc"]])
@@ -308,6 +339,12 @@ def test_a_handle_held_by_another_server(start, tmp_path, kinds):
         first, other = envelope["transport"]["endpoints"][0], holder.ok("query_database", {"uri": "sqlite://", "sql": "select 1 as x"}, meta={EXT: {"version": "1.0.0", "transports": kinds}})["_meta"][EXT]
         assert "not allowed to reach" in refused(lambda e: e["transport"].update(endpoints=[first, {**first, "locations": ["grpc+tcp://203.0.113.9:443"]}]))
         assert "do not have the same columns" in refused(lambda e: e["transport"].update(endpoints=[first, *other["transport"]["endpoints"]]))
+        ids, parts = pa.array([bytes(16)], pa.uuid()), []  # Arrow takes any two dictionary types with a UUID in their values for the same
+        for name, values in (("lists", pa.ListArray.from_arrays([0, 1], ids)), ("structs", pa.StructArray.from_arrays([ids], ["id"]))):
+            path = write(tmp_path / f"{name}.arrow", pa.table({"x": pa.DictionaryArray.from_arrays(pa.array([0], pa.int8()), values)}))
+            parts += holder.ok("scan_object_storage", {"uri": str(path)}, meta={EXT: {"version": "1.0.0", "transports": kinds}})["_meta"][EXT]["transport"]["endpoints"]
+        mixed = {**envelope, "transport": {**envelope["transport"], "endpoints": parts}}
+        assert "do not have the same columns" in loader.refused("export_handle_jsonld", {"handleId": handle}, meta={INPUTS: {handle: mixed}})
     assert "not 'carrier-pigeon'" in refused(lambda e: e["transport"].update(kind="carrier-pigeon"))
     assert "names no transport" in refused(lambda e: e.pop("transport"))
     assert "not version 1" in refused(lambda e: e.update(version="2.0.0"))

@@ -125,10 +125,12 @@ class FastJsonWriter {
   void WriteInt64(int64_t value) { WriteNumber(value); }
   void WriteUint64(uint64_t value) { WriteNumber(value); }
 
-  /// The shortest text that reads back as the same double. JSON has no NaN or infinity: they become null.
+  /// The shortest text that reads back as the same double. JSON has no NaN or infinity: they become null. Beyond 2^53
+  /// it has an exponent: with all its digits written out, many readers take it for an integer, and that may not fit 64 bits.
   void WriteDouble(double value) {
     if (!std::isfinite(value)) return WriteNull();
-    WriteNumber(value);
+    if (std::abs(value) <= 9007199254740992.0) return WriteNumber(value);
+    WriteNumber(value, std::chars_format::scientific);
   }
 
   /// `text` as a JSON string, quotes included.
@@ -192,10 +194,10 @@ class FastJsonWriter {
   [[nodiscard]] std::string Finish() { return std::move(out_); }
 
  private:
-  template <typename T>
-  void WriteNumber(T value) {
+  template <typename T, typename... Format>
+  void WriteNumber(T value, Format... format) {
     char buffer[32];
-    const auto end = std::to_chars(buffer, buffer + sizeof(buffer), value).ptr;
+    const auto end = std::to_chars(buffer, buffer + sizeof(buffer), value, format...).ptr;
     out_.append(buffer, end);
   }
 
@@ -219,6 +221,8 @@ struct JsonValueOptions {
   /// raised while the value is written and not after: how much a cell takes in Arrow says little about how
   /// much it takes as JSON. A list of a billion nulls takes nothing at all.
   size_t max_bytes = std::numeric_limits<size_t>::max();
+  /// Where to count the NaNs and infinities that were written as null, for whoever has to say so.
+  int64_t* not_finite = nullptr;
 };
 
 /// True for a name that a JSON-LD document must not use for data: "@" and what follows, after any number
@@ -405,6 +409,15 @@ void WriteInteger(const arrow::Array& array, int64_t i, FastJsonWriter& w) {
   }
 }
 
+/// The value of a cell of a floating-point column. The cell must not be null.
+inline double DoubleOf(const arrow::Array& array, int64_t i) {
+  switch (array.type_id()) {
+    case arrow::Type::HALF_FLOAT: return arrow::util::Float16::FromBits(static_cast<const arrow::HalfFloatArray&>(array).Value(i)).ToDouble();
+    case arrow::Type::FLOAT: return static_cast<const arrow::FloatArray&>(array).Value(i);
+    default: return static_cast<const arrow::DoubleArray&>(array).Value(i);
+  }
+}
+
 /// The digits of a decimal without an exponent ("0.0000001", "1200"), given those of its unscaled value.
 /// `scale` is within kPlainScale of zero.
 inline constexpr int32_t kPlainScale = 100;
@@ -439,6 +452,33 @@ inline std::string UuidText(std::string_view bytes) {
   std::string text = HexLower(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()));
   for (const size_t at : {20, 16, 12, 8}) text.insert(at, 1, '-');
   return text;
+}
+
+/// The text of a date or a timestamp beyond the year 32767, for which Arrow has none, in the form it gives the others. The
+/// calendar repeats itself every 400 years. So this lets Arrow write the same day of a year close to 1970, and puts the
+/// right year in front.
+inline arrow::Result<std::string> FarDateText(const arrow::Scalar& scalar) {
+  int64_t value = 0, cycle = 146'097;  // the days of 400 years
+  if (scalar.type->id() == arrow::Type::DATE32) {
+    value = static_cast<const arrow::Date32Scalar&>(scalar).value;
+  } else if (scalar.type->id() == arrow::Type::DATE64) {
+    value = static_cast<const arrow::Date64Scalar&>(scalar).value;
+    cycle *= 86'400'000;
+  } else {
+    value = static_cast<const arrow::TimestampScalar&>(scalar).value;
+    cycle *= 86'400;
+    for (int unit = static_cast<const arrow::TimestampType&>(*scalar.type).unit(); unit > arrow::TimeUnit::SECOND; --unit) cycle *= 1000;
+  }
+  int64_t cycles = value / cycle, rest = value % cycle;
+  if (rest < 0) {
+    rest += cycle;
+    --cycles;
+  }
+  ARROW_ASSIGN_OR_RAISE(const auto near, arrow::MakeScalar(scalar.type, rest));
+  const std::string text = near->ToString();
+  int64_t year = 0;
+  std::from_chars(text.data(), text.data() + 4, year);  // from 1970 to 2369
+  return std::to_string(year + 400 * cycles) + text.substr(4);
 }
 
 inline bool HasRepeatedName(const arrow::StructType& type) {
@@ -498,10 +538,13 @@ inline arrow::Status WriteJsonValue(const arrow::Array& array, int64_t i, FastJs
     case Type::UINT32: detail::WriteInteger<arrow::UInt32Array>(value, at, w); break;
     case Type::UINT64: detail::WriteInteger<arrow::UInt64Array>(value, at, w); break;
     case Type::HALF_FLOAT:
-      w.WriteDouble(arrow::util::Float16::FromBits(static_cast<const arrow::HalfFloatArray&>(value).Value(at)).ToDouble());
+    case Type::FLOAT:
+    case Type::DOUBLE: {
+      const double number = detail::DoubleOf(value, at);
+      if (options.not_finite != nullptr && !std::isfinite(number)) ++*options.not_finite;
+      w.WriteDouble(number);
       break;
-    case Type::FLOAT: w.WriteDouble(static_cast<const arrow::FloatArray&>(value).Value(at)); break;
-    case Type::DOUBLE: w.WriteDouble(static_cast<const arrow::DoubleArray&>(value).Value(at)); break;
+    }
     case Type::DECIMAL32: w.WriteJsonString(detail::DecimalText<arrow::Decimal32>(value, at)); break;
     case Type::DECIMAL64: w.WriteJsonString(detail::DecimalText<arrow::Decimal64>(value, at)); break;
     case Type::DECIMAL128: w.WriteJsonString(detail::DecimalText<arrow::Decimal128>(value, at)); break;
@@ -570,8 +613,10 @@ inline arrow::Status WriteJsonValue(const arrow::Array& array, int64_t i, FastJs
     default: {
       // Dates, times, timestamps and intervals: Arrow's own text for the value, which keeps every digit.
       ARROW_ASSIGN_OR_RAISE(auto scalar, value.GetScalar(at));
-      std::string text = scalar->ToString();
-      if (value.type_id() == Type::TIMESTAMP && !text.starts_with('<')) {  // "<value out of range: ...>" stays what it is
+      std::string text = scalar->ToString();  // "<value out of range: ...>" for a year that is too far away
+      const bool timestamp = value.type_id() == Type::TIMESTAMP;
+      if (text.starts_with('<') && (timestamp || arrow::is_date(value.type_id()))) ARROW_ASSIGN_OR_RAISE(text, detail::FarDateText(*scalar));
+      if (timestamp) {
         if (const auto space = text.find(' '); space != std::string::npos) text[space] = 'T';  // ISO 8601
       }
       return detail::WriteText(text, w, options);
@@ -643,6 +688,54 @@ inline bool IsValidUtf8(std::string_view text) {
     i += length;
   }
   return true;
+}
+
+/// How many bytes the white space at text[i] takes if it is beyond ASCII, such as a no-break or an ideographic space. 0 for
+/// anything else. An IRI may have most of these (RFC 3987), but JSON-LD readers (jsonld.js, pyld) take one with any white
+/// space for no IRI, and leave out what it names.
+inline size_t WideSpaceLength(std::string_view text, size_t i) {
+  const std::string_view two = text.substr(i, 2), three = text.substr(i, 3);
+  if (two == "\xC2\x85" || two == "\xC2\xA0") return 2;  // U+0085, U+00A0
+  for (const std::string_view space : {"\xE1\x9A\x80", "\xE2\x80\xA8", "\xE2\x80\xA9", "\xE2\x80\xAF", "\xE2\x81\x9F", "\xE3\x80\x80", "\xEF\xBB\xBF"}) {
+    if (three == space) return 3;  // U+1680, U+2028, U+2029, U+202F, U+205F, U+3000, U+FEFF
+  }
+  return three >= "\xE2\x80\x80" && three <= "\xE2\x80\x8A" ? 3 : 0;  // U+2000 to U+200A
+}
+
+/// No white space, no control character, and none of <>"{}|\^`: what an IRI in N-Quads cannot hold.
+inline bool HasOnlyIriCharacters(std::string_view text) {
+  for (size_t i = 0; i < text.size(); ++i) {
+    const char c = text[i];
+    if (static_cast<unsigned char>(c) <= 0x20 || c == 0x7F || WideSpaceLength(text, i) > 0) return false;
+    if (std::string_view("<>\"{}|\\^`").find(c) != std::string_view::npos) return false;
+  }
+  return true;
+}
+
+inline bool IsLetter(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+inline bool IsDigit(char c) { return c >= '0' && c <= '9'; }
+
+inline bool IsAbsoluteIri(std::string_view text) {
+  const size_t colon = text.find(':');
+  return colon != std::string_view::npos && colon > 0 && IsLetter(text[0]) &&
+         std::all_of(text.begin(), text.begin() + static_cast<ptrdiff_t>(colon), [](char c) { return IsLetter(c) || IsDigit(c) || c == '+' || c == '-' || c == '.'; }) &&
+         HasOnlyIriCharacters(text);
+}
+
+inline bool IsBlankNodeLabel(std::string_view text) { return text.size() > 2 && text.starts_with("_:") && HasOnlyIriCharacters(text); }
+
+/// Whether this can name a node. JSON-LD readers drop a node, and a reference to one, that has any other @id.
+inline bool IsNodeName(std::string_view text) { return IsAbsoluteIri(text) || IsBlankNodeLabel(text); }
+
+/// Whether this has the form of a language tag, as "en" and "en-US" do: letters, and then parts of letters and digits, of up
+/// to 8 characters each.
+inline bool IsLanguageTag(std::string_view text) {
+  for (bool first = true;; first = false) {
+    const std::string_view part = text.substr(0, text.find('-'));
+    if (part.empty() || part.size() > 8 || !std::all_of(part.begin(), part.end(), [&](char c) { return IsLetter(c) || (!first && IsDigit(c)); })) return false;
+    if (part.size() == text.size()) return true;
+    text.remove_prefix(part.size() + 1);
+  }
 }
 
 inline std::optional<std::string> FindMetadata(const std::shared_ptr<const arrow::KeyValueMetadata>& metadata, std::string_view key) {
@@ -807,6 +900,18 @@ class Rfc6570Template {
         AppendEncoded(values[part.variables[k]], part.op != '\0', out);
       }
     }
+  }
+
+  /// An expansion with a letter for every value, or with a scheme where a value can bring one. If this is no absolute IRI,
+  /// then no expansion is.
+  [[nodiscard]] std::string Example() const {
+    std::string out;
+    for (const auto& part : parts_) {
+      out.append(part.literal);
+      if (part.op == '#') out.push_back('#');
+      for (size_t k = 0; k < part.variables.size(); ++k) out.append(k > 0 ? "," : "").append(part.op == '+' ? "a:" : "a");
+    }
+    return out;
   }
 
   /// For a template with one variable.
@@ -1183,6 +1288,9 @@ inline arrow::Result<VerifiedContext> VerifyContext(std::string_view context_jso
   return verified;
 }
 
+/// Whether a context says what a relative @id is relative to.
+inline bool HasBase(const VerifiedContext& context) { return context.json.find(R"("@base":")") != std::string::npos; }
+
 /// The checked context of a table, from its schema metadata. Nothing when the table has none.
 inline arrow::Result<std::optional<VerifiedContext>> VerifyAndExtractContext(const std::shared_ptr<const arrow::KeyValueMetadata>& metadata,
                                                                              const ContextPolicy& policy = {}) {
@@ -1207,6 +1315,7 @@ struct DecodeOptions {
 struct DecodeReport {
   int64_t rows = 0;          // rows of the table that are in the document
   bool cut_by_size = false;  // it stopped at max_bytes, before max_rows
+  int64_t not_finite = 0;    // NaNs and infinities inside lists, structs and maps, where the document has null
 };
 
 namespace detail {
@@ -1215,9 +1324,11 @@ namespace detail {
 /// No two names give the same.
 inline std::string IriSuffix(std::string_view name) {
   std::string out;
-  for (const char c : name) {
+  for (size_t i = 0, space_end = 0; i < name.size(); ++i) {
+    const char c = name[i];
     const auto byte = static_cast<unsigned char>(c);
-    if (byte >= 0x80 || (kUriClass[byte] != 0 && std::string_view(":?#[]").find(c) == std::string_view::npos)) {
+    space_end = std::max(space_end, i + WideSpaceLength(name, i));
+    if (i >= space_end && (byte >= 0x80 || (kUriClass[byte] != 0 && std::string_view(":?#[]").find(c) == std::string_view::npos))) {
       out.push_back(c);
     } else {
       out.push_back('%');
@@ -1265,6 +1376,13 @@ inline std::string JsonLdType(const arrow::DataType& type) {
   }
 }
 
+/// The text that xsd:double has for a number that JSON cannot write: "NaN", "INF" or "-INF". Empty for every other value.
+inline std::string_view NotFiniteText(const arrow::Array& array, int64_t i) {
+  if (!arrow::is_floating(array.type_id())) return {};
+  const double value = DoubleOf(array, i);
+  return std::isfinite(value) ? "" : std::isnan(value) ? "NaN" : value > 0 ? "INF" : "-INF";
+}
+
 }  // namespace detail
 
 /// The context of a table that brings none, and the keys its columns get.
@@ -1277,7 +1395,9 @@ inline std::string JsonLdType(const arrow::DataType& type) {
 ///
 /// Only a name with a ":" cannot stay the key, as JSON-LD reads "dc:title" as an IRI. It is percent-encoded
 /// ("dc%3Atitle"), and so is one that looks like the outcome of that, so that no two become one.
-inline std::string ColumnContext(const arrow::Schema& schema, std::vector<std::string>* keys) {
+///
+/// `types` gets what the context says of each column's datatype. It is empty where that is nothing.
+inline std::string ColumnContext(const arrow::Schema& schema, std::vector<std::string>* keys, std::vector<std::string>* types = nullptr) {
   FastJsonWriter w;
   w.WriteRaw("{\"@version\":1.1,\"@vocab\":");
   w.WriteJsonString(kDefaultVocab);
@@ -1306,6 +1426,7 @@ inline std::string ColumnContext(const arrow::Schema& schema, std::vector<std::s
     if (!type.empty()) {
       w.WriteRaw("\"@type\":");
       w.WriteJsonString(type);
+      if (types != nullptr) (*types)[static_cast<size_t>(c)] = type;
     }
     w.WriteByte('}');
   }
@@ -1317,10 +1438,12 @@ inline std::string ColumnContext(const arrow::Schema& schema, std::vector<std::s
 ///
 /// A row's @id comes from the subject template in the schema metadata. Without a template, or where a
 /// column the template uses has no value, the row is a blank node. Null cells are left out, since JSON-LD
-/// has no null. A column with jsonld:iri_template reads as a reference: {"@id": "..."}.
+/// has no null. A column with jsonld:iri_template reads as a reference: {"@id": "..."}. An @id that readers
+/// would drop is refused (IsNodeName), unless the table's own context says what it is relative to.
 ///
 /// A table with a context of its own is written for that context: its columns keep their names, structs
-/// are nodes, and it says itself what its lists are. A table without one gets ColumnContext.
+/// are nodes, and it says itself what its lists are. A table without one gets ColumnContext. What that cannot
+/// say about a value is written with the value: {"@type": "@json", "@value": [3, 1, 3]}.
 ///
 /// Only the schema metadata speaks JSON-LD. The name of a column, of a struct field or of a map key is
 /// data, at any depth, and one that looks like a keyword is written with a leading '_': see LooksLikeKeyword.
@@ -1329,7 +1452,9 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
                                                        const DecodeOptions& options = {}, DecodeReport* report = nullptr) {
   ARROW_ASSIGN_OR_RAISE(const auto context, VerifyAndExtractContext(schema.metadata(), options.context_policy));
   const auto type = detail::FindMetadata(schema.metadata(), kMetaType);
-  if (type && LooksLikeKeyword(*type)) return arrow::Status::Invalid("jsonld:type is '", *type, "', and that is no type");
+  if (type && (LooksLikeKeyword(*type) || (!context && !detail::HasOnlyIriCharacters(*type)))) {
+    return arrow::Status::Invalid("jsonld:type is '", *type, "', and that is no type");
+  }
 
   std::optional<Rfc6570Template> subject;
   std::vector<int> subject_columns;
@@ -1364,9 +1489,10 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
   for (auto& key : keys) {
     if (LooksLikeKeyword(key)) key.insert(key.begin(), '_');  // after the names were told apart: this keeps them apart
   }
+  std::vector<std::string> types(keys.size());  // which the context written here gives the columns
   FastJsonWriter w(4096);
   w.WriteRaw("{\"@context\":");
-  w.WriteRaw(context ? context->json : ColumnContext(schema, &keys));
+  w.WriteRaw(context ? context->json : ColumnContext(schema, &keys, &types));
   w.WriteRaw(",\"@graph\":[");
   constexpr std::string_view kEnd = "]}";
   const size_t head = w.size();
@@ -1380,12 +1506,24 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
     headers.push_back(header.Finish());
   }
 
+  int64_t written = 0, not_finite = 0;
   JsonValueOptions cells;
   cells.escape_keywords = true;
   cells.max_bytes = options.max_bytes - kEnd.size();
+  cells.not_finite = &not_finite;
   std::string iri, scratch;
   std::vector<std::string> scratches(subject_columns.size());
   std::vector<std::string_view> values(subject_columns.size());
+  // Writes the IRI that a template gave, if it can name something.
+  const auto write_iri = [&]() -> arrow::Status {
+    if (!detail::IsNodeName(iri) && !(context && HasBase(*context))) {
+      return arrow::Status::Invalid("Row ", written, " of the table has '", iri.substr(0, 64),
+                                    "' as an @id, where an absolute IRI (https://example.org/7) or a blank node label (_:b0) belongs");
+    }
+    w.WriteRaw("\"@id\":");
+    w.WriteJsonString(iri);
+    return arrow::Status::OK();
+  };
   // A reference to what the cell names, or null when it names nothing.
   const auto write_reference = [&](const arrow::Array& array, int64_t row, const Rfc6570Template& reference) -> arrow::Status {
     ARROW_ASSIGN_OR_RAISE(const auto text, detail::CellText(array, row, scratch));
@@ -1396,8 +1534,8 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
     if (!detail::HasRoom(w, cells.max_bytes, text->size())) return detail::NoRoom(cells.max_bytes);
     iri.clear();
     reference.ExpandSingle(*text, iri);
-    w.WriteRaw("{\"@id\":");
-    w.WriteJsonString(iri);
+    w.WriteByte('{');
+    ARROW_RETURN_NOT_OK(write_iri());
     w.WriteByte('}');
     return arrow::Status::OK();
   };
@@ -1420,8 +1558,7 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
         iri.clear();
         subject->ExpandIndexed(values, iri);
         next();
-        w.WriteRaw("\"@id\":");
-        w.WriteJsonString(iri);
+        ARROW_RETURN_NOT_OK(write_iri());
       }
     }
     if (type) {
@@ -1436,7 +1573,23 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
       w.WriteRaw(headers[static_cast<size_t>(c)]);
       const auto& reference = references[static_cast<size_t>(c)];
       if (!reference) {
-        ARROW_RETURN_NOT_OK(WriteJsonValue(*cell.array, cell.row, w, cells));
+        // Where the context written here cannot say the datatype, each value says its own: that of a union depends on
+        // the row, and a column named "urn" has no term. With a context of the table's own, only a number does that JSON
+        // has to write as text.
+        const std::string datatype = detail::JsonLdType(*cell.array->type());
+        const std::string_view not_finite_text = detail::NotFiniteText(*cell.array, cell.row);
+        const bool says_type = context ? !not_finite_text.empty() : datatype != types[static_cast<size_t>(c)];
+        if (says_type) {
+          w.WriteRaw("{\"@type\":");
+          w.WriteJsonString(datatype);
+          w.WriteRaw(",\"@value\":");
+        }
+        if (not_finite_text.empty()) {
+          ARROW_RETURN_NOT_OK(WriteJsonValue(*cell.array, cell.row, w, cells));
+        } else {
+          w.WriteJsonString(not_finite_text);
+        }
+        if (says_type) w.WriteByte('}');
       } else if (const auto items = detail::ListItems(*cell.array, cell.row)) {
         w.WriteByte('[');
         for (int64_t k = 0; k < items->length(); ++k) {
@@ -1453,11 +1606,11 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
     return detail::HasRoom(w, cells.max_bytes, 0) ? arrow::Status::OK() : detail::NoRoom(cells.max_bytes);
   };
 
-  int64_t written = 0;
   bool full = false;
   for (const auto& batch : batches) {
     for (int64_t row = 0; row < batch->num_rows() && written < options.max_rows && !full; ++row) {
       const size_t before = w.size();
+      const int64_t not_finite_before = not_finite;
       if (written > 0) w.WriteByte(',');
       const arrow::Status status = write_row(*batch, row);
       if (status.ok()) {
@@ -1469,12 +1622,13 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
         return arrow::Status::CapacityError("The first row alone does not fit: a document may have ", options.max_bytes, " bytes here, and the context takes ", head, " of them");
       }
       w.Truncate(before);  // this row does not fit, and is left out whole
+      not_finite = not_finite_before;
       full = true;
     }
     if (full || written >= options.max_rows) break;
   }
   w.WriteRaw(kEnd);
-  if (report != nullptr) *report = {written, full};
+  if (report != nullptr) *report = {written, full, not_finite};
   return w.Finish();
 }
 
@@ -1485,25 +1639,6 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::RecordBatch&
 }
 
 // ---------------------------------------------------------------------------------------- RDF quads
-
-namespace detail {
-
-/// No white space, no control character, and none of <>"{}|\^`: what an IRI in N-Quads cannot hold.
-inline bool HasOnlyIriCharacters(std::string_view text) {
-  return std::none_of(text.begin(), text.end(), [](char c) { return static_cast<unsigned char>(c) <= 0x20 || c == 0x7F || std::string_view("<>\"{}|\\^`").find(c) != std::string_view::npos; });
-}
-
-inline bool IsAbsoluteIri(std::string_view text) {
-  const auto letter = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); };
-  const size_t colon = text.find(':');
-  return colon != std::string_view::npos && colon > 0 && letter(text[0]) &&
-         std::all_of(text.begin(), text.begin() + static_cast<ptrdiff_t>(colon), [&](char c) { return letter(c) || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'; }) &&
-         HasOnlyIriCharacters(text);
-}
-
-inline bool IsBlankNodeLabel(std::string_view text) { return text.size() > 2 && text.starts_with("_:") && HasOnlyIriCharacters(text); }
-
-}  // namespace detail
 
 /// One RDF statement, as views of the columns it came from.
 struct RdfQuadView {
@@ -1516,7 +1651,8 @@ struct RdfQuadView {
   bool object_is_literal = false;
 };
 
-/// Appends the statements of an rdf_quads batch to `out`, at most `max_quads` of them.
+/// Appends the statements of an rdf_quads batch to `out`, at most `max_quads` of them. A row that is refused is named by its
+/// place in the table: the batches before this one have given a statement for each of theirs.
 ///
 /// The batch has text columns named `subject`, `predicate` and `object`, plain or dictionary-encoded, and
 /// may have `object_datatype`, `object_language` and `graph`. An object is a literal when its row has a
@@ -1557,7 +1693,7 @@ inline arrow::Status DecodeRdfQuads(const arrow::RecordBatch& batch, std::vector
   for (int64_t row = 0; row < batch.num_rows() && static_cast<int64_t>(out->size()) < max_quads; ++row) {
     RdfQuadView quad;
     if (!text(subject, row, &quad.subject) || !text(predicate, row, &quad.predicate) || !text(object, row, &quad.object)) {
-      return arrow::Status::Invalid("Row ", row, " of the rdf_quads table has no subject, predicate or object");
+      return arrow::Status::Invalid("Row ", out->size(), " of the rdf_quads table has no subject, predicate or object");
     }
     if (text(datatype, row, &quad.datatype)) {
       quad.object_is_literal = true;
@@ -1567,7 +1703,7 @@ inline arrow::Status DecodeRdfQuads(const arrow::RecordBatch& batch, std::vector
     (void)text(graph, row, &quad.graph);
     const auto check = [&](std::string_view term, const char* what, bool or_label) {
       if (detail::IsAbsoluteIri(term) || (or_label && detail::IsBlankNodeLabel(term))) return arrow::Status::OK();
-      return arrow::Status::Invalid("Row ", row, " of the rdf_quads table has '", term.substr(0, 64), "' as its ", what, ", where ",
+      return arrow::Status::Invalid("Row ", out->size(), " of the rdf_quads table has '", term.substr(0, 64), "' as its ", what, ", where ",
                                     or_label ? "an absolute IRI or a blank node label (_:b0)" : "an absolute IRI", " belongs");
     };
     ARROW_RETURN_NOT_OK(check(quad.subject, "subject", true));
@@ -1575,6 +1711,10 @@ inline arrow::Status DecodeRdfQuads(const arrow::RecordBatch& batch, std::vector
     if (!quad.object_is_literal) ARROW_RETURN_NOT_OK(check(quad.object, "object", true));
     if (!quad.datatype.empty()) ARROW_RETURN_NOT_OK(check(quad.datatype, "object_datatype", false));
     if (!quad.graph.empty()) ARROW_RETURN_NOT_OK(check(quad.graph, "graph", true));
+    if (!quad.language.empty() && !detail::IsLanguageTag(quad.language)) {
+      return arrow::Status::Invalid("Row ", out->size(), " of the rdf_quads table has '", quad.language.substr(0, 64),
+                                    "' as its object_language, where a language tag (en, en-US) belongs");
+    }
     out->push_back(quad);
   }
   return arrow::Status::OK();

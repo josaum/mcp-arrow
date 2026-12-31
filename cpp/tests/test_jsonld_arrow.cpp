@@ -53,6 +53,21 @@ void TestJsonText() {
   numbers.WriteInt64(-42);
   CHECK_EQ(numbers.Finish(), "0.1 null -42");
 
+  // A double reads back as the same double. A large one is no integer to a reader, which may have no room for its digits.
+  const auto written = [](double value) {
+    FastJsonWriter number;
+    number.WriteDouble(value);
+    return number.Finish();
+  };
+  CHECK_EQ(written(3) + " " + written(-9007199254740992.0) + " " + written(9007199254740994.0), "3 -9007199254740992 9.007199254740994e+15");
+  CHECK_EQ(written(1.2345678901234568e20) + " " + written(-1e22), "1.2345678901234568e+20 -1e+22");
+  simdjson::dom::parser parser;
+  for (double value = 1.2345678901234567e-300; value < 1e300; value *= 7.3) {
+    const simdjson::padded_string text(written(value));
+    simdjson::dom::element read;
+    CHECK(parser.parse(text).get(read) == simdjson::SUCCESS && double(read) == value && (value <= 9007199254740992.0 || read.is_double()));
+  }
+
   // Integers a JSON reader would round are written as text.
   FastJsonWriter cell;
   CHECK(WriteJsonValue(*Array(arrow::int64(), "[9007199254740993]"), 0, cell).ok());
@@ -98,7 +113,12 @@ void TestValues() {
   CHECK_EQ(AllJson(*Array(arrow::duration(arrow::TimeUnit::SECOND), "[86400, -1, 0]")), R"("PT86400S" "-PT1S" "PT0S")");
   CHECK_EQ(AllJson(*Array(arrow::duration(arrow::TimeUnit::MILLI), "[1500, -1]")), R"("PT1.500S" "-PT0.001S")");
   CHECK_EQ(AllJson(*Array(arrow::duration(arrow::TimeUnit::NANO), "[1500000001]")), R"("PT1.500000001S")");
-  CHECK_EQ(AllJson(*Array(arrow::timestamp(arrow::TimeUnit::SECOND), "[0, 4611686018427387904]")), R"("1970-01-01T00:00:00" "<value out of range: 4611686018427387904>")");
+
+  // A date is a date in any year, also where Arrow has no text for it.
+  CHECK_EQ(AllJson(*Array(arrow::date32(), "[11248737, 11248738, -2147483648, 2147483647]")), R"("32767-12-31" "32768-01-01" "-5877641-06-23" "5881580-07-11")");
+  CHECK_EQ(AllJson(*Array(arrow::date64(), "[971890963200000, -86400000, -8640000000000000]")), R"("32768-01-01" "1969-12-31" "-271821-04-20")");
+  CHECK_EQ(AllJson(*Array(arrow::timestamp(arrow::TimeUnit::SECOND), "[0, 4611686018427387904]")), R"("1970-01-01T00:00:00" "146138514283-06-19T07:45:04")");
+  CHECK_EQ(AllJson(*Array(arrow::timestamp(arrow::TimeUnit::MICRO, "UTC"), "[-9223372036854775808, 9223372036854775807]")), R"("-290308-12-21T19:59:05.224192Z" "294247-01-10T04:00:54.775807Z")");
 
   // UUIDs and one-byte booleans are not what they are stored as.
   const auto uuids = arrow::ExtensionType::WrapArray(arrow::extension::uuid(), Array(arrow::fixed_size_binary(16), R"(["0123456789abcdef", null])"));
@@ -244,6 +264,15 @@ void TestTemplateExpansion() {
   for (const char* fit : {"a%20b/{x}", "caf\xc3\xa9/{x}", "urn:isbn:{x}", "https://example.org/a;b=c/{x}?q=1&r=[2]#{y}", "{x}%41"}) {
     CHECK(Rfc6570Template::Parse(fit).ok());
   }
+}
+
+/// An example expansion tells whether a template can give an absolute IRI, or a blank node label, whatever the values are.
+void TestTemplateExample() {
+  const auto can_name = [](const char* text) { return detail::IsNodeName(Rfc6570Template::Parse(text).ValueOrDie().Example()); };
+  for (const char* named : {"https://example.org/{id}", "urn:x:{a,b}", "{+iri}", "{+iri}#{id}", "{scheme}://example.org/{id}", "{scheme}{+rest}", "_:b{id}", "mailto:{user}{#x}"}) {
+    CHECK(can_name(named));
+  }
+  for (const char* relative : {"{id}", "customer/{id}", "{#id}", "//example.org/{id}", "customer/{+iri}", "{a,b}://x", "7:{id}", "_{id}", "/{id}:x", "#{id}"}) CHECK(!can_name(relative));
 }
 
 void TestTemplateExtraction() {
@@ -506,6 +535,50 @@ void TestFramedEntities() {
            R"({"friends":[{"@id":"https://example.org/user/grace"},{"@id":"https://example.org/user/linus"}],"boss":{"@id":"https://example.org/user/7"}},)"
            R"({"friends":[]},{"boss":{"@id":"https://example.org/user/8"}}]})");
 
+  // xsd:double has a text for the numbers that JSON does not have. Inside a JSON literal there is only null for them, and they are counted.
+  const auto graph_of = [](const arrow::RecordBatch& one, int64_t* not_finite = nullptr) {
+    mcp::jsonld_arrow::DecodeReport counted;
+    const std::string document = DecodeFramedEntities(*one.schema(), {one.Slice(0)}, {}, &counted).ValueOrDie();
+    if (not_finite != nullptr) *not_finite = counted.not_finite;
+    return document.substr(document.find("\"@graph\":") + 9);
+  };
+  int64_t not_finite = -1;
+  const auto floats = arrow::RecordBatch::Make(arrow::schema({arrow::field("x", arrow::float32()), arrow::field("l", arrow::list(arrow::float64()))}), 4,
+                                               {Array(arrow::float32(), "[NaN, -Inf, null, Inf]"), Array(arrow::list(arrow::float64()), "[[NaN, 1, Inf], [], null, [-Inf]]")});
+  CHECK_EQ(graph_of(*floats, &not_finite), R"([{"x":"NaN","l":[null,1,null]},{"x":"-INF","l":[]},{},{"x":"INF","l":[null]}]})");
+  CHECK(not_finite == 3);
+  DecodeOptions short_of_one;  // a row that does not fit counts for nothing
+  short_of_one.max_bytes = DecodeFramedEntities(*floats).ValueOrDie().size() - 1;
+  CHECK(DecodeFramedEntities(*floats->schema(), {floats}, short_of_one, &report).ok() && report.rows == 3 && report.not_finite == 2);
+
+  // What the context cannot say of a column, because it has no term or because it depends on the row, is said with each value.
+  const auto either = arrow::DenseUnionArray::Make(*Array(arrow::int8(), "[0, 1, 2, 3]"), *Array(arrow::int32(), "[0, 0, 0, 0]"),
+                                                   {Array(arrow::list(arrow::int8()), "[[3, 1, 3]]"), Array(arrow::utf8(), R"(["a"])"), Array(arrow::float64(), "[NaN]"), Array(arrow::int8(), "[5]")},
+                                                   std::vector<std::string>{"l", "s", "f", "i"}).ValueOrDie();
+  const auto in_place = arrow::RecordBatch::Make(arrow::schema({arrow::field("urn", arrow::int64()), arrow::field("", arrow::list(arrow::int8())), arrow::field("either", either->type())}), 4,
+                                                 {Array(arrow::int64(), "[1152921504606846976, 5, null, null]"), Array(arrow::list(arrow::int8()), "[[2, 2], null, null, []]"), either});
+  const std::string integer = R"({"@type":"http://www.w3.org/2001/XMLSchema#integer","@value":)", nan = R"({"@type":"http://www.w3.org/2001/XMLSchema#double","@value":"NaN"})";
+  CHECK_EQ(graph_of(*in_place), R"([{"urn":)" + integer + R"("1152921504606846976"},"":{"@type":"@json","@value":[2,2]},"either":{"@type":"@json","@value":[3,1,3]}},{"urn":)" + integer +
+                                    R"(5},"either":"a"},{"either":)" + nan + R"(},{"":{"@type":"@json","@value":[]},"either":5}]})");
+  // A context of the table's own says how to read its columns, but cannot know of such a number.
+  const auto own_context = floats->ReplaceSchemaMetadata(arrow::key_value_metadata({"jsonld:context"}, {R"({"@vocab":"https://example.org/"})"}));
+  CHECK_EQ(graph_of(*own_context->Slice(0, 1)), R"([{"x":)" + nan + R"(,"l":[null,1,null]}]})");
+
+  // A name is an absolute IRI or the label of a blank node, or relative to a base that the context gives. Readers drop a row with any other.
+  const auto named = [&](const char* text, const char* with_context = nullptr) {
+    const auto iris = Array(arrow::utf8(), R"(["https://example.org/1", "n/a"])");
+    auto metadata = arrow::key_value_metadata({"jsonld:subject_template"}, {text});
+    if (with_context != nullptr) metadata->Append("jsonld:context", with_context);
+    const auto two = arrow::RecordBatch::Make(arrow::schema({arrow::field("v", arrow::utf8())}, metadata), 2, {iris});
+    return DecodeFramedEntities(*two->schema(), {two->Slice(0, 1), two->Slice(1)}).status().message();  // rows are counted over the batches
+  };
+  CHECK_EQ(named("{+v}"), "Row 1 of the table has 'n/a' as an @id, where an absolute IRI (https://example.org/7) or a blank node label (_:b0) belongs");
+  CHECK(named("{v}").starts_with("Row 0 of the table has 'https%3A%2F%2Fexample.org%2F1' as an @id"));
+  CHECK_EQ(named("urn:x:{v}") + named("_:b{v}") + named("{+v}", R"({"@base":"https://example.org/people/"})"), "");
+  CHECK(!named("{+v}", R"({"@base":null,"@vocab":"https://example.org/"})").empty());
+  const auto refers = arrow::schema({arrow::field("boss", arrow::utf8())->WithMetadata(arrow::key_value_metadata({"jsonld:iri_template"}, {"user/{id}"}))});
+  CHECK(DecodeFramedEntities(*arrow::RecordBatch::Make(refers, 1, {Array(arrow::utf8(), R"(["ada"])")})).status().message().starts_with("Row 0 of the table has 'user/ada' as an @id"));
+
   // A context that was changed after it was pinned, a remote one, and a template over a missing column.
   const auto with = [&](std::vector<std::string> keys, std::vector<std::string> values) {
     return batch->ReplaceSchemaMetadata(arrow::key_value_metadata(std::move(keys), std::move(values)));
@@ -514,6 +587,8 @@ void TestFramedEntities() {
   CHECK(!DecodeFramedEntities(*with({"jsonld:context"}, {R"("https://evil.example/c.jsonld")"})).ok());
   CHECK(!DecodeFramedEntities(*with({"jsonld:subject_template"}, {"https://example.org/{nope}"})).ok());
   CHECK(!DecodeFramedEntities(*with({"jsonld:type"}, {"@json"})).ok());
+  CHECK(!DecodeFramedEntities(*with({"jsonld:type"}, {"Sales Order"})).ok());  // which only a context can make an IRI of
+  CHECK(DecodeFramedEntities(*with({"jsonld:type", "jsonld:context"}, {"Sales Order", R"({"@vocab":"urn:x:","Sales Order":"urn:x:order"})"})).ok());
 }
 
 void TestRdfQuads() {
@@ -614,6 +689,22 @@ void TestRdfQuads() {
   CHECK(DecodeRdfQuads(*terms("_:b0", "http://example.org/caf\xc3\xa9", "_:b1", nullptr, "_:g"), &quads).ok());
   CHECK(DecodeRdfQuads(*terms("urn:s", "mailto:x", "any text at all", "", ""), &quads).ok());
   CHECK(quads.size() == 3);
+  // White space beyond ASCII is white space to a reader: a no-break space, a thin one, an ideographic one.
+  for (const char* spaced : {"urn:a\xc2\xa0", "urn:\xe2\x80\x89z", "urn:a\xe3\x80\x80z", "_:a\xc2\x85"}) CHECK(!DecodeRdfQuads(*terms(spaced, "urn:p", "urn:o", nullptr, nullptr), &quads).ok());
+  CHECK(DecodeRdfQuads(*terms("urn:\xe2\x80\x8b", "urn:p", "urn:o", nullptr, nullptr), &quads).ok());  // of no width, and no space
+
+  // A refusal names the row of the table, whichever batch it is in. A language is a language tag, or nothing.
+  const auto said = [](const std::string& languages) {
+    arrow::FieldVector fields;
+    for (const char* name : {"subject", "predicate", "object", "object_language"}) fields.push_back(arrow::field(name, arrow::utf8()));
+    const auto columns = arrow::schema(fields, arrow::key_value_metadata({"jsonld:layout"}, {"rdf_quads"}));
+    const auto iris = Array(arrow::utf8(), R"(["urn:a", "urn:b", "urn:c"])");
+    const auto rows = arrow::RecordBatch::Make(columns, 3, {iris, iris, iris, Array(arrow::utf8(), languages)});
+    return DecodeJsonLd(*columns, {rows->Slice(0, 2), rows->Slice(2)}).status().message();
+  };
+  CHECK_EQ(said(R"(["en", "de-CH-1996", ""])"), "");
+  CHECK_EQ(said(R"(["en", null, "en_US"])"), "Row 2 of the rdf_quads table has 'en_US' as its object_language, where a language tag (en, en-US) belongs");
+  for (const char* wrong : {"en US", "-en", "en-", "en--US", "e1", "abcdefghi", "en-abcdefghi", "\xc3\xa9n"}) CHECK(said("[\"" + std::string(wrong) + "\", null, null]").starts_with("Row 0 "));
 
   // A document is as long as it is written. A control character is one byte in the table and six in
   // JSON; a subject that many statements share is written once.
@@ -680,6 +771,7 @@ int main() {
   TestBudget();
   TestNames();
   TestTemplateExpansion();
+  TestTemplateExample();
   TestTemplateExtraction();
   TestCanonicalJson();
   TestContexts();

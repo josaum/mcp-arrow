@@ -44,8 +44,8 @@ std::shared_ptr<arrow::Array> Json(const std::shared_ptr<arrow::DataType>& type,
 }
 
 /// Normalizes, and checks that the result is valid Arrow of the expected type holding the expected values.
-void ExpectNormalized(const std::shared_ptr<arrow::Array>& input, const std::shared_ptr<arrow::Array>& expected, int line) {
-  const auto result = mcp::adbc::Normalize(input);
+void ExpectNormalized(const std::shared_ptr<arrow::Array>& input, const std::shared_ptr<arrow::Array>& expected, int line, mcp::adbc::Layouts layouts = mcp::adbc::Layouts::kPlain) {
+  const auto result = mcp::adbc::Normalize(input, arrow::default_memory_pool(), layouts);
   if (!result.ok()) {
     std::fprintf(stderr, "%s:%d: Normalize: %s\n", __FILE__, line, result.status().ToString().c_str());
     ++g_failures;
@@ -53,8 +53,8 @@ void ExpectNormalized(const std::shared_ptr<arrow::Array>& input, const std::sha
   }
   const auto& output = *result;
   const arrow::Status valid = output->ValidateFull();
-  if (!valid.ok() || !output->type()->Equals(*expected->type()) || !output->Equals(*expected) ||
-      !output->type()->Equals(*mcp::adbc::NormalizedType(input->type()))) {
+  if (!valid.ok() || !mcp::adbc::SameType(*output->type(), *expected->type()) || !output->Equals(*expected) ||
+      !mcp::adbc::SameType(*output->type(), *mcp::adbc::NormalizedType(input->type(), layouts))) {
     std::fprintf(stderr, "%s:%d: normalizing %s gave %s %s\n  %s\nexpected %s\n  %s\n", __FILE__, line, input->type()->ToString().c_str(),
                  output->type()->ToString().c_str(), valid.ToString().c_str(), output->ToString().c_str(), expected->type()->ToString().c_str(),
                  expected->ToString().c_str());
@@ -62,6 +62,7 @@ void ExpectNormalized(const std::shared_ptr<arrow::Array>& input, const std::sha
   }
 }
 #define EXPECT_NORMALIZED(input, expected) ExpectNormalized((input), (expected), __LINE__)
+#define EXPECT_PORTABLE(input, expected) ExpectNormalized((input), (expected), __LINE__, mcp::adbc::Layouts::kPortable)
 
 void TestLayouts() {
   using arrow::int32;
@@ -134,6 +135,60 @@ void TestLayouts() {
   EXPECT_NORMALIZED(Json(arrow::fixed_size_list(arrow::utf8_view(), 2), R"([["a", "b"], null, ["c", null]])"),
                     Json(arrow::fixed_size_list(utf8(), 2), R"([["a", "b"], null, ["c", null]])"));
   EXPECT_NORMALIZED(Json(arrow::map(utf8(), arrow::utf8_view()), R"([[["k", "v"]], null, []])"), Json(arrow::map(utf8(), utf8()), R"([[["k", "v"]], null, []])"));
+}
+
+/// For other Arrow libraries only the layouts go that some of them do not read. What a value is stays: a UUID is not sixteen bytes.
+void TestPortable() {
+  using arrow::field;
+  using arrow::int32;
+  using arrow::utf8;
+  const auto uuids = [](const char* json) { return arrow::ExtensionType::WrapArray(arrow::extension::uuid(), Json(arrow::fixed_size_binary(16), json)); };
+  const auto runs = [](const char* ends, const std::shared_ptr<arrow::Array>& values, int64_t length) { return MUST(arrow::RunEndEncodedArray::Make(length, Json(int32(), ends), values)); };
+  const auto ids = uuids(R"(["0123456789abcdef", null, "fedcba9876543210"])");
+  const auto views = Json(arrow::utf8_view(), R"(["a text that is too long for a view", null, "b"])");
+  for (const auto& kept : {std::static_pointer_cast<arrow::Array>(ids), views}) {
+    CHECK(MUST(mcp::adbc::Normalize(kept, arrow::default_memory_pool(), mcp::adbc::Layouts::kPortable)).get() == kept.get());
+  }
+
+  // Values that are picked out of runs or list views: Arrow cannot pick views, so these come as plain texts.
+  EXPECT_PORTABLE(runs("[2, 3, 4]", ids, 4), uuids(R"(["0123456789abcdef", "0123456789abcdef", null, "fedcba9876543210"])"));
+  EXPECT_PORTABLE(runs("[2, 3, 4]", views, 4)->Slice(1), Json(utf8(), R"(["a text that is too long for a view", null, "b"])"));
+  const auto backwards = [](const std::shared_ptr<arrow::Array>& values) { return MUST(arrow::ListViewArray::FromArrays(*Json(int32(), "[2, 0, 1]"), *Json(int32(), "[1, 2, 0]"), *values)); };
+  EXPECT_PORTABLE(backwards(ids), MUST(arrow::ListArray::FromArrays(*Json(int32(), "[0, 1, 3, 3]"), *uuids(R"(["fedcba9876543210", "0123456789abcdef", null])"))));
+  EXPECT_PORTABLE(backwards(views), Json(arrow::list(utf8()), R"([["b"], ["a text that is too long for a view", null], []])"));
+
+  // Inside a union, and in what an extension type is stored as.
+  const auto either = [](const std::shared_ptr<arrow::Array>& first) {
+    return MUST(arrow::SparseUnionArray::Make(*Json(arrow::int8(), "[0, 1, 0, 0]"), {first, Json(utf8(), R"(["x", "y", "z", "w"])")}));
+  };
+  const auto plain_either = either(Json(int32(), "[7, 7, 7, 8]"));
+  EXPECT_PORTABLE(either(runs("[3, 4]", Json(int32(), "[7, 8]"), 4)), plain_either);
+  EXPECT_PORTABLE(either(runs("[3, 4]", Json(int32(), "[7, 8]"), 4))->Slice(1, 3), plain_either->Slice(1, 3));
+  const auto named = [](const std::shared_ptr<arrow::Array>& storage) { return arrow::ExtensionType::WrapArray(arrow::extension::opaque(storage->type(), "path", "PostgreSQL"), storage); };
+  EXPECT_PORTABLE(named(Json(arrow::list_view(int32()), "[[1, 2], null]")), named(Json(arrow::list(int32()), "[[1, 2], null]")));
+
+  // A dictionary whose values have to be rewritten is rewritten. Arrow alone takes its type for the one that it should have.
+  const auto accounts = [&](const std::shared_ptr<arrow::DataType>& money) {
+    const auto rows = MUST(arrow::StructArray::Make({ids, Json(money, R"(["10.50", "20.25", null])")}, std::vector<std::string>{"id", "balance"}));
+    return MUST(arrow::DictionaryArray::FromArrays(arrow::dictionary(arrow::int8(), rows->type()), Json(arrow::int8(), "[1, 0, null, 1]"), rows));
+  };
+  EXPECT_PORTABLE(accounts(arrow::decimal64(10, 2)), accounts(arrow::decimal128(10, 2)));
+}
+
+/// Two types are the same when they are, down to the indices and the values of every dictionary.
+void TestSameType() {
+  using arrow::dictionary;
+  using arrow::field;
+  using mcp::adbc::SameType;
+  const auto id = arrow::extension::uuid();
+  const auto rows = [&](std::shared_ptr<arrow::DataType> money) { return arrow::struct_({field("id", id), field("n", std::move(money))}); };
+  const auto coded = dictionary(arrow::int8(), rows(arrow::decimal64(10, 2)));
+  CHECK(SameType(*coded, *dictionary(arrow::int8(), rows(arrow::decimal64(10, 2)))));
+  for (const auto& other : {dictionary(arrow::int32(), rows(arrow::decimal64(10, 2))), dictionary(arrow::int8(), rows(arrow::decimal128(10, 2))), dictionary(arrow::int8(), arrow::list(id)),
+                            dictionary(arrow::int8(), rows(arrow::decimal64(10, 2)), /*ordered=*/true)}) {
+    CHECK(!SameType(*coded, *other) && !SameType(*arrow::list(coded), *arrow::list(other)) && !SameType(*dictionary(arrow::int8(), rows(coded)), *dictionary(arrow::int8(), rows(other))));
+    CHECK(!SameType(*arrow::extension::opaque(coded, "a", "b"), *arrow::extension::opaque(other, "a", "b")));
+  }
 }
 
 std::shared_ptr<arrow::RecordBatchReader> Numbers(int batches, int rows_each) {
@@ -289,7 +344,8 @@ void TestStatements() {
                              // Each has a quote that only some databases read as one, and the change stands behind it.
                              "with a as (select E'it\\'s') insert into t select * from a", "with a as (select 'it\\'s') update t set x = 1", "with a as (select $$it's$$) delete from t",
                              "with a as (select $x$ it's $$ $x$) delete from t", "with a as (select array['x]y']) insert into t select 1", "with a as (select [it's]) delete from t",
-                             "with a as (select 1) replace into t select 1"}) {
+                             "with a as (select 1) replace into t select 1", "with a as (select 5--1) delete from t",
+                             "with a as (select x$y$ from t) insert into t select z$y$ from a"}) {
     CHECK(MayChangeData(change));
   }
   for (const char* one : {"select 1", "select 1;", ";;select 1; -- and; more;\n", "select ';' as a, \"b;c\" from [x;y]", "select 'it''s; fine'", "select 1 /* ; */", "",
@@ -308,10 +364,13 @@ void TestStatements() {
     CHECK(Mentions(std::string(blank) + "attach" + blank + "'x.db'", "attach") && !MayChangeData(std::string(blank) + "select 1"));
   }
   CHECK(!Mentions("select \u00e9attach, \u4ef7attach from t", "attach"));  // letters stay letters
+  using mcp::adbc::LastStatement;
+  CHECK(LastStatement("set threads = 4; select ';' from t; -- done") == " select ';' from t; -- done" && LastStatement("select 1;;") == "select 1;;" && LastStatement("").empty());
   using mcp::adbc::WithoutEnd;
   CHECK(WithoutEnd("select 1;") == "select 1" && WithoutEnd("select 1 ; ;\n -- done; or\n") == "select 1 " && WithoutEnd("select ';'") == "select ';'");
   CHECK(WithoutEnd("select E'a\\'; '") == "select E'a\\'; '" && WithoutEnd("select 1 -- one") == "select 1 -- one" && WithoutEnd("select 1; select 2") == "select 1; select 2");
   CHECK((mcp::adbc::CalledFunctions("select Archive (id), count(*), 'no(' from s.moved(1)") == std::vector<std::string>{"archive", "count", "moved"}));
+  CHECK((mcp::adbc::CalledFunctions("(select s.\"Archive\" (id), `it's`(1) from \"t\")") == std::vector<std::string>{"archive", "it's"}) && mcp::adbc::CalledFunctions("\"(").empty());
 }
 
 /// A URI names a driver, never a library, and its parts reach the driver under the names that it knows.
@@ -337,7 +396,10 @@ void TestTargets() {
   CHECK(MUST(ResolveTarget("duckdb:///no/./such//x.db")).file == "/no/such/x.db" && MUST(ResolveTarget("duckdb://")).file.empty());
   CHECK(MUST(ResolveTarget("duckdb://no_such.db")).file == (std::filesystem::current_path() / "no_such.db").string());  // the same before the file is made and after
   CHECK(loads("duckdb://md:sales", "duckdb", {{"path", "md:sales"}}));  // which an extension opens
-  for (const char* memory : {"duckdb://", "duckdb://:memory:", "duckdb://:memory:x", "sqlite://", "sqlite://:memory:", "sqlite://file::memory:?cache=shared", "sqlite://x?mode=memory"}) CHECK(MUST(ResolveTarget(memory)).in_memory);
+  for (const char* memory : {"duckdb://", "duckdb://:memory:", "duckdb://:memory:x", "sqlite://", "sqlite://:memory:", "sqlite://file::memory:?cache=shared",
+                             "sqlite://x?mode=memory"}) {
+    CHECK(MUST(ResolveTarget(memory)).in_memory);
+  }
   for (const char* kept : {"duckdb:///x", "sqlite:///x", "postgresql://h", "profile://x"}) CHECK(!MUST(ResolveTarget(kept)).in_memory);
   CHECK(MUST(ResolveTarget("Profile://ware-house_1")).profile == "profile://ware-house_1");
   using mcp::adbc::MajorVersion;
@@ -353,6 +415,7 @@ void TestFitting() {
     return arrow::field(name, std::move(type), true, arrow::key_value_metadata({{"POSTGRESQL:type", postgres}}));
   };
   const auto rows = arrow::schema({arrow::field("B", arrow::float64()), arrow::field("a", arrow::int32())});
+  const auto day = arrow::timestamp(arrow::TimeUnit::MICRO);
   const auto fit = [&](const arrow::FieldVector& table, Dialect dialect) -> std::string {
     auto plan = MUST(IngestStreamAdapter::MakePlan(*rows, {}, dialect, false));
     const auto fits = IngestStreamAdapter::FitInto(*arrow::schema(table), dialect, &plan);
@@ -364,6 +427,19 @@ void TestFitting() {
   CHECK(fit({column("B", arrow::int64(), "int8"), column("a", arrow::int64(), "int8"), column("c", arrow::int64(), "int8")}, Dialect::kPostgres) == "B: int64\na: int64 from 0");
   CHECK(fit({column("a", arrow::int64()), column("b", arrow::int64()), column("c", arrow::int64())}, Dialect::kMySql) == "a: int64\nB: int64 from 1, partial");
   CHECK(fit({column("a", arrow::int64()), column("c", arrow::int64())}, Dialect::kOther) == "B: double\na: int32 from 0");  // not known well enough to judge
+
+  // DuckDB would convert all of these itself, and round. A layout that it is given as it is does not change that.
+  using mcp::adbc::detail::TypeForOthers;
+  const auto other = [](std::shared_ptr<arrow::DataType> from, std::shared_ptr<arrow::DataType> to) {
+    const auto type = TypeForOthers(from, to);
+    return type == nullptr ? std::string("no") : type->ToString();
+  };
+  CHECK(other(arrow::utf8_view(), arrow::int64()) == "int64" && other(arrow::dictionary(arrow::int32(), arrow::float64()), arrow::decimal128(10, 2)) == "decimal128(10, 2)");
+  CHECK(other(arrow::list(arrow::float64()), arrow::list(arrow::int32())) == "list<item: int32>");
+  CHECK(other(arrow::list(arrow::list(day)), arrow::list(arrow::list(arrow::date32()))) == "list<item: list<item: date32[day]>>");
+  CHECK(other(arrow::list(arrow::boolean()), arrow::list(arrow::date32())) == "no" && other(day, arrow::int64()) == "no" && other(arrow::boolean(), arrow::int32()) == "bool");
+  for (const auto& as_it_is : {arrow::utf8_view(), arrow::dictionary(arrow::int32(), arrow::utf8()), arrow::list(arrow::utf8_view())}) CHECK(TypeForOthers(as_it_is, as_it_is) == as_it_is);
+  CHECK(other(arrow::timestamp(arrow::TimeUnit::NANO, "UTC"), day) == "timestamp[us, tz=UTC]" && other(arrow::struct_({}), arrow::struct_({})) == "struct<>");
 
   using mcp::adbc::detail::TypeForPostgres;
   const auto given = [](std::shared_ptr<arrow::DataType> from, const char* name, std::shared_ptr<arrow::DataType> to, int modifier = -1) {
@@ -379,6 +455,7 @@ void TestFitting() {
   CHECK(given(arrow::utf8(), "mood", arrow::utf8()) == "string" && given(arrow::float64(), "posint", arrow::int32()) == "int32" && given(arrow::utf8(), "pair", arrow::struct_({})) == "no");
   CHECK(given(arrow::list(arrow::int64()), "_int4", arrow::list(arrow::int32())) == "list<item: int32>" && given(arrow::list(arrow::boolean()), "_int4", arrow::list(arrow::int32())) == "no");
   CHECK(given(arrow::int64(), "money", arrow::int64()) == "no" && given(arrow::utf8(), "unnamed<oid:16395>", arrow::binary()) == "string");
+  CHECK(given(arrow::float64(), "", arrow::int64()) == "int64" && given(arrow::utf8(), "", arrow::utf8()) == "string");  // neither the driver nor the catalog has said
 
   // numeric(p, s) as PostgreSQL keeps it: 655366 is (10, 2), and a negative scale is possible.
   const auto numeric = [](const char* modifier, Dialect dialect) {
@@ -412,9 +489,16 @@ void TestConversions() {
   CHECK(becomes(day, "\"2024-05-01\"", arrow::date32()) == "2024-05-01" && becomes(day, "\"2024-05-01 00:00:01\"", arrow::date32()) == "no");
   CHECK(becomes(day, "\"2024-05-01 10:00:00.5\"", arrow::timestamp(TimeUnit::SECOND)) == "no" && becomes(day, "\"2024-05-01 10:00:00\"", arrow::timestamp(TimeUnit::SECOND)) == "2024-05-01 10:00:00");
   CHECK(becomes(arrow::utf8(), "\"08:30:00.25\"", arrow::time64(TimeUnit::MICRO)) == "08:30:00.250000" && becomes(arrow::utf8(), "\"08:30:00.25\"", arrow::time32(TimeUnit::SECOND)) == "no");
-  CHECK(becomes(arrow::utf8(), "\"25:00\"", arrow::time32(TimeUnit::SECOND)) == "no");
+  CHECK(becomes(arrow::utf8(), "\"25:00\"", arrow::time32(TimeUnit::SECOND)) == "no" && becomes(arrow::large_utf8(), "\"08:30:00\"", arrow::time32(TimeUnit::SECOND)) == "08:30:00");
   CHECK(becomes(arrow::list(arrow::float64()), "[0.5, null]", arrow::list(money)) == "list<item: decimal128(10, 2)>[0.50, null]" &&
         becomes(arrow::list(arrow::float64()), "[0.555]", arrow::list(money)) == "no");
+  // Of a slice only its own items count.
+  const auto lists = Json(arrow::large_list(arrow::float64()), "[[0.555], [0.5], [], null, [0.25, 1], [0.555]]");
+  const auto cut = MUST(mcp::adbc::detail::ConvertTo(lists->Slice(1, 4), arrow::list(money), arrow::default_memory_pool()));
+  CHECK(cut->ValidateFull().ok() && cut->Equals(*Json(arrow::list(money), R"([["0.50"], [], null, ["0.25", "1.00"]])")));
+  // A cast knows few layouts, and DuckDB gets most of them as they are.
+  const auto coded = MUST(arrow::compute::DictionaryEncode(Json(arrow::utf8(), R"(["30", null, "31"])"))).make_array();
+  CHECK(MUST(mcp::adbc::detail::ConvertTo(coded, arrow::int64(), arrow::default_memory_pool()))->Equals(*Json(arrow::int64(), "[30, null, 31]")));
   const auto uuid = arrow::extension::uuid();
   for (const char* text : {"\"6BA7B810-9dad-11d1-80b4-00c04fd430c8\"", "\"6ba7b8109dad11d180b400c04fd430c8\""}) {
     const auto made = MUST(mcp::adbc::detail::ConvertTo(Json(arrow::utf8(), ("[" + std::string(text) + "]").c_str()), uuid, arrow::default_memory_pool()));
@@ -461,6 +545,8 @@ int main() {
     return 1;
   }
   TestLayouts();
+  TestPortable();
+  TestSameType();
   TestPlan();
   TestSharedCursor();
   TestStatements();

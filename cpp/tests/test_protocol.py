@@ -4,9 +4,11 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import time
 
 import anyio
+import conftest
 import jsonschema
 import mcp_types
 import pytest
@@ -280,6 +282,27 @@ def test_leaving(start):
     assert other.process.wait(20) == 0 and time.monotonic() - started < 10 and not os.path.exists(os.path.dirname(path))
 
 
+def test_a_call_that_was_answered_was_not_still_running(start):
+    """A client may end the server as soon as it has the last answer. Then nothing was left without one, and nothing is said."""
+    for _ in range(10):
+        server = start()
+        assert server.ok("query_database", ONE)
+        server.process.terminate()
+        assert server.process.wait(20) == 0 and server.stderr() == ""
+
+
+def test_a_server_that_crashes_on_its_way_out_is_noticed(tmp_path, monkeypatch):
+    """Not by the server, but by these tests: each of them looks at how its server ends."""
+    crashing = tmp_path / "server"
+    crashing.write_text(f'#!/bin/sh\n"{BINARY}" "$@"\nkill -ABRT $$\n')
+    crashing.chmod(0o755)
+    monkeypatch.setattr(conftest, "BINARY", crashing)
+    server = conftest.Raw()
+    assert server.result("ping", modern=False) == {}
+    with pytest.raises(AssertionError, match="did not leave in good order: -6"):
+        server.stop()
+
+
 def test_calls_that_do_not_end_are_stopped(place, start, gate):
     """The server waits for running calls when its input ends, but not for ever. Then it stops them, says how many, and that it failed."""
     held, short = gate(), gate()
@@ -298,7 +321,7 @@ def test_calls_that_do_not_end_are_stopped(place, start, gate):
     server.process.stdin.close()
     short.open.set()
     assert server.read()["id"] == last  # so the server has gone on without its input
-    server.process.send_signal(signal.SIGTERM)
+    server.process.send_signal(signal.SIGINT)  # as Ctrl-C does
     assert server.process.wait(60) == 0 and "1 call was still running when the signal to stop came" in server.stderr()
     assert os.listdir(place) == []
 
@@ -310,10 +333,22 @@ async def test_a_client_that_hangs_up_during_a_call_leaves_nothing_behind(place,
     async with Client(StdioServerParameters(command=str(BINARY), env={**os.environ, "XDG_RUNTIME_DIR": str(place)})) as client:
         async with anyio.create_task_group() as calls:
             calls.start_soon(client.call_tool, "query_database", held.query["arguments"])
-            await anyio.to_thread.run_sync(held.waiting.acquire)
+            assert await anyio.to_thread.run_sync(lambda: held.waiting.acquire(timeout=60)), "the query did not get to its database"
             assert len(os.listdir(place)) == 1
             calls.cancel_scope.cancel()
     assert os.listdir(place) == []
+
+
+def test_a_client_that_is_gone_leaves_nothing_behind(place, start):
+    """Nobody reads the next answer. To write it does not end the server before it has taken its sockets away."""
+    read, write = os.pipe()
+    server = start(env={"XDG_RUNTIME_DIR": str(place)}, stdout=write)
+    os.close(write)
+    server.post("ping")
+    assert os.read(read, 1000) and len(os.listdir(place)) == 1
+    os.close(read)
+    server.post("ping")
+    assert server.close() == 0 and os.listdir(place) == []
 
 
 def test_options(start):
@@ -322,7 +357,8 @@ def test_options(start):
     assert "Apache Arrow 27." in subprocess.run([str(BINARY), "--version"], capture_output=True, text=True).stdout
     for wrong in (["--no-such-option", "1"], ["--lease-seconds", "soon"], ["--lease-seconds"], ["--lease-seconds", "0"], ["--lease-seconds", "10000000000"], ["--max-held-bytes", str(2**63 - 1)],
                   ["--max-result-bytes", str(2**63)], ["--flight-uri", "grpc+tls://127.0.0.1:0"], ["--flight-uri", "grpc://127.0.0.1"], ["--flight-uri", "grpc+unix://tmp/tmp/flight.sock"],
-                  ["--flight-uri", "grpc+unix:///no/such/directory/flight.sock"], ["--drain-seconds", "3601"], ["--drain-seconds", "-1"], ["stray"]):
+                  ["--flight-uri", "grpc+unix:///no/such/directory/flight.sock"], ["--flight-advertise", "data.example:9000"],
+                  ["--flight-advertise", "http://data.example:9000"], ["--flight-advertise", "grpc://data.example"], ["--drain-seconds", "3601"], ["--drain-seconds", "-1"], ["stray"]):
         failed = subprocess.run([str(BINARY), *wrong], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
         assert failed.returncode != 0 and failed.stdout == "" and "arrow_mcp_server:" in failed.stderr, wrong
     # The longest lease there is works like any other.
@@ -334,3 +370,30 @@ def test_options(start):
     assert wide.ok("query_database", ONE)["structuredContent"]["flightLocation"] == "grpc://data.example:9000"
     assert "without TLS" in wide.stderr()
     assert json.dumps(wide.result("server/discover")["capabilities"])  # and it serves
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs /proc")
+def test_drivers_written_in_go_find_their_setting(start):
+    """Go reads GODEBUG from the environment that the process began with, so the server starts over with it. cpp/README.md says what it is for."""
+    for given, wanted in ((None, "schedtrace=2147483647"), ("madvdontneed=1", "madvdontneed=1,schedtrace=2147483647"), ("schedtrace=0", "schedtrace=0")):
+        if given is None and "GODEBUG" in os.environ:
+            continue
+        env = {} if given is None else {"GODEBUG": given}
+        server = start("--lease-seconds", 7, env=env)
+        server.result("server/discover")
+        process = f"/proc/{server.process.pid}"
+        assert f"GODEBUG={wanted}".encode() in open(f"{process}/environ", "rb").read().split(b"\0")
+        assert open(f"{process}/cmdline", "rb").read().split(b"\0")[1:] == [b"--lease-seconds", b"7", b""]
+        assert open(f"{process}/comm").read().strip() == BINARY.name[:15]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs /proc")
+def test_a_server_keeps_the_name_it_was_started_by(tmp_path):
+    """Whoever looks for the process by the name of a link to it finds it, also after it has started over."""
+    os.symlink(BINARY, tmp_path / "mcp-arrow")
+    with subprocess.Popen([str(tmp_path / "mcp-arrow")], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as server:
+        server.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
+        server.stdin.flush()
+        assert b'"id":1' in server.stdout.readline() and open(f"/proc/{server.pid}/comm").read().strip() == "mcp-arrow"
+        server.stdin.close()
+        assert server.wait(30) == 0

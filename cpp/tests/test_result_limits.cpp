@@ -225,6 +225,24 @@ void TestCollector() {
     const Fetched fetched = collector.Finish(texts->schema());
     CHECK(fetched.rows == 0 && fetched.bytes == 0 && fetched.batches.empty() && fetched.truncated);
   }
+  // There is no memory for a copy of the rows before the limit. The result then does not say that it ends at a limit. A
+  // slice does without a copy, where the whole batch fits.
+  {
+    arrow::CappedMemoryPool poor(arrow::default_memory_pool(), 64);
+    Collector collector({kNoLimit, 9600}, &poor);
+    CHECK(collector.Add(Numbers(0, 1000)) && collector.failure().ok());
+    CHECK(!collector.Add(Numbers(1000, 1000)) && collector.failure().IsOutOfMemory());
+    const Fetched fetched = collector.Finish(nullptr);
+    CHECK(fetched.rows == 1000 && fetched.truncated && fetched.no_memory && Values(fetched) == Range(0, 1000));
+    Collector rich({kNoLimit, 9600});
+    CHECK(rich.Add(Numbers(0, 1000)) && !rich.Add(Numbers(1000, 1000)) && rich.failure().ok());
+    const Fetched cut = rich.Finish(nullptr);
+    CHECK(cut.rows == 1200 && cut.truncated && !cut.no_memory);
+    Collector sliced({100, kNoLimit}, &poor);
+    CHECK(!sliced.Add(Numbers(0, 1000)) && sliced.failure().ok());
+    const Fetched few = sliced.Finish(nullptr);
+    CHECK(few.rows == 100 && few.truncated && !few.no_memory && few.bytes == 8000);
+  }
   // Views keep their data buffers whole, whatever is copied. Rows of them are kept when those buffers
   // fit, and counted as what they hold; when the buffers do not fit, no row does.
   {
@@ -306,6 +324,25 @@ void TestCollector() {
       }
       CHECK_WHOLE(fetched);
     }
+  }
+  // A union without rows has no buffers when it was read from a file. A batch with one in it is measured and cut like any other.
+  for (const auto& type : {arrow::dense_union({arrow::field("i", arrow::int64())}), arrow::sparse_union({arrow::field("i", arrow::int64())})}) {
+    const auto empty_lists = [&]() -> std::shared_ptr<arrow::Array> {
+      const std::vector<std::shared_ptr<arrow::Buffer>> none(type->id() == arrow::Type::DENSE_UNION ? 3 : 2);
+      const auto items = arrow::ArrayData::Make(type, 0, none, {MUST(arrow::MakeEmptyArray(arrow::int64()))->data()}, 0);
+      const auto offsets = MUST(arrow::MakeArrayFromScalar(arrow::Int32Scalar(0), 1001))->data()->buffers[1];
+      return arrow::MakeArray(arrow::ArrayData::Make(arrow::list(type), 1000, {nullptr, offsets}, {items}, 0));
+    };
+    const auto coded = MUST(arrow::DictionaryArray::FromArrays(arrow::dictionary(arrow::int64(), arrow::list(type)), Numbers(0, 1000)->column(0), empty_lists()));
+    const auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("l", arrow::list(type)), arrow::field("d", coded->type())}), 1000, {empty_lists(), coded});
+    CHECK(batch->ValidateFull().ok());
+    Collector by_rows({3, kNoLimit}), by_bytes({kNoLimit, 10000});
+    CHECK(!by_rows.Add(batch) && !by_bytes.Add(batch));
+    const Fetched three = by_rows.Finish(batch->schema()), half = by_bytes.Finish(batch->schema());
+    CHECK(three.rows == 3 && three.batches[0]->Equals(*batch->Slice(0, 3)));
+    CHECK(half.rows > 450 && half.rows < 500 && half.batches[0]->Equals(*batch->Slice(0, half.rows)));  // 12 bytes a row, and 4004 for the dictionary
+    CHECK_WHOLE(three);
+    CHECK_WHOLE(half);
   }
 }
 

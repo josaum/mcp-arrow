@@ -7,12 +7,14 @@ Where everything is promised to be there, as in CI, ARROW_MCP_TESTS_NO_SKIPS=1 t
 failure, so that a missing piece is seen.
 """
 
+import contextlib
 import functools
 import json
 import os
 import queue
 import resource
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -34,6 +36,11 @@ INPUTS = EXT + "-inputs"
 MODERN = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}
 SERVER_INFO = "io.modelcontextprotocol/serverInfo"
 NO_SKIPS = os.environ.get("ARROW_MCP_TESTS_NO_SKIPS") == "1"
+
+# Everything here talks to servers on this machine. Where a proxy is set, the clients of Flight, S3 and Azure ask it for
+# those as well, unless they are told not to.
+for _name in ("no_proxy", "NO_PROXY", "no_grpc_proxy"):
+    os.environ[_name] = ",".join(filter(None, [os.environ.get(_name) or os.environ.get("no_proxy"), "127.0.0.1", "localhost"]))
 
 
 def _missing() -> str | None:
@@ -166,19 +173,25 @@ class Raw:
         return self.process.wait(timeout)
 
     def stop(self):
-        """Ends the server as a client does, by closing its input. Only one that does not leave is killed: that leaves its sockets behind."""
+        """Ends the server as a client does, by closing its input. Whatever the test was about, it has to leave then, and in good order."""
         if self.errors.closed:
             return
+        ended = self.process.poll()
         try:
-            self.close(timeout=10)
-        except (OSError, subprocess.TimeoutExpired):
+            code = self.close()
+        except (OSError, subprocess.TimeoutExpired) as problem:
             self.process.kill()
             self.process.wait()
+            code = problem
         if self.process.stdout is not None:
             self.process.stdout.close()
         said = self.stderr()
         self.errors.close()
-        assert "Sanitizer" not in said and "runtime error:" not in said, said  # on a build with the sanitizers, whatever the test was about
+        assert "Sanitizer" not in said and "runtime error:" not in said, said  # on a build with the sanitizers
+        if ended is None:
+            assert code == 0, f"the server did not leave in good order: {code}\n{said}"
+        else:  # by itself, or because the test wanted it to. Any signal but the one that kills is a crash
+            assert ended >= 0 or ended == -signal.SIGKILL, f"the server crashed: {ended}\n{said}"
 
     def stderr(self) -> str:
         self.errors.seek(0)
@@ -195,8 +208,9 @@ def start():
         return started[-1]
 
     yield make
-    for server in started:
-        server.stop()
+    with contextlib.ExitStack() as all_of_them:  # also when one of them fails to
+        for server in started:
+            all_of_them.callback(server.stop)
 
 
 @pytest.fixture
@@ -333,7 +347,6 @@ class Warehouse(flight.FlightServerBase):
     def do_get(self, context, ticket):
         part = int(ticket.ticket.decode().split("-")[1])
         self.fetched.append(part)
-        time.sleep(0.2)  # long enough that partitions read one after the other would show
         table = pa.table({"part": pa.repeat(pa.scalar(part, pa.int32()), self.rows), "i": pc.add(self.numbers, part * self.rows)})
 
         def batches():

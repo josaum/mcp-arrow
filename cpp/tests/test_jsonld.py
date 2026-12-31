@@ -91,12 +91,12 @@ def test_any_table_is_linked_data(server):
 
 def test_where_a_table_came_from_can_be_followed(server, tmp_path):
     """The answers of a scan, a write and a later query make one graph. Its references lead from the last table back to the file."""
-    lake = tmp_path / "a lake {of} 100% #1 [é]?"  # a path can hold what an IRI cannot
+    lake = tmp_path / "a lake\u00a0{of} 100% #1 [é]?\u3000"  # a path can hold what an IRI cannot, and white space of any kind
     lake.mkdir()
     database = f"sqlite:///{tmp_path}/my shop.db"
     scanned = server.ok("scan_object_storage", {"uri": str(write(lake / "people.arrow", pa.table({"id": [1, 2]})))})["structuredContent"]
-    wrote = server.ok("ingest_arrow_handle", {"handleId": scanned["handleId"], "uri": database, "table": "people"})["structuredContent"]
-    queried = server.ok("query_database", {"uri": database, "sql": "select * from people"})["structuredContent"]
+    wrote = server.ok("ingest_arrow_handle", {"handleId": scanned["handleId"], "uri": database, "table": "les\u202fgens"})["structuredContent"]
+    queried = server.ok("query_database", {"uri": database, "sql": "select * from \"les\u202fgens\""})["structuredContent"]
     graph = set().union(*(triples(answer) for answer in (scanned, wrote, queried)))
 
     def follow(link: str, subject: str | None = None, thing: str | None = None) -> set:
@@ -110,7 +110,7 @@ def test_where_a_table_came_from_can_be_followed(server, tmp_path):
     assert follow("wasDerivedFrom", people) == {scanned["@id"]}
     [file] = follow("wasDerivedFrom", scanned["@id"])
     assert file.startswith("file:///") and urllib.request.url2pathname(urllib.parse.urlsplit(file).path) == str(lake / "people.arrow")
-    assert shop == database.replace(" ", "%20") and people == shop + "#table=people"
+    assert shop == database.replace(" ", "%20") and people == shop + "#table=les%E2%80%AFgens"
     assert not set(' <>"{}|\\^`') & set(file + shop + people)
     for answer in (scanned, queried):
         assert follow("hadPrimarySource", answer["@id"]) == follow("wasDerivedFrom", answer["@id"])
@@ -120,14 +120,20 @@ def test_every_column_keeps_its_name_and_its_type(server, tmp_path):
     """The context the server writes says what JSON cannot: the datatype of a column, and an IRI for a name that makes none."""
     names = ["plain", "first name", "100%", "a/b", "a / b", "dc:title", "dc%3Atitle", "http://example.org/p", "_:b", "id:", "a#b", "what?", "count(*)", "größe", 'say "x"', "a\\b", "tab\there",
              "@id", "_@id", "urn", "http", "@vocab", "%", "_"]
+    spaces = [chr(n) for n in range(128, 0xFFFF) if chr(n).isspace()] + ["\ufeff"]  # no-break, thin, ideographic: readers take an IRI with any of them for none
+    names += [f"Prix{space}(€)" for space in spaces] + [f"Prix unitaire{space}/ TTC" for space in spaces]
     table = pa.table({name: pa.array([f"value of {name}"]) for name in names})
     document = export(server, hold(server, tmp_path / "names.arrow", table))
     escaped = {name: "_" + name if name.lstrip("_").startswith("@") else name for name in names}
     found = {predicate: thing for _, _, predicate, thing, _ in triples(document)}
-    assert found == {"urn:mcp:arrow:column:" + "".join(c if ord(c) > 127 else urllib.parse.quote(c, safe="!$&'()*+,;=/@~") for c in escaped[name]): f"value of {name}" for name in names}
+
+    def quoted(name: str) -> str:
+        return "".join(c if ord(c) > 127 and c not in spaces else urllib.parse.quote(c, safe="!$&'()*+,;=/@~") for c in name)
+
+    assert found == {"urn:mcp:arrow:column:" + quoted(escaped[name]): f"value of {name}" for name in names}
     # Only a name that JSON-LD would read as an IRI is another one in the document, and one that looks like the outcome of that.
     row = document["@graph"][0]
-    assert {name for name in names if escaped[name] not in row} == {"a / b", "dc:title", "http://example.org/p", "_:b", "id:"}
+    assert {name for name in names if escaped[name] not in row and "€" not in name and "TTC" not in name} == {"a / b", "dc:title", "http://example.org/p", "_:b", "id:"}
     assert row["dc%3Atitle"] == "value of dc:title" and row["dc%253Atitle"] == "value of dc%3Atitle"
 
     types = pa.table({
@@ -145,6 +151,32 @@ def test_every_column_keeps_its_name_and_its_type(server, tmp_path):
     said = {predicate.removeprefix("urn:mcp:arrow:column:"): (json.loads(thing), kind) for _, _, predicate, thing, kind in triples(export(server, hold(server, tmp_path / "lists.arrow", lists)))}
     literal_json = "http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON"
     assert said == {"steps": (["wash", "rinse", "wash", None], literal_json), "matrix": ([[1, 2], [1, 2]], literal_json), "who": ({"name": "Ada", "tags": ["b", "a"]}, literal_json)}
+
+    # A context can say nothing of some columns: of one without a name, of one that is called what the vocabulary starts with, and of a union, where each row has a type of its own.
+    either = pa.UnionArray.from_dense(pa.array([0, 1, 2], pa.int8()), pa.array([0, 0, 0], pa.int32()), [pa.array([[3, 1, 3]]), pa.array([dt.date(1815, 12, 10)]), pa.array(["text"])])
+    odd = pa.Table.from_arrays([pa.array([[2, 1, 2], None, []]), pa.array([2**60, 5, None]), either], names=["", "urn", "either"])
+    document = export(server, hold(server, tmp_path / "odd.arrow", odd))
+    kinds = sorted((predicate.removeprefix("urn:mcp:arrow:column:"), thing, kind.removeprefix(XSD)) for _, _, predicate, thing, kind in triples(document))
+    assert kinds == [("", "[2,1,2]", literal_json), ("", "[]", literal_json), ("either", "1815-12-10", "date"), ("either", "[3,1,3]", literal_json), ("either", "text", "string"),
+                     ("urn", "1152921504606846976", "integer"), ("urn", "5", "integer")]
+
+
+def test_every_value_has_its_literal(server, tmp_path):
+    """xsd:double has a text for the numbers that JSON does not have, and xsd:date has one for every year. What has none is counted, and not passed over."""
+    nan, inf = float("nan"), float("inf")
+    table = pa.table({"x": [nan, inf, -inf, 1.5e20], "half": pa.array([inf, None, nan, 0.5], pa.float16()), "day": pa.array([2**31 - 1, -(2**31), 11248738, 0], pa.int32()).cast(pa.date32()),
+                      "at": pa.array([2**63 - 1, None, 971890963200 * 10**6, 0], pa.timestamp("us", "UTC"))})
+    kinds = {name: [node.get("urn:mcp:arrow:column:" + name, [None])[0] for node in jsonld.expand(export(server, hold(server, tmp_path / "limits.arrow", table)))] for name in table.column_names}
+    assert kinds == {name: [value and {"@type": XSD + kind, "@value": value} for value in values] for name, kind, values in (
+        ("x", "double", ["NaN", "INF", "-INF", 1.5e20]), ("half", "double", ["INF", None, "NaN", 0.5]), ("day", "date", ["5881580-07-11", "-5877641-06-23", "32768-01-01", "1970-01-01"]),
+        ("at", "dateTime", ["294247-01-10T04:00:54.775807Z", None, "32768-01-01T00:00:00.000000Z", "1970-01-01T00:00:00.000000Z"]))}
+    # A context of the table's own does not know of such numbers, so they say themselves what they are.
+    own = export(server, hold(server, tmp_path / "own.arrow", table.select(["x"]).replace_schema_metadata({"jsonld:context": '{"@vocab":"https://example.org/"}'})))
+    assert [node["https://example.org/x"][0] for node in jsonld.expand(own)] == [{"@type": XSD + "double", "@value": value} for value in ("NaN", "INF", "-INF")] + [{"@value": 1.5e20}]
+
+    lists = server.ok("export_handle_jsonld", {"handleId": hold(server, tmp_path / "lists.arrow", pa.table({"l": [[nan, 1.0], [inf], None], "s": [{"a": 2.0}, {"a": -inf}, {"a": None}]}))})
+    assert json.loads(text_of(lists))["@graph"] == [{"l": [None, 1], "s": {"a": 2}}, {"l": [None], "s": {"a": None}}, {"s": {"a": None}}]
+    assert [block["text"] for block in lists["content"][1:]] == ["3 of the numbers in lists, structs and maps are NaN or infinite. JSON has no such numbers, and the document has null there."]
 
 
 def test_subjects_types_and_a_context(server):
@@ -250,7 +282,10 @@ def test_a_description_that_does_not_fit_does_not_undo_the_statement(server, tmp
     for arguments, says in [({"sql": "select 1 as id", "jsonldLayout": "rdf_quads"}, "needs a column named 'subject'"),
                             ({"sql": "select 's' as subject, 'p' as predicate", "jsonldLayout": "rdf_quads"}, "needs a column named 'object'"),
                             ({"sql": "select 1 as subject, 'p' as predicate, 'o' as object", "jsonldLayout": "rdf_quads"}, "must be text"),
-                            ({"sql": "select 1 as id", "jsonldSubjectTemplate": "https://example.org/{nope}", "jsonldType": "Thing"}, "uses 'nope', and the result has no single column of that name")]:
+                            ({"sql": "select 1 as id", "jsonldSubjectTemplate": "https://example.org/{nope}", "jsonldType": "Thing"}, "uses 'nope', and the result has no single column of that name"),
+                            ({"sql": "select 1 as id", "jsonldSubjectTemplate": "{id}"}, "cannot give an absolute IRI"),
+                            ({"sql": "select 1 as id", "jsonldSubjectTemplate": "customer/{id}"}, "Start it with one, as in https://example.org/{id}."),
+                            ({"sql": "select 1 as id", "jsonldType": "Sales Order"}, "jsonldType has a space or another character that no IRI has")]:
         result = server.ok("query_database", {"uri": "sqlite://", **arguments})
         assert f"It is held without the JSON-LD description, which does not fit it: " in text_of(result) and says in text_of(result)
         assert not any(key.startswith(b"jsonld:") for key in held_schema(result).metadata or {})  # none of it, rather than the half that fits
@@ -268,6 +303,32 @@ def test_a_description_that_does_not_fit_does_not_undo_the_statement(server, tmp
         server.refused("query_database", {"uri": f"sqlite:///{db}", "sql": "delete from orders", **wrong})
     with sqlite3.connect(db) as connection:
         assert connection.execute("select count(*) from orders").fetchone() == (1,)
+
+
+def test_a_row_is_named_by_an_absolute_iri(server, tmp_path):
+    """JSON-LD readers drop a row with any other name, or a reference to one, without a word. So the export says which row it is, and what its name would be."""
+    rows = "select 'https://example.org/1' as iri, 7 as n union all select 'n/a', 8"
+
+    def subjects(**description):
+        return server.tool("export_handle_jsonld", {"handleId": server.ok("query_database", {"uri": "sqlite://", "sql": rows, **description})["structuredContent"]["handleId"]})
+
+    assert "Row 1 of the table has 'n/a' as an @id, where an absolute IRI" in text_of(subjects(jsonldSubjectTemplate="{+iri}"))
+    refers = pa.schema([pa.field("boss", pa.string(), metadata={"jsonld:iri_template": "{+iri}"})])
+    batches = [pa.record_batch([pa.array(names, pa.string())], refers) for names in (["https://example.org/7", None], ["ada"])]
+    with pa.ipc.new_file(tmp_path / "bosses.arrow", refers) as writer:
+        for batch in batches:
+            writer.write_batch(batch)
+    held = server.ok("scan_object_storage", {"uri": str(tmp_path / "bosses.arrow")})["structuredContent"]["handleId"]
+    assert "Row 2 of the table has 'ada' as an @id" in server.refused("export_handle_jsonld", {"handleId": held})
+    # A blank node can have a label, and a context can say what a name is relative to.
+    for description, first in (({"jsonldSubjectTemplate": "_:row{n}"}, "_:"),
+                               ({"jsonldSubjectTemplate": "people/{n}", "jsonldContext": {"@base": "https://example.org/", "@vocab": "urn:x:"}}, "https://example.org/people/7")):
+        found = triples(json.loads(text_of(subjects(**description))))
+        assert (first, "7") in {(subject, thing) for _, subject, _, thing, _ in found} and len(found) == 4, found
+    # Without a column in it a template is right for one row, or for many about one thing. Of many the answer says so.
+    one = {"jsonldSubjectTemplate": "https://example.org/article/7"}
+    assert "names no column, so all rows are about one thing" in text_of(server.ok("query_database", {"uri": "sqlite://", "sql": rows, **one}))
+    assert "names no column" not in text_of(server.ok("query_database", {"uri": "sqlite://", "sql": rows + " limit 1", **one}))
 
 
 def test_a_file_says_what_it_means_and_is_checked(server, tmp_path):
@@ -481,6 +542,15 @@ def test_names_in_the_data_are_never_keywords(server, tmp_path):
         statements = pa.table({name: pa.array([value if name == column else term], pa.string()) for name, term in terms.items()})
         said = server.refused("export_handle_jsonld", {"handleId": hold(server, tmp_path / f"{column}.arrow", statements.replace_schema_metadata({"jsonld:layout": "rdf_quads"}))})
         assert f"has '{value}' as its {column}, where an absolute IRI" in said, said
+    # Nor is one with white space in it, of whatever kind, or a language that is no language tag. The row that is named is the row of the table, not of the batch it came in.
+    for column, value in (("subject", "https://example.org/a\u00a0b"), ("object", "https://example.org/a\u3000b"), ("object_language", "en_US"), ("object_language", "en US")):
+        terms = {"subject": "https://example.org/s", "predicate": "https://example.org/p", "object": "https://example.org/o", "object_language": None}
+        statements = pa.table({name: pa.array([value if name == column and row == 25 else term for row in range(40)], pa.string()) for name, term in terms.items()})
+        schema = statements.schema.with_metadata({"jsonld:layout": "rdf_quads"})
+        with pa.ipc.new_file(tmp_path / "wrong.arrow", schema) as writer:
+            writer.write_table(statements.cast(schema), max_chunksize=10)
+        held = server.ok("scan_object_storage", {"uri": str(tmp_path / "wrong.arrow")})["structuredContent"]["handleId"]
+        assert f"Row 25 of the rdf_quads table has '{value}' as its {column}" in server.refused("export_handle_jsonld", {"handleId": held})
 
     # The rows in a message keep the names they have, and are a literal to JSON-LD: nothing in them is read as a term.
     offered = {EXT: {"version": "1.0.0", "transports": []}}

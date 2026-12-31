@@ -27,13 +27,19 @@
 #include <arrow/flight/api.h>
 #include <arrow/io/api.h>
 #include <arrow/ipc/api.h>
-#include <arrow/util/async_generator.h>
 #include <arrow/util/cancel.h>
 #include <arrow/util/config.h>
+#include <arrow/util/decimal.h>
 #include <arrow/util/thread_pool.h>
 #include <arrow/util/uri.h>
 
+#include <parquet/arrow/reader.h>
+#include <parquet/exception.h>
+#include <parquet/file_reader.h>
+#include <parquet/metadata.h>
 #include <parquet/properties.h>
+#include <parquet/schema.h>
+#include <parquet/size_statistics.h>
 
 #include <openssl/crypto.h>
 #include <openssl/hmac.h>
@@ -45,7 +51,11 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -53,6 +63,8 @@
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/eventfd.h>
+#else
+#define POLLRDHUP 0  // only Linux has it
 #endif
 
 #include <algorithm>
@@ -66,6 +78,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -77,6 +90,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -249,6 +263,20 @@ bool StaysInSource(std::string_view name) {
   return mcp::adbc::OneOf(Lower(name), {"region", "database", "catalog", "schema", "warehouse", "access_mode", "mode", "cache", "application_name", "connect_timeout", "timeout", "charset"});
 }
 
+/// Whether a parameter of an Azure URI says who is asking: the fields of a SAS token as Arrow (27.0.0) knows them, and what
+/// a service principal signs in with. The account that is asked is not among them.
+bool SignsIn(std::string_view scheme, std::string_view name) {
+  return mcp::adbc::OneOf(scheme, {"abfs", "abfss", "azure"}) &&
+         mcp::adbc::OneOf(name, {"credential_kind", "tenant_id", "client_id", "client_secret", "sv", "ss", "sr", "st", "se", "sp", "si", "sip", "spr", "skoid", "sktid", "srt",
+                                 "skt", "ske", "skv", "sks", "saoid", "suoid", "scid", "sdd", "ses", "sig", "rscc", "rscd", "rsce", "rscl", "rsct"});
+}
+
+/// Whether a parameter says how a connection is encrypted, or how the server at its other end is checked.
+bool IsAboutTls(std::string_view name) {
+  const std::string lower = Lower(name);
+  return lower.starts_with("ssl") || mcp::adbc::OneOf(lower, {"tls", "encrypt", "trustservercertificate", "certificate", "hostnameincertificate"});
+}
+
 /// Whether the value of a parameter may be shown. The ones left out may be secrets: nobody has a list of the
 /// names those go by.
 bool CanBeShown(std::string_view name) {
@@ -266,21 +294,26 @@ std::string_view PasswordIn(std::string_view uri) {
   size_t at = authority.rfind('@');
   // A "/", "@" or "?" in a password has to be percent-encoded. Where it is not, the password goes on after it all
   // the same. The paths of files and buckets are left alone: they may have an "@" of their own.
-  if (colon != std::string_view::npos && !mcp::adbc::OneOf(scheme, {"s3", "abfs", "abfss", "azure", "gs", "gcs", "file", "duckdb", "sqlite"})) {
+  if (colon != std::string_view::npos && !mcp::adbc::OneOf(scheme, {"file", "duckdb", "sqlite"})) {
     const bool port = authority.find_first_not_of("0123456789", colon + 1) == std::string_view::npos;
-    if (at != std::string_view::npos) at = uri.substr(0, uri.find('?')).rfind('@');
-    if (at == std::string_view::npos && !port) at = uri.rfind('@');
+    if (mcp::adbc::OneOf(scheme, {"s3", "abfs", "abfss", "azure", "gs", "gcs"})) {
+      // The keys of a store have a "/" at times, and never an "@".
+      if (at == std::string_view::npos && !port) at = uri.find('@');
+    } else {
+      if (at != std::string_view::npos) at = uri.substr(0, uri.find('?')).rfind('@');
+      if (at == std::string_view::npos && !port) at = uri.rfind('@');
+    }
   }
   return at == std::string_view::npos || colon > at ? std::string_view() : uri.substr(colon + 1, at - colon - 1);
 }
 
-/// The parameters of a URI, as written: what follows its first "?" from `from` on. Some drivers know no "#", so it ends
-/// nothing here.
+/// The parameters of a URI, as written: what follows its first "?" from `from` on. If there is one before that only, they may
+/// have begun there already. Some drivers know no "#", so it ends nothing here.
 std::vector<std::pair<std::string_view, std::string_view>> ParametersOf(std::string_view uri, size_t from = 0) {
   std::vector<std::pair<std::string_view, std::string_view>> found;
-  const size_t question = SchemeOf(uri).empty() ? std::string_view::npos : uri.find('?', from);
-  if (question == std::string_view::npos) return found;
-  uri.remove_prefix(question + 1);
+  if (SchemeOf(uri).empty() || uri.find('?') == std::string_view::npos) return found;
+  const size_t question = uri.find('?', from);
+  uri.remove_prefix(question == std::string_view::npos ? from : question + 1);
   while (!uri.empty()) {
     const std::string_view pair = uri.substr(0, uri.find('&'));
     const size_t equals = std::min(pair.find('='), pair.size());
@@ -302,8 +335,23 @@ std::optional<std::string> LocalPath(std::string_view uri) {
   if (scheme.empty()) return std::string(uri);
   if (!mcp::adbc::OneOf(scheme, {"file", "duckdb", "sqlite"})) return std::nullopt;
   uri.remove_prefix(scheme.size() + 3);
-  return mcp::adbc::PercentDecoded(uri.substr(0, uri.find('?')));
+  // Arrow leaves out what follows a "#". To DuckDB and SQLite it is a part of the name.
+  return mcp::adbc::PercentDecoded(uri.substr(0, scheme == "file" ? uri.find_first_of("?#") : uri.find('?')));
 }
+
+/// Where a source is, so that two can be compared: without parameters, and without a "/" at its end. A path and a file://
+/// URI of the same file are one place, and a database in that file is another.
+std::string PlaceOf(std::string_view source) {
+  const std::string scheme = SchemeOf(source);
+  const auto path = LocalPath(source);
+  std::string place = path ? (scheme.empty() ? "file" : scheme) + "://" + *path
+                           : scheme + std::string(source.substr(scheme.size(), source.find('?') - scheme.size()));
+  if (place.ends_with('/')) place.pop_back();
+  return place;
+}
+
+/// Whether an entry of --allow is a scheme, as "s3://" or "profile:", and allows everything of its kind.
+bool IsScheme(std::string_view allowed) { return allowed.ends_with("://") || (allowed.ends_with(':') && allowed.find(':') == allowed.size() - 1); }
 
 /// Whether `path` is in the directory `root` once every link on the way is followed.
 bool Inside(const std::string& root, const std::string& path) {
@@ -340,12 +388,14 @@ size_t FindWord(std::string_view text, std::string_view word, size_t from = 0) {
 
 /// `text` without the secrets of `uri`. Used on anything about a source that is shown to a model.
 std::string Redact(std::string text, std::string_view uri) {
-  if (SchemeOf(uri) == "profile" && text.find("SQLSTATE") == std::string::npos) {
-    // Some drivers connect only when a statement runs, and then quote the address that a profile is to keep to itself.
-    for (const char* sign : {"dial tcp", "connection error", "transport:", "lookup ", "no such host", "connection refused"}) {
+  if (SchemeOf(uri) == "profile") {
+    // Some drivers connect only when a statement runs, and then quote the address that a profile is to keep to itself. All of
+    // those are written in Go, and these are its words for it.
+    for (const char* sign : {"dial tcp", "connection error: desc", "name resolver error", "no such host"}) {
       if (text.find(sign) == std::string::npos) continue;
       std::fprintf(stderr, "arrow_mcp_server: %s: %s\n", std::string(uri).c_str(), text.c_str());
-      return std::format("Could not reach the database that {} names. Why is in the error output of this server, and not here, because it may quote the address and the password", uri);
+      return std::format("Could not reach the database that {} names. Why is in the error output of this server, and not here, because it may quote the address and the password",
+                         uri);
     }
   }
   const std::string shown = Shown(uri);
@@ -381,12 +431,19 @@ std::string Redact(std::string text, std::string_view uri) {
 class BudgetPool final : public arrow::MemoryPool {
  public:
   static BudgetPool* Instance() {
-    static auto* pool = new BudgetPool(arrow::default_memory_pool());
+    static auto* pool = new BudgetPool(nullptr);
     return pool;
   }
 
-  /// Called once, before anything is allocated. `make_room` is asked when a request does not fit, with the bytes
-  /// that are missing. It returns true if it has freed that much.
+  /// The same memory, for what is only read ahead. Its limit is lower, so that there is some left for the thread that has to
+  /// go on. What does not fit is refused, and no handle has to go for it.
+  static BudgetPool* Modest() {
+    static auto* pool = new BudgetPool(Instance());
+    return pool;
+  }
+
+  /// Called once, before anything is allocated. `make_room`, if there is one, is asked when a request does not fit, with
+  /// the bytes that are missing. It returns true if it has freed that much.
   void Limit(int64_t limit, std::function<bool(int64_t)> make_room) {
     limit_ = limit;
     make_room_ = std::move(make_room);
@@ -395,41 +452,45 @@ class BudgetPool final : public arrow::MemoryPool {
   Status Allocate(int64_t size, int64_t alignment, uint8_t** out) override {
     if (!Reserve(size)) return Refuse(size);
     const Status status = inner_->Allocate(size, alignment, out);
-    if (!status.ok()) used_ -= size;
+    if (!status.ok()) budget_->used_ -= size;
     return status;
   }
 
   Status Reallocate(int64_t old_size, int64_t new_size, int64_t alignment, uint8_t** ptr) override {
     if (new_size > old_size && !Reserve(new_size - old_size)) return Refuse(new_size - old_size);
     const Status status = inner_->Reallocate(old_size, new_size, alignment, ptr);
-    if (!status.ok() && new_size > old_size) used_ -= new_size - old_size;
-    if (status.ok() && new_size < old_size) used_ -= old_size - new_size;
+    if (!status.ok() && new_size > old_size) budget_->used_ -= new_size - old_size;
+    if (status.ok() && new_size < old_size) budget_->used_ -= old_size - new_size;
     return status;
   }
 
   void Free(uint8_t* buffer, int64_t size, int64_t alignment) override {
     inner_->Free(buffer, size, alignment);
-    used_ -= size;
+    budget_->used_ -= size;
   }
 
-  int64_t bytes_allocated() const override { return used_.load(); }
+  /// What can be allocated before anything has to go.
+  [[nodiscard]] int64_t unused() const { return std::max<int64_t>(limit_ - budget_->used_, 0); }
+
+  int64_t bytes_allocated() const override { return budget_->used_.load(); }
   int64_t max_memory() const override { return inner_->max_memory(); }
   int64_t total_bytes_allocated() const override { return inner_->total_bytes_allocated(); }
   int64_t num_allocations() const override { return inner_->num_allocations(); }
   std::string backend_name() const override { return inner_->backend_name(); }
 
  private:
-  explicit BudgetPool(arrow::MemoryPool* inner) : inner_(inner) {}
+  /// Counts for itself, or together with `other`.
+  explicit BudgetPool(BudgetPool* other) : budget_(other == nullptr ? this : other) {}
 
   bool Reserve(int64_t size) {
     // What does not fit is never counted, not even for a moment: other threads would be refused because of it.
-    int64_t used = used_.load();
+    int64_t used = budget_->used_.load();
     while (true) {
       const int64_t missing = size - (limit_.load() - used);
       if (missing > 0) {
         if (make_room_ == nullptr || !make_room_(missing)) return false;
-        used = used_.load();
-      } else if (used_.compare_exchange_weak(used, used + size)) {
+        used = budget_->used_.load();
+      } else if (budget_->used_.compare_exchange_weak(used, used + size)) {
         return true;
       }
     }
@@ -440,7 +501,8 @@ class BudgetPool final : public arrow::MemoryPool {
                                " for all scans together; ", HumanBytes(size), " more was asked for). Ask for fewer columns or rows.");
   }
 
-  arrow::MemoryPool* inner_;
+  arrow::MemoryPool* const inner_ = arrow::default_memory_pool();
+  BudgetPool* const budget_;  // which has the count of what is used
   std::atomic<int64_t> used_{0};
   std::atomic<int64_t> limit_{std::numeric_limits<int64_t>::max()};
   std::function<bool(int64_t)> make_room_;
@@ -554,6 +616,63 @@ Status ShareSealed(Handle& handle) {
 }
 #endif  // __linux__
 
+/// The rows of a handle on their way to a client. They stay in memory for it, whatever becomes of the handle. Only when a
+/// client has asked for nothing for as long as a lease lasts may they be taken away, and it then gets an error.
+class SentRows final : public arrow::RecordBatchReader {
+ public:
+  explicit SentRows(std::shared_ptr<const Handle> handle) : schema_(handle->schema), handle_(std::move(handle)) {}
+
+  std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
+
+  Status ReadNext(std::shared_ptr<arrow::RecordBatch>* batch) override {
+    const std::lock_guard lock(mutex_);
+    asked_ = Steady::now();
+    *batch = nullptr;
+    if (done_) return Status::OK();
+    if (handle_ == nullptr) {  // not "cancelled": pyarrow takes that for its user pressing Ctrl-C
+      return arrow::flight::MakeFlightError(arrow::flight::FlightStatusCode::Unavailable,
+                                            "The rows were not fetched for a long time, and their memory was needed. They are gone: run the query or the scan again");
+    }
+    while (next_ < handle_->batches.size() && from_ >= handle_->batches[next_]->num_rows() && handle_->batches[next_]->num_rows() > 0) {
+      ++next_;
+      from_ = 0;
+    }
+    if (next_ == handle_->batches.size()) {
+      done_ = true;
+      return Status::OK();
+    }
+    // A few megabytes at a time, so that a client which reads slowly is seen to read: this is asked for the next rows
+    // only when gRPC has taken the last ones.
+    const auto& whole = handle_->batches[next_];
+    const int64_t rows = std::max<int64_t>(1, whole->num_rows() * kSentAtOnce / std::max<int64_t>(handle_->bytes, kSentAtOnce));
+    *batch = from_ == 0 && rows >= whole->num_rows() ? whole : whole->Slice(from_, rows);
+    from_ += rows;
+    if (whole->num_rows() == 0) ++next_;
+    return Status::OK();
+  }
+
+  /// The handle, if its client has asked for nothing since `then`.
+  std::shared_ptr<const Handle> QuietSince(Steady::time_point then) {
+    const std::lock_guard lock(mutex_);
+    return asked_ < then ? handle_ : nullptr;
+  }
+
+  std::shared_ptr<const Handle> TakeAway() {
+    const std::lock_guard lock(mutex_);
+    return std::exchange(handle_, nullptr);
+  }
+
+ private:
+  const std::shared_ptr<arrow::Schema> schema_;
+  std::mutex mutex_;
+  static constexpr int64_t kSentAtOnce = 4 << 20;
+  std::shared_ptr<const Handle> handle_;
+  size_t next_ = 0;   // the batch that is being sent
+  int64_t from_ = 0;  // and its first row that was not
+  bool done_ = false;
+  Steady::time_point asked_ = Steady::now();
+};
+
 /// Every live handle, with its lease. Expired handles are freed without anyone asking.
 class HandleStore {
  public:
@@ -598,13 +717,36 @@ class HandleStore {
   }
 
   /// Frees the oldest handles whose memory counts in BudgetPool, until that is `size` bytes. If all of them are not
-  /// enough, or nearly all are in use, it frees none and returns false.
+  /// enough, those count as well that a client has stopped fetching. If that is not enough either, or nearly all are in
+  /// use, it frees none and returns false.
   bool MakeRoom(int64_t size) {
-    std::vector<std::shared_ptr<Handle>> dropped;
+    std::vector<std::shared_ptr<const Handle>> dropped;  // freed after the lock is released
     std::unique_lock lock(mutex_);
     const auto idle = [](const Entry& entry) { return entry.handle->pooled && entry.handle.use_count() == 1; };
     int64_t found = 0;
     for (const auto& [id, entry] : entries_) found += idle(entry) ? entry.handle->bytes : 0;
+
+    // A handle can be on its way to several clients. It gives memory back when all of them are quiet.
+    struct Quiet {
+      std::shared_ptr<const Handle> handle;
+      std::vector<std::shared_ptr<SentRows>> to = {};
+    };
+    std::vector<Quiet> quiet;
+    if (found < size) {
+      for (const auto& each : sent_) {
+        const auto rows = each.lock();
+        auto handle = rows == nullptr ? nullptr : rows->QuietSince(Steady::now() - ttl_);
+        if (handle == nullptr || !handle->pooled) continue;
+        auto known = std::find_if(quiet.begin(), quiet.end(), [&](const Quiet& other) { return other.handle == handle; });
+        if (known == quiet.end()) known = quiet.insert(known, {std::move(handle)});
+        known->to.push_back(rows);
+      }
+      std::erase_if(quiet, [this](const Quiet& each) {
+        const auto all = 1 + each.to.size() + (entries_.contains(each.handle->id) ? 1 : 0);
+        return static_cast<size_t>(each.handle.use_count()) > all;
+      });
+      for (const auto& each : quiet) found += each.handle->bytes;
+    }
     if (found < size) return false;
     for (auto it = entries_.begin(); it != entries_.end() && size > 0;) {
       const auto next = std::next(it);
@@ -614,7 +756,21 @@ class HandleStore {
       }
       it = next;
     }
+    for (auto each = quiet.begin(); each != quiet.end() && size > 0; ++each) {
+      size -= each->handle->bytes;
+      if (const auto it = entries_.find(each->handle->id); it != entries_.end()) dropped.push_back(Drop(it));
+      for (const auto& rows : each->to) dropped.push_back(rows->TakeAway());
+    }
     return true;
+  }
+
+  /// The rows of a handle for a client, which MakeRoom knows about for as long as they are wanted.
+  std::shared_ptr<SentRows> Send(std::shared_ptr<const Handle> handle) {
+    auto rows = std::make_shared<SentRows>(std::move(handle));
+    const std::lock_guard lock(mutex_);
+    std::erase_if(sent_, [](const auto& each) { return each.expired(); });
+    sent_.push_back(rows);
+    return rows;
   }
 
   std::shared_ptr<const Handle> Find(std::string_view id, Clock::time_point* expires = nullptr) {
@@ -713,6 +869,7 @@ class HandleStore {
   std::condition_variable_any wake_;
   Entries entries_;
   std::unordered_map<std::string, std::string> tokens_;
+  std::vector<std::weak_ptr<SentRows>> sent_;
   int64_t held_bytes_ = 0;
   bool changed_ = false;
   std::jthread reaper_;  // last: it uses everything above
@@ -749,7 +906,7 @@ class ClaimSocket {
     if (listen_fd_ < 0 || wake_fd_ < 0) return Status::IOError("socket: ", std::strerror(errno));
     // The directory is ours alone (mode 0700), so nobody else can reach the socket at any point.
     if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 || ::chmod(path_.c_str(), 0600) != 0 ||
-        ::listen(listen_fd_, SOMAXCONN) != 0) {
+        ::listen(listen_fd_, SOMAXCONN) != 0) {  // a client that finds the queue full may give up at once
       return Status::IOError("Could not listen on ", path_, ": ", std::strerror(errno));
     }
     worker_ = std::jthread([this](std::stop_token stop) { Serve(stop); });
@@ -908,9 +1065,9 @@ class HandleFlightService final : public arrow::flight::FlightServerBase {
     }
     const auto handle = store_->Find(id);
     if (!handle) return Status::KeyError("This ticket's handle has expired or was released");
-    // The reader shares the batches, so a stream that has started outlives a release.
-    ARROW_ASSIGN_OR_RAISE(auto reader, arrow::RecordBatchReader::Make(handle->batches, handle->schema));
-    // The stream lets go of its reader when it ends, in whichever way it does.
+    // The stream lets go of its reader when it ends, in whichever way it does. Until then it keeps the handle: a stream
+    // that has started outlives a release.
+    const auto reader = store_->Send(handle);
     ++sending_;
     const std::shared_ptr<arrow::RecordBatchReader> counted(reader.get(), [this, reader](arrow::RecordBatchReader*) { --sending_; });
     *stream = std::make_unique<arrow::flight::RecordBatchStream>(counted);
@@ -963,17 +1120,31 @@ std::shared_ptr<arrow::Schema> Portable(const arrow::Schema& schema) {
   return arrow::schema(std::move(fields), schema.metadata());
 }
 
+/// Whether two schemas have the same columns, whatever their metadata says. See SameType.
+bool SameColumns(const arrow::Schema& a, const arrow::Schema& b) { return mcp::adbc::SameType(*arrow::struct_(a.fields()), *arrow::struct_(b.fields())); }
+
+/// Whether the columns of a batch are those of `schema`. What its own schema says of them does not count: Arrow's
+/// scanner gives a batch that of the dataset, also where the types differ and it does not see that (SameType).
+bool HasColumnsOf(const arrow::RecordBatch& batch, const arrow::Schema& schema) {
+  if (!batch.schema()->Equals(schema, false)) return false;
+  for (int i = 0; i < batch.num_columns(); ++i) {
+    if (!mcp::adbc::SameType(*batch.column(i)->type(), *schema.field(i)->type())) return false;
+  }
+  return true;
+}
+
 /// A batch that a source returned, checked, and with its columns as `schema` has them, which is Portable.
-Result<std::shared_ptr<arrow::RecordBatch>> Accept(const std::shared_ptr<arrow::RecordBatch>& batch, const std::shared_ptr<arrow::Schema>& schema) {
+Result<std::shared_ptr<arrow::RecordBatch>> Accept(const std::shared_ptr<arrow::RecordBatch>& batch, const std::shared_ptr<arrow::Schema>& schema,
+                                                   arrow::MemoryPool* pool = BudgetPool::Instance()) {
   ARROW_RETURN_NOT_OK(CheckBatch(*batch));
-  if (batch->schema()->Equals(*schema, false)) return batch;
+  if (HasColumnsOf(*batch, *schema)) return batch;
   arrow::ArrayVector columns;
   for (const auto& column : batch->columns()) {
-    ARROW_ASSIGN_OR_RAISE(auto portable, mcp::adbc::Normalize(column, BudgetPool::Instance(), mcp::adbc::Layouts::kPortable));
+    ARROW_ASSIGN_OR_RAISE(auto portable, mcp::adbc::Normalize(column, pool, mcp::adbc::Layouts::kPortable));
     columns.push_back(std::move(portable));
   }
   auto accepted = arrow::RecordBatch::Make(schema, batch->num_rows(), std::move(columns));
-  ARROW_RETURN_NOT_OK(accepted->Validate());  // that the columns are of the types the schema says
+  if (!HasColumnsOf(*accepted, *schema)) return Status::Invalid("The source changed its columns between batches");
   return accepted;
 }
 
@@ -1031,7 +1202,7 @@ Result<arrow::ArrayVector> OneDictionary(arrow::ArrayVector parts) {
     if (merged.ok()) return (*merged)->chunks();
     if (merged.status().IsOutOfMemory()) return merged.status();
   }
-  for (auto& part : parts) ARROW_ASSIGN_OR_RAISE(part, mcp::adbc::Normalize(part, pool));
+  for (auto& part : parts) ARROW_ASSIGN_OR_RAISE(part, mcp::adbc::Normalize(part, pool, mcp::adbc::Layouts::kPickable));
   return parts;
 }
 
@@ -1042,7 +1213,7 @@ Status Admit(Fetched& fetched) {
     const arrow::FieldVector& own = batch->schema()->fields();
     bool same = own.size() == common.size();
     for (size_t i = 0; i < common.size() && same; ++i) {
-      same = own[i]->name() == common[i]->name() && own[i]->type()->Equals(*common[i]->type());
+      same = own[i]->name() == common[i]->name() && mcp::adbc::SameType(*batch->column(static_cast<int>(i))->type(), *common[i]->type());
       if (own[i]->nullable() && !common[i]->nullable()) common[i] = common[i]->WithNullable(true);
     }
     if (!same) return Status::Invalid("The source changed its columns between batches");
@@ -1088,24 +1259,41 @@ Fetched WithoutRows(const Status& why) { return {.schema = arrow::schema({}), .l
 /// Whether SQLite's driver has met a value that is not of the type it took the column for.
 bool ChangedType(const Status& status) { return status.message().find("Type mismatch in column") != std::string::npos; }
 
+/// Whether a statement that was told to stop did that, or had come to its end already. What was on its way still comes, and
+/// after it an end or an error.
+bool Stopped(arrow::RecordBatchReader& reader) {
+  for (int batches = 0; batches < 4; ++batches) {
+    const auto next = reader.Next();
+    if (!next.ok()) return true;
+    if (*next == nullptr) return false;
+  }
+  return true;  // it has not heard of it, and ends with its connection
+}
+
 /// Reads a result stream to its end, or to the limits. The batches outlive the stream: the C stream
-/// interface gives each its own lifetime. `row_bytes` is set to what a row takes, once one has been read.
-Result<Fetched> Drain(ArrowArrayStream* stream, Limits limits, Rest rest, mcp::adbc::Statement& statement, int64_t* row_bytes) {
+/// interface gives each its own lifetime. `columns` is set to how many columns there are. `stopped` is set when the
+/// statement was stopped before its end, and is null for a database that does not say so.
+Result<Fetched> Drain(ArrowArrayStream* stream, Limits limits, Rest rest, mcp::adbc::Statement& statement, int* columns, bool* stopped) {
   ARROW_ASSIGN_OR_RAISE(auto reader, arrow::ImportRecordBatchReader(stream));
   const auto schema = Portable(*reader->schema());
+  *columns = schema->num_fields();
   Collector collector(limits, BudgetPool::Instance());
   const auto finish = [&] {
     Fetched fetched = collector.Finish(schema);
     fetched.pooled = fetched.pooled || !schema->Equals(*reader->schema(), false);
     return fetched;
   };
+  // A driver that cannot be interrupted has more rows for as long as it is asked for them.
+  const auto next = [&]() -> Result<std::shared_ptr<arrow::RecordBatch>> {
+    if (statement.cancelled()) return Status::Cancelled("The call was cancelled");
+    return reader->Next();
+  };
   while (true) {
-    ARROW_ASSIGN_OR_RAISE(auto batch, reader->Next());
+    ARROW_ASSIGN_OR_RAISE(auto batch, next());
     if (!batch) break;
     auto accepted = Accept(batch, schema);
-    if (accepted.ok() && batch->num_rows() > 0) *row_bytes = std::max<int64_t>(1, mcp::results::BufferLedger().Add(**accepted) / batch->num_rows());
     if (!accepted.ok() && rest == Rest::kRead) {
-      while (batch) ARROW_ASSIGN_OR_RAISE(batch, reader->Next());
+      while (batch) ARROW_ASSIGN_OR_RAISE(batch, next());
       ARROW_RETURN_NOT_OK(reader->Close());
       return WithoutRows(accepted.status());
     }
@@ -1113,13 +1301,14 @@ Result<Fetched> Drain(ArrowArrayStream* stream, Limits limits, Rest rest, mcp::a
     if (collector.Add(std::move(*accepted))) continue;
     if (rest == Rest::kCancel) {
       statement.Cancel();
+      if (stopped != nullptr) *stopped = Stopped(*reader);
       (void)reader->Close();  // which may say that the statement was cancelled
       return finish();
     }
     while (batch) {
-      auto next = reader->Next();
-      if (!next.ok() && ChangedType(next.status())) return finish();  // of rows that nobody wants
-      ARROW_ASSIGN_OR_RAISE(batch, std::move(next));
+      auto more = next();
+      if (!more.ok() && ChangedType(more.status())) return finish();  // of rows that nobody wants
+      ARROW_ASSIGN_OR_RAISE(batch, std::move(more));
     }
     break;
   }
@@ -1127,25 +1316,32 @@ Result<Fetched> Drain(ArrowArrayStream* stream, Limits limits, Rest rest, mcp::a
   return finish();
 }
 
+/// What there is to know about a partition of a result besides its rows.
+struct Partition {
+  std::shared_ptr<arrow::Schema> schema;  // null when it was not read
+  bool converted = false;                 // some of its columns were, into memory of BudgetPool
+  Status unreadable;                      // why its rows cannot be taken, although they are all there
+};
+
 /// Reads one partition of a result, for as long as its rows are wanted. Runs on a worker thread. True if the
-/// connection can go on to another partition: one that was told to stop may not be good for that. `unreadable` is
-/// set when the statement changes data, and has run, and its rows cannot be taken.
-Result<bool> ReadPartition(mcp::adbc::Connection& connection, const uint8_t* descriptor, size_t length, size_t index, Rest rest, OrderedParts& parts,
-                           std::shared_ptr<arrow::Schema>* schema, Status* unreadable, const std::stop_token& over) {
+/// connection can go on to another partition: one that was told to stop may not be good for that.
+Result<bool> ReadPartition(mcp::adbc::Connection& connection, const uint8_t* descriptor, size_t length, size_t index, Rest rest, OrderedParts& parts, Partition* partition,
+                           const std::stop_token& over) {
   mcp::adbc::Problem problem;
   ArrowArrayStream stream{};
   const mcp::adbc::ArrowArrayStreamGuard guard(&stream);
   if (over.stop_requested()) return Status::Cancelled("The rows are not wanted any more");
   ARROW_RETURN_NOT_OK(problem.ToStatus(AdbcConnectionReadPartition(connection.get(), descriptor, length, &stream, problem.slot()), "Could not read a partition"));
   ARROW_ASSIGN_OR_RAISE(auto reader, arrow::ImportRecordBatchReader(&stream));
-  *schema = Portable(*reader->schema());
+  partition->schema = Portable(*reader->schema());
+  partition->converted = !partition->schema->Equals(*reader->schema(), false);
   while (true) {
     ARROW_ASSIGN_OR_RAISE(auto batch, reader->Next());
     if (!batch) break;
     if (over.stop_requested()) return Status::Cancelled("The rows are not wanted any more");
-    auto accepted = Accept(batch, *schema);
-    if (!accepted.ok()) *unreadable = accepted.status();
+    auto accepted = Accept(batch, partition->schema);
     if (!accepted.ok() && rest == Rest::kCancel) return accepted.status();
+    if (!accepted.ok()) partition->unreadable = accepted.status();
     if (accepted.ok() && parts.Add(index, std::move(*accepted))) continue;
     if (rest == Rest::kCancel) {
       connection.Cancel();
@@ -1165,32 +1361,29 @@ Result<Fetched> ReadPartitions(const std::shared_ptr<mcp::adbc::Database>& datab
   // The partitions share what one result may hold: see OrderedParts.
   const size_t count = partitions.num_partitions;
   OrderedParts parts(count, limits);
-  std::vector<std::shared_ptr<arrow::Schema>> schemas(count);
+  std::vector<Partition> read(count);  // each is written to by the one worker that reads it
   std::atomic<size_t> next{0};
   std::stop_source over;  // the call was cancelled, or one partition failed and nobody needs the others
   const std::stop_callback cancelled(stop, [&over] { over.request_stop(); });
   std::mutex failure_mutex;
-  Status failure, unreadable;
+  Status failure;
   const auto work = [&] {
     std::unique_ptr<mcp::adbc::Connection> connection;
     for (size_t i = next.fetch_add(1); i < count && !over.stop_requested(); i = next.fetch_add(1)) {
       if (rest == Rest::kCancel && !parts.Wanted(i)) continue;
-      Status rows;
       const Status outcome = [&]() -> Status {
         if (connection == nullptr) ARROW_ASSIGN_OR_RAISE(connection, mcp::adbc::Connection::Open(database));
         bool reusable = false;
         {
-          const std::stop_callback on_stop(over.get_token(), [&connection] { connection->Cancel(); });
-          ARROW_ASSIGN_OR_RAISE(reusable, ReadPartition(*connection, partitions.partitions[i], partitions.partition_lengths[i], i, rest, parts, &schemas[i], &rows,
-                                                         over.get_token()));
+          const mcp::adbc::Interrupter on_stop(over.get_token(), [&connection] { connection->Cancel(); });
+          ARROW_ASSIGN_OR_RAISE(reusable, ReadPartition(*connection, partitions.partitions[i], partitions.partition_lengths[i], i, rest, parts, &read[i], over.get_token()));
         }
         if (!reusable) connection.reset();
         return Status::OK();
       }();
+      if (outcome.ok()) continue;
       {
         const std::lock_guard lock(failure_mutex);
-        if (unreadable.ok()) unreadable = rows;
-        if (outcome.ok()) continue;
         if (!over.stop_requested()) failure = outcome;  // the first one: the others fail because of it
       }
       over.request_stop();
@@ -1211,73 +1404,165 @@ Result<Fetched> ReadPartitions(const std::shared_ptr<mcp::adbc::Database>& datab
     return failure.WithMessage(failure.message(), ". Whether the statement has changed anything is not known");
   }
   ARROW_RETURN_NOT_OK(failure);
-  if (!unreadable.ok()) return WithoutRows(unreadable);
   // The streams say what the rows are. What was said before they came may differ in details, and counts when there are none.
-  const auto read = std::find_if(schemas.begin(), schemas.end(), [](const auto& each) { return each != nullptr; });
-  Fetched fetched = parts.Finish(read != schemas.end() ? *read : schema ? Portable(*schema) : arrow::schema({}), BudgetPool::Instance());
-  fetched.pooled = true;  // or a part of it: some of the columns may have been converted
+  schema = schema ? Portable(*schema) : arrow::schema({});
+  bool converted = false;
+  for (auto partition = read.rbegin(); partition != read.rend(); ++partition) {
+    if (!partition->unreadable.ok()) return WithoutRows(partition->unreadable);
+    if (partition->schema) schema = partition->schema;  // in the end that of the first one
+    converted = converted || partition->converted;
+  }
+  Fetched fetched = parts.Finish(schema, BudgetPool::Instance());
+  fetched.pooled = fetched.pooled || converted;
   return fetched;
 }
 
 /// What a reader has to know about the columns of a PostgreSQL result, whose driver hands some types out as it gets them.
 std::string PostgresRemarks(const arrow::Schema& schema) {
-  std::string money, raw;
+  std::string money, raw, arrays;
   const auto list = [](std::string& names, const std::string& name) { names += (names.empty() ? "" : ", ") + name; };
   for (const auto& field : schema.fields()) {
     std::string type = mcp::adbc::detail::FieldMetadata(*field, "POSTGRESQL:type");
-    if (type.starts_with('_')) type.erase(0, 1);  // an array of it
+    if (type.starts_with('_')) {
+      type.erase(0, 1);  // an array of it
+      list(arrays, field->name());
+    }
     if (type == "money") list(money, field->name());
     if (mcp::adbc::IsOpaqueBytes(*field->type())) list(raw, std::format("{} ({})", field->name(), type));
   }
   std::string out;
-  if (!money.empty()) out += std::format(" Money is counted in the smallest unit of its currency, so 1234 is 12.34: {}. Cast it to numeric in the SQL to get the amount.", money);
+  if (!money.empty()) {
+    out += std::format(" Money is counted in the smallest unit of its currency, so 1234 is 12.34: {}. Cast it to numeric in the SQL to get the amount.", money);
+  }
+  if (!arrays.empty()) {
+    out += std::format(" The driver gives an array of several dimensions as one list of all its items. If there are any in {}, to_json() in the SQL keeps the dimensions.", arrays);
+  }
   if (!raw.empty()) out += std::format(" The driver knows these types only as the bytes that PostgreSQL sends: {}. Cast them to text in the SQL.", raw);
   return out;
 }
 
-/// What to say when a question was stopped that calls functions which may change data: the database then undid that.
+/// Which columns of a PostgreSQL result have dates that are none. Its driver counts from another year than PostgreSQL does,
+/// and 'infinity' and the last years that there are overflow on the way: they come out long before the first day that
+/// PostgreSQL has, 4713 BC. No real date is there, so whatever is has to be one of these.
+std::string OverflownDates(const Fetched& fetched) {
+  constexpr int64_t kFirstDay = -2'440'588, kMicrosOfDay = 86'400'000'000;
+  std::string names;
+  for (int c = 0; c < fetched.schema->num_fields(); ++c) {
+    const arrow::DataType& type = *fetched.schema->field(c)->type();
+    const bool date = type.id() == arrow::Type::DATE32;
+    if (!date && !(type.id() == arrow::Type::TIMESTAMP && static_cast<const arrow::TimestampType&>(type).unit() == arrow::TimeUnit::MICRO)) continue;
+    const bool found = std::any_of(fetched.batches.begin(), fetched.batches.end(), [&](const auto& batch) {
+      const arrow::ArrayData& column = *batch->column_data(c);
+      for (int64_t i = 0; i < column.length; ++i) {
+        if ((date ? column.GetValues<int32_t>(1)[i] < kFirstDay : column.GetValues<int64_t>(1)[i] < kFirstDay * kMicrosOfDay) && column.IsValid(i)) return true;
+      }
+      return false;
+    });
+    if (found) names += (names.empty() ? "" : ", ") + fetched.schema->field(c)->name();
+  }
+  if (names.empty()) return {};
+  return std::format(" Dates before 4713 BC are wrong here: they are 'infinity', or later than the driver can count. They are in: {}. nullif(column, 'infinity') in the SQL leaves infinity out.", names);
+}
+
+/// What to say when a question was stopped before its end that calls functions which may change data: the database then undid that.
 std::string UndoneRemark(const std::shared_ptr<mcp::adbc::Database>& database, mcp::adbc::Dialect dialect, const std::string& sql) {
   std::string names;
-  for (const std::string& name : mcp::adbc::CalledFunctions(sql)) names += (names.empty() ? "'" : ", '") + name + "'";
-  if (names.empty() || (dialect != mcp::adbc::Dialect::kPostgres && dialect != mcp::adbc::Dialect::kMySql)) return {};
+  for (const std::string& name : mcp::adbc::CalledFunctions(sql)) names += (names.empty() ? "" : ", ") + mcp::adbc::QuotedText(name, dialect);
+  if (names.empty()) return {};
   const auto connection = mcp::adbc::Connection::Open(database);  // the one that was stopped may still be busy with that
   if (!connection.ok()) return {};
-  const std::string found = (*connection)->TextOf(dialect == mcp::adbc::Dialect::kPostgres
-      ? "select string_agg(distinct proname, ', ') from pg_catalog.pg_proc where provolatile = 'v' and pronamespace <> 'pg_catalog'::regnamespace and lower(proname) in (" + names + ")"
-      : "select cast(group_concat(distinct routine_name separator ', ') as char) from information_schema.routines where routine_type = 'FUNCTION' and is_deterministic = 'NO' and "
-        "lower(routine_name) in (" + names + ")");
+  // MySQL believes what a function says about itself, so there the text of the function counts, as far as this user may see it.
+  const std::string found = (*connection)->TextOf(
+      dialect == mcp::adbc::Dialect::kPostgres
+          ? "select string_agg(distinct proname, ', ') from pg_catalog.pg_proc where provolatile = 'v' and pronamespace <> 'pg_catalog'::regnamespace and "
+            "lower(proname) in (" + names + ")"
+          : "select cast(group_concat(distinct routine_name separator ', ') as char) from information_schema.routines where routine_type = 'FUNCTION' and "
+            "lower(routine_name) in (" + names + ") and coalesce(routine_definition, 'call') regexp 'insert|update|delete|replace|call'");
   if (found.empty()) return {};
   return std::format(" The statement was stopped there. If a function in it changes data ({}), that was undone. With a larger maxRows it runs to its end.", found);
 }
 
+/// Whether there is a number below zero in a column of whole numbers with 38 digits, or somewhere inside a column.
+bool HasNegativeHuge(const arrow::ArrayData& column) {
+  if (column.type->id() == arrow::Type::DECIMAL128 && static_cast<const arrow::DecimalType&>(*column.type).scale() == 0) {
+    const auto* const values = column.GetValues<uint8_t>(1, column.offset * 16);
+    for (int64_t i = 0; i < column.length; ++i) {
+      if (column.IsValid(i) && arrow::Decimal128(values + i * 16).Sign() < 0) return true;
+    }
+  }
+  return std::any_of(column.child_data.begin(), column.child_data.end(), [](const auto& child) { return HasNegativeHuge(*child); });
+}
+
+/// DuckDB's driver hands out a UHUGEINT as if it were a HUGEINT, so one from 2^127 on is negative. DuckDB says which columns have
+/// that type without running the statement again.
+///
+/// Where it cannot say, because the statement is not one that can be described or has changed data already, or where a
+/// column has both kinds of numbers inside, the answer points at the column and leaves the rest to its reader.
+Status CheckHuge(mcp::adbc::Connection& connection, const std::string& sql, bool can_ask, Fetched& fetched) {
+  std::string places, suspects;  // the columns that have a number below zero: where they are, and their names
+  for (int c = 0; c < fetched.schema->num_fields(); ++c) {
+    const bool found = std::any_of(fetched.batches.begin(), fetched.batches.end(), [c](const auto& batch) { return HasNegativeHuge(*batch->column_data(c)); });
+    if (!found) continue;
+    places += std::format("{}{}", places.empty() ? "" : ", ", c + 1);
+    suspects += (suspects.empty() ? "" : ", ") + fetched.schema->field(c)->name();
+  }
+  if (places.empty()) return Status::OK();
+  // "=" tells an answer without columns from no answer. "!" is before a column that can only have such numbers, and "?"
+  // before one that has other numbers of 38 digits as well, which may be the negative ones.
+  const std::string found = !can_ask ? std::string() : connection.TextOf(std::format(
+      "select '=' || coalesce(string_agg(case when replace(column_type, 'UHUGEINT', '') like '%HUGEINT%' or column_type like '%DECIMAL(38,0)%' then '?' else '!' end "
+      "|| column_name, ', '), '') from (select *, row_number() over () as place from (describe {}\n)) where column_type like '%UHUGEINT%' and place in ({})",
+      mcp::adbc::WithoutEnd(mcp::adbc::LastStatement(sql)), places));
+  if (found == "=") return Status::OK();
+  if (found.find('!') != std::string::npos) {
+    std::string names;
+    for (size_t at = found.find('!'); at != std::string::npos; at = found.find('!', at + 1)) {
+      names += (names.empty() ? "" : ", ") + found.substr(at + 1, found.find(", ", at) - at - 1);
+    }
+    return Status::Invalid("The driver of DuckDB gives numbers of the type UHUGEINT from 2^127 on as negative ones, and there are some in the result (", names,
+                           "). CAST(... AS VARCHAR) in the SQL gives them whole");
+  }
+  if (!found.empty()) {
+    suspects = found.substr(1);
+    std::erase(suspects, '?');
+  }
+  fetched.remark += std::format(" There are negative numbers of 38 digits in {}. If they are of DuckDB's type UHUGEINT, they are 2^128 too small: its driver gives that type so from 2^127 on, "
+                                "and CAST(... AS VARCHAR) in the SQL gives them whole.", suspects);
+  return Status::OK();
+}
+
+/// Asks SQLite about the rows of a question. In `what` these are the table r, and its columns c0, c1 and so on.
+std::string AskAbout(mcp::adbc::Connection& connection, const std::string& sql, int columns, const std::string& what) {
+  std::string names;
+  for (int c = 0; c < columns; ++c) names += std::format("{}c{}", c == 0 ? "" : ", ", c);
+  return connection.TextOf(std::format("with r({}) as ({}\n) {}", names, mcp::adbc::WithoutEnd(sql), what));
+}
+
 /// SQLite's driver takes the type of a column from the rows of the first batch. When a text follows real numbers there, it
-/// writes those numbers with "%e": 1234567.89 becomes the text 1.234568e+06. Says which columns that has happened to.
+/// writes those numbers with "%e": 1234567.89 becomes 1.234568e+06. The text itself may come after the rows that are kept. So
+/// whatever looks like that is suspect. SQLite can be asked about the rows of a question again, and not about those of a change.
 Status CheckRounding(mcp::adbc::Connection& connection, const std::string& sql, bool can_ask, Fetched& fetched) {
   const auto looks_rounded = [](std::string_view text) {
     if (text.starts_with('-')) text.remove_prefix(1);
-    const auto digit = [&](size_t i) { return text[i] >= '0' && text[i] <= '9'; };
-    return text.size() >= 12 && text.size() <= 13 && digit(0) && text[1] == '.' && std::all_of(text.begin() + 2, text.begin() + 8, [](char c) { return c >= '0' && c <= '9'; }) &&
-           text[8] == 'e' && (text[9] == '+' || text[9] == '-');
+    std::string shape(text.substr(0, 14));
+    std::replace_if(shape.begin(), shape.end(), [](char c) { return c >= '0' && c <= '9'; }, '0');
+    return mcp::adbc::OneOf(shape, {"0.000000e+00", "0.000000e-00", "0.000000e+000", "0.000000e-000"});
   };
   for (int c = 0; c < fetched.schema->num_fields(); ++c) {
     if (fetched.schema->field(c)->type()->id() != arrow::Type::STRING) continue;
-    bool rounded = false, other = false;
-    for (const auto& batch : fetched.batches) {
+    const bool rounded = std::any_of(fetched.batches.begin(), fetched.batches.end(), [&](const auto& batch) {
       const auto& texts = static_cast<const arrow::StringArray&>(*batch->column(c));
-      for (int64_t i = 0; i < texts.length() && !(rounded && other); ++i) {
-        if (texts.IsValid(i)) (looks_rounded(texts.GetView(i)) ? rounded : other) = true;
-      }
-    }
-    if (!rounded || !other) continue;  // only texts, or none
-    std::string name = "\"";
-    for (const char letter : fetched.schema->field(c)->name()) name += letter == '"' ? std::string("\"\"") : std::string(1, letter);
-    name += '"';
-    const std::string found = !can_ask ? std::string() : connection.TextOf(std::format("select coalesce((select 'number' from ({}\n) where typeof({}) = 'real' limit 1), 'text')", mcp::adbc::WithoutEnd(sql), name));
-    if (found == "text") continue;
+      return std::any_of(texts.begin(), texts.end(), [&](const auto& text) { return text && looks_rounded(*text); });
+    });
+    if (!rounded) continue;
+    const std::string& name = fetched.schema->field(c)->name();
+    const std::string what = std::format("select coalesce((select 'number' from r where typeof(c{}) = 'real' limit 1), 'text')", c);
+    const std::string found = can_ask ? AskAbout(connection, sql, fetched.schema->num_fields(), what) : std::string();
     if (found == "number") {
-      return Status::Invalid("Column ", name, " has numbers and texts, and SQLite's driver rounds the numbers to 7 digits then. CAST(", name, " AS TEXT) in the SQL gives them whole");
+      return Status::Invalid("Column '", name, "' has numbers and texts, and SQLite's driver rounds the numbers to 7 digits then. ",
+                             "CAST(... AS TEXT) in the SQL gives them whole");
     }
-    fetched.remark += std::format(" Column {} has texts, and numbers among them may have been rounded to 7 digits by SQLite's driver.", name);
+    if (found != "text") fetched.remark += std::format(" Column {} has numbers and texts, and SQLite's driver may have rounded the numbers to 7 digits.", name);
   }
   return Status::OK();
 }
@@ -1292,8 +1577,12 @@ Result<Fetched> ExecuteSql(mcp::adbc::Target target, const std::string& sql, Lim
   ARROW_ASSIGN_OR_RAISE(const auto database, mcp::adbc::Database::Open(target, stop));
   ARROW_ASSIGN_OR_RAISE(const auto connection, mcp::adbc::Connection::Open(database));
   const Dialect dialect = connection->dialect();
-  const bool changes = mcp::adbc::MayChangeData(sql), sqlite = dialect == Dialect::kSqlite;
+  const bool sqlite = dialect == Dialect::kSqlite, changes = mcp::adbc::MayChangeData(dialect == Dialect::kDuckDb ? mcp::adbc::LastStatement(sql) : sql);
   const Rest rest = changes ? Rest::kRead : Rest::kCancel;
+  // A statement that changes data has run by the time its rows are here. That they make no table does not undo it.
+  const auto settle = [changes](Fetched& fetched) {
+    if (const Status admitted = changes ? Admit(fetched) : Status::OK(); !admitted.ok()) fetched = WithoutRows(admitted);
+  };
   if (sqlite && mcp::adbc::HasSeveralStatements(sql)) {
     return Status::Invalid("One statement per call: SQLite runs the first and leaves out the others without a word");
   }
@@ -1303,16 +1592,16 @@ Result<Fetched> ExecuteSql(mcp::adbc::Target target, const std::string& sql, Lim
   const std::string text = copies ? std::string(mcp::adbc::WithoutEnd(sql)) + "\n" : sql;  // the bracket has to come after a comment at the end
 
   // SQLite has no types for its columns. The driver takes them from the rows of the first batch, and gives up when a
-  // later one does not fit. A question can be asked again with a first batch as large as the result may be. A change
-  // cannot, and SQLite has made all of it before the first row comes back. The driver keeps a batch in memory that
-  // nobody else counts, so it has no more rows than are wanted.
+  // later one does not fit. A question can be asked again with a first batch of all rows that the result may have. A
+  // change cannot, and SQLite has made all of it before the first row comes back. So its first batch is larger, if rows of
+  // 128 kB still fit the limit then. The driver has a batch in memory that nobody else counts.
   constexpr int64_t kFirst = 1024, kLargest = 65536;
   const int64_t wanted = std::min(limits.max_rows, kLargest) + 1;
-  int64_t batch_rows = changes ? std::clamp<int64_t>(wanted, kFirst, 8 * kFirst) : std::min(wanted, kFirst), row_bytes = 1;
+  int64_t batch_rows = changes ? std::clamp(std::min(wanted, limits.max_bytes >> 17), kFirst, 8 * kFirst) : std::min(wanted, kFirst);
   Status mismatch;
   for (const bool again : {false, true}) {
     ARROW_ASSIGN_OR_RAISE(const auto statement, mcp::adbc::Statement::Make(*connection));
-    const std::stop_callback on_stop(stop, [&statement] { statement->Cancel(); });
+    const mcp::adbc::Interrupter on_stop(stop, [&statement] { statement->Cancel(); });
     ARROW_RETURN_NOT_OK(statement->SetQuery(text));
     if (dialect == Dialect::kPostgres && !copies) ARROW_RETURN_NOT_OK(statement->SetOption("adbc.postgresql.use_copy", "false"));
     if (sqlite) ARROW_RETURN_NOT_OK(statement->SetOption("adbc.sqlite.query.batch_rows", std::to_string(batch_rows)));
@@ -1337,10 +1626,9 @@ Result<Fetched> ExecuteSql(mcp::adbc::Target target, const std::string& sql, Lim
       std::shared_ptr<arrow::Schema> schema;
       if (c_schema.release != nullptr) ARROW_ASSIGN_OR_RAISE(schema, arrow::ImportSchema(&c_schema));
       auto fetched = ReadPartitions(database, partitions, std::move(schema), limits, rest, stop);
-      if (fetched.ok() && changes) {  // it has run: that its rows make no table does not undo it
-        if (const Status admitted = Admit(*fetched); !admitted.ok()) fetched = WithoutRows(admitted);
-      }
-      if (fetched.ok() && fetched->schema->num_fields() == 0) fetched->rows_affected = rows_affected;  // of a result with columns, this is its size
+      if (!fetched.ok()) return fetched;
+      settle(*fetched);
+      if (fetched->schema->num_fields() == 0) fetched->rows_affected = rows_affected;  // of a result with columns, this is its size
       return fetched;
     }
     if (partitioned != ADBC_STATUS_NOT_IMPLEMENTED) return problem.ToStatus(partitioned, "The query failed");
@@ -1348,7 +1636,11 @@ Result<Fetched> ExecuteSql(mcp::adbc::Target target, const std::string& sql, Lim
     ArrowArrayStream stream{};
     const mcp::adbc::ArrowArrayStreamGuard guard(&stream);
     ARROW_RETURN_NOT_OK(problem.ToStatus(AdbcStatementExecuteQuery(statement->get(), &stream, &rows_affected, problem.slot()), "The query failed"));
-    auto fetched = stream.release == nullptr ? Fetched{.schema = arrow::schema({})} : Drain(&stream, limits, rest, *statement, &row_bytes);  // a comment has no stream
+    int columns = 0;
+    bool stopped = false;
+    const bool tells = dialect == Dialect::kPostgres || dialect == Dialect::kMySql;
+    Result<Fetched> fetched = Fetched{.schema = arrow::schema({})};
+    if (stream.release != nullptr) fetched = Drain(&stream, limits, rest, *statement, &columns, tells ? &stopped : nullptr);  // a comment has no stream
     if (!fetched.ok() && sqlite && ChangedType(fetched.status())) {
       mismatch = fetched.status();
       if (changes) {
@@ -1356,18 +1648,26 @@ Result<Fetched> ExecuteSql(mcp::adbc::Target target, const std::string& sql, Lim
       } else {
         // Whole numbers and nulls stay what they are when a text follows them. Real numbers would be rounded: see CheckRounding.
         if (again || mismatch.message().find("expected INT64") == std::string::npos) break;
-        batch_rows = std::min(wanted, limits.max_bytes / row_bytes + 1);
+        std::string size = "0";
+        for (int c = 0; c < columns; ++c) size += std::format(" + 8 + iif(typeof(c{0}) in ('text', 'blob'), length(cast(c{0} as blob)), 0)", c);
+        const std::string filled = std::format("select sum(size) over (rows unbounded preceding) as bytes from (select {} as size from r limit {})", size, wanted);
+        const std::string rows = AskAbout(*connection, sql, columns, std::format("select cast(count(*) as text) from ({}) where bytes <= {}", filled, limits.max_bytes));
+        int64_t fit = 0;
+        if (std::from_chars(rows.data(), rows.data() + rows.size(), fit).ec != std::errc()) break;
+        batch_rows = std::min(wanted, fit + 1);
         continue;
       }
     }
     if (!fetched.ok()) return fetched;
+    settle(*fetched);
     fetched->rows_affected = rows_affected;
     if (sqlite && fetched->rows == 0 && fetched->schema->num_fields() > 0) {
       fetched->remark = " SQLite has no types for its columns, and without rows they all read as int64.";
     }
     if (sqlite) ARROW_RETURN_NOT_OK(CheckRounding(*connection, sql, !changes, *fetched));
-    if (dialect == Dialect::kPostgres) fetched->remark += PostgresRemarks(*fetched->schema);
-    if (fetched->truncated && !changes) fetched->remark += UndoneRemark(database, dialect, sql);
+    if (dialect == Dialect::kDuckDb) ARROW_RETURN_NOT_OK(CheckHuge(*connection, sql, !changes, *fetched));
+    if (dialect == Dialect::kPostgres) fetched->remark += PostgresRemarks(*fetched->schema) + OverflownDates(*fetched);
+    if (stopped) fetched->remark += UndoneRemark(database, dialect, sql);
     if (dialect == Dialect::kMySql && first == "call" && fetched->schema->num_fields() > 0) {
       fetched->remark += " If the procedure returned more than one result, this is the first of them: the driver drops the others.";
     }
@@ -1380,57 +1680,91 @@ Result<Fetched> ExecuteSql(mcp::adbc::Target target, const std::string& sql, Lim
 
 /// Arrow 26 moved S3, and Arrow 27 moved Azure and Google Cloud Storage, out of libarrow into libraries of
 /// their own, which register themselves when loaded. Each is loaded the first time its scheme is used, so
-/// the server starts without them and runs where they are not installed.
-void LoadFilesystemFor(std::string_view scheme) {
-  static std::once_flag s3, azure, gcs;
-  const auto load = [](const char* module) {
+/// the server starts without them and runs where they are not installed. Returns the name of a module that is needed
+/// and is not there, or nothing.
+std::string LoadFilesystemFor(std::string_view scheme) {
+  const auto load = [](const char* module) -> std::string {
     const std::string name = std::string("libarrow_") + module;
     for (const std::string& file : {name + ".so." ARROW_SO_VERSION, name + ".so", name + "." ARROW_SO_VERSION ".dylib", name + ".dylib"}) {
-      if (arrow::fs::LoadFileSystemFactories(file.c_str()).ok()) return;
+      if (arrow::fs::LoadFileSystemFactories(file.c_str()).ok()) return {};
     }
+    return name + ".so." ARROW_SO_VERSION;
   };
-  if (scheme == "s3") std::call_once(s3, load, "s3");
-  if (scheme == "abfs" || scheme == "abfss") std::call_once(azure, load, "azure");
-  if (scheme == "gs" || scheme == "gcs") std::call_once(gcs, load, "gcs");
+  if (scheme == "s3") {
+    static const std::string s3 = load("s3");
+    return s3;
+  }
+  if (scheme == "abfs" || scheme == "abfss") {
+    static const std::string azure = load("azure");
+    return azure;
+  }
+  if (scheme == "gs" || scheme == "gcs") {
+    static const std::string gcs = load("gcs");
+    return gcs;
+  }
+  return {};
 }
 
+/// The threads that wait for a store: a pool for each scan that runs at one time. Requests can take long, or never end,
+/// and nobody else waits behind them, neither a scan of local files nor one of another store.
+///
+/// A pool serves another scan once nothing is left of the one that had it. None is ever destroyed, because a scan that
+/// was cut or cancelled can leave reads behind.
+class StoreThreads {
+ public:
+  using Pool = std::shared_ptr<arrow::internal::ThreadPool>;
+
+  static Result<Pool> Take() {
+    StoreThreads& stores = All();
+    const std::lock_guard lock(stores.mutex_);
+    for (const auto& pool : stores.pools_) {
+      if (pool.use_count() == 1 && pool->GetNumTasks() == 0) return pool;
+    }
+    ARROW_ASSIGN_OR_RAISE(auto made, arrow::internal::ThreadPool::MakeEternal(64));
+    return stores.pools_.emplace_back(std::move(made));
+  }
+
+  /// Whether any store is still waited for.
+  static bool Busy() {
+    const std::lock_guard lock(All().mutex_);
+    return std::any_of(All().pools_.begin(), All().pools_.end(), [](const auto& pool) { return pool->GetNumTasks() > 0; });
+  }
+
+  static void WaitForIdle() {
+    for (const auto& pool : All().pools_) pool->WaitForIdle();
+  }
+
+ private:
+  static StoreThreads& All() {
+    static auto* stores = new StoreThreads;
+    return *stores;
+  }
+
+  std::mutex mutex_;
+  std::vector<Pool> pools_;
+};
+
 /// Whether Arrow's scanner can pick rows out of a column of this type. It cannot (27.0.0) where text or bytes are
-/// views, or rows are stored as runs, so a scan with a filter reads such a column as its NormalizedType.
+/// views, or rows are stored as runs, so a scan with a filter reads such a column as its NormalizedType for kPickable.
 bool Selectable(const arrow::DataType& type) {
   switch (type.id()) {
     case arrow::Type::STRING_VIEW:
     case arrow::Type::BINARY_VIEW:
     case arrow::Type::RUN_END_ENCODED: return false;
     case arrow::Type::DICTIONARY: return Selectable(*static_cast<const arrow::DictionaryType&>(type).value_type());
+    case arrow::Type::EXTENSION: return Selectable(*static_cast<const arrow::ExtensionType&>(type).storage_type());
     default: return std::all_of(type.fields().begin(), type.fields().end(), [](const auto& field) { return Selectable(*field->type()); });
   }
 }
 
-/// Arrow's reader of IPC files, with CheckBatch before anything else. Such a file is taken at its word: its
-/// buffers become the table's as they are. And the scanner converts a file whose columns have other types than
-/// those of the dataset, before this program sees a batch. Columns that are not Selectable are converted here,
-/// because the scanner cannot do that for all of them.
-class CheckedIpcFormat final : public arrow::dataset::IpcFileFormat {
- public:
-  Result<arrow::RecordBatchGenerator> ScanBatchesAsync(const std::shared_ptr<arrow::dataset::ScanOptions>& options,
-                                                       const std::shared_ptr<arrow::dataset::FileFragment>& file) const override {
-    ARROW_ASSIGN_OR_RAISE(auto batches, IpcFileFormat::ScanBatchesAsync(options, file));
-    return arrow::MakeMappedGenerator(std::move(batches), [options](std::shared_ptr<arrow::RecordBatch> batch) -> Result<std::shared_ptr<arrow::RecordBatch>> {
-      ARROW_RETURN_NOT_OK(CheckBatch(*batch));
-      for (int i = 0; i < batch->num_columns(); ++i) {
-        const auto type = batch->column(i)->type();
-        const auto field = options->dataset_schema->GetFieldByName(batch->column_name(i));
-        if (Selectable(*type) || field == nullptr || !field->type()->Equals(mcp::adbc::NormalizedType(type))) continue;
-        ARROW_ASSIGN_OR_RAISE(const auto plain, mcp::adbc::Normalize(batch->column(i), options->pool));
-        ARROW_ASSIGN_OR_RAISE(batch, batch->SetColumn(i, field, plain));
-      }
-      return batch;
-    });
-  }
-};
-
-/// The most rows a scanner puts in one batch.
+/// The most rows that are read at a time.
 constexpr int64_t kBatchRows = 65536;
+/// How many files of a store are read at a time, where a few rows are wanted and where many are. It is also many that are
+/// asked for their columns at a time: that is nearly all waiting.
+constexpr int32_t kFewFiles = 4, kManyFiles = 32;
+/// The most files of a store that are asked for their columns. Each is a request or two, so this many take two rounds of
+/// kManyFiles, which is a fifth of a second where a request takes 50 ms.
+constexpr size_t kAskedFiles = 64;
 
 /// Which rows a scan keeps: those where every column named here has one of the values given for it. The values stay
 /// JSON until the type of their column is known.
@@ -1506,86 +1840,630 @@ Result<arrow::compute::Expression> RowsWanted(const RowFilter& filter, const arr
   return arrow::compute::and_(conditions).Bind(schema);
 }
 
-/// How many files of a remote store to read at a time. A file takes a few requests, one after the other, and most of
-/// that is waiting, so small files are read many at a time: Arrow's default, 4, is meant for disks. It stays the number
-/// where fewer files have the rows that are wanted, because the others would be read for nothing, and where files are
-/// large, because what is read ahead is in memory together with the result. `columns` is how many columns are read.
-Result<int32_t> FilesAtOnce(arrow::dataset::Dataset& dataset, const std::shared_ptr<arrow::dataset::ScanOptions>& options, size_t columns, Limits limits) {
-  constexpr int32_t kFew = arrow::dataset::kDefaultFragmentReadahead, kMany = 32;
-  if (limits.max_rows <= kBatchRows) return kFew;
-  std::shared_ptr<arrow::dataset::Fragment> largest;
-  int64_t bytes = 1;
-  ARROW_ASSIGN_OR_RAISE(auto files, dataset.GetFragments(options->filter));
-  while (true) {
-    ARROW_ASSIGN_OR_RAISE(auto file, files.Next());
-    if (!file) break;
-    const int64_t size = static_cast<const arrow::dataset::FileFragment&>(*file).source().Size();
-    if (size <= bytes) continue;
-    bytes = size;
-    largest = std::move(file);
+/// The files of a dataset.
+using Files = std::vector<std::shared_ptr<arrow::dataset::FileFragment>>;
+
+/// Lets scans run side by side, and one by itself when it needs all the memory there is.
+///
+/// A store that does not answer can keep a scan for ever. So nobody waits for a scan that has got nowhere for kPatience: it
+/// is not one that takes more and more memory.
+class ScanTurns {
+ public:
+  static constexpr std::chrono::seconds kPatience{5};
+
+  /// The turn of one scan, which lasts for as long as this is there.
+  struct Turn {
+    const bool alone;
+    std::atomic<Steady::time_point> moved = Steady::now();
+
+    /// Says that the scan has got further.
+    void Moved() { moved = Steady::now(); }
+  };
+
+  /// Waits for a turn. Null if `stop` comes first.
+  std::shared_ptr<Turn> Take(bool alone, const std::stop_token& stop) {
+    std::unique_lock lock(mutex_);
+    while (true) {
+      const auto now = Steady::now();
+      std::optional<Steady::time_point> look;  // when one of those that this scan waits for may have got nowhere for too long
+      for (const Turn* other : running_) {
+        const auto given_up = other->moved.load() + kPatience;
+        if ((alone || other->alone) && given_up > now) look = std::min(look.value_or(given_up), given_up);
+      }
+      if (!look) break;
+      changed_.wait_until(lock, stop, *look, [this, seen = changes_] { return changes_ != seen; });
+      if (stop.stop_requested()) return nullptr;
+    }
+    std::shared_ptr<Turn> turn(new Turn{alone}, [this](Turn* over) {
+      {
+        const std::lock_guard ending(mutex_);
+        std::erase(running_, over);
+        ++changes_;
+      }
+      changed_.notify_all();
+      delete over;
+    });
+    running_.push_back(turn.get());
+    return turn;
   }
-  // All files together may take an eighth of what a result may.
-  const int64_t room = limits.max_bytes / 8;
-  int64_t files_at_once = std::min(limits.max_rows / kBatchRows, room / bytes);
-  if (largest && largest->type_name() == arrow::dataset::kParquetTypeName) {
-    // A Parquet file can be a hundred times larger in memory, where a value takes about 8 bytes. Its footer says how many
-    // rows it has, and is kept for the scan. A file that cannot be read is reported when its turn comes.
-    const auto counted = largest->CountRows(arrow::compute::literal(true), options).result();
-    if (counted.ok() && *counted) {
-      const int64_t rows = std::max<int64_t>(**counted, 1), row_bytes = 8 * static_cast<int64_t>(std::max<size_t>(columns, 1));
-      files_at_once = std::min({limits.max_rows / rows, room / bytes, room / row_bytes / rows});
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable_any changed_;
+  uint64_t changes_ = 0;
+  std::vector<const Turn*> running_;
+};
+
+/// How the files of one scan are read.
+struct Reading {
+  std::shared_ptr<arrow::Schema> schema;                 // of the dataset: what the columns of every file become
+  std::shared_ptr<arrow::Schema> result;                 // the columns that are wanted, as clients get them
+  std::shared_ptr<arrow::dataset::ScanOptions> options;  // which rows and columns are wanted, and the pool for them
+  std::set<std::string, std::less<>> columns;            // the names of those to read: a filter may need more than are wanted
+  Limits batch;                                          // the most to decode at a time
+  int64_t room;                                          // what the bytes of a row group may take before they are decoded
+  bool remote;
+  ScanTurns::Turn* turn;
+  std::stop_token stop;
+};
+
+/// A part of a dataset that one thread reads: a row group of a Parquet file, or a whole file.
+struct Piece {
+  std::shared_ptr<arrow::dataset::FileFragment> file;
+  std::optional<int> group = {};
+  int64_t rows = 0;   // that it certainly has in the result, if that is known
+  int64_t bytes = 0;  // about what it takes in memory
+};
+
+/// Which of the columns that a Parquet file stores belong to those that are read. A column with parts is stored as several.
+std::vector<int> StoredColumns(const parquet::FileMetaData& file, const Reading& reading) {
+  std::vector<int> found;
+  for (int i = 0; i < file.num_columns(); ++i) {
+    if (reading.columns.contains(file.schema()->GetColumnRoot(i)->name())) found.push_back(i);
+  }
+  return found;
+}
+
+/// What a row group takes: as it is in the file, and about what its rows become.
+struct GroupSize {
+  int64_t rows, stored, decoded;
+};
+
+Result<GroupSize> SizeOf(const parquet::FileMetaData& file, int group, const std::vector<int>& columns) {
+  BEGIN_PARQUET_CATCH_EXCEPTIONS
+  const auto metadata = file.RowGroup(group);
+  GroupSize size{metadata->num_rows(), 0, 0};
+  for (const int i : columns) {
+    const auto column = metadata->ColumnChunk(i);
+    const auto whole = column->size_statistics();
+    size.stored += column->total_compressed_size();
+    // Values that repeat take next to nothing in the file. In memory one takes about 8 bytes, and a text its length, which
+    // newer files say.
+    size.decoded += std::max({column->total_uncompressed_size(), 8 * column->num_values(), whole ? whole->unencoded_byte_array_data_bytes.value_or(0) : 0});
+  }
+  return size;
+  END_PARQUET_CATCH_EXCEPTIONS
+}
+
+/// The rows of a Parquet file, or of one of its row groups, a batch at a time.
+///
+/// Arrow's scanner reads and decodes row groups as a whole, and several ahead. One of them can take more memory than there
+/// is, and all that is wanted may be ten rows. This has a page or so of every column in memory, and one batch.
+class ParquetRows {
+ public:
+  ParquetRows(const Reading& reading, const Piece& piece) : reading_(reading), file_(piece.file) {
+    if (piece.group) groups_.push_back(*piece.group);
+  }
+
+  /// The next rows, or null at the end.
+  Result<std::shared_ptr<arrow::RecordBatch>> Next() {
+    if (metadata_ == nullptr) ARROW_RETURN_NOT_OK(Open());
+    while (true) {
+      std::shared_ptr<arrow::RecordBatch> batch;
+      if (rows_ != nullptr) ARROW_ASSIGN_OR_RAISE(batch, rows_->Next());
+      if (batch != nullptr) return WithOneDictionary(std::move(batch));
+      if (groups_.empty()) return nullptr;
+      ARROW_RETURN_NOT_OK(OpenGroup(groups_.front()));
+      groups_.pop_front();
     }
   }
-  return static_cast<int32_t>(std::clamp<int64_t>(files_at_once, kFew, kMany));
+
+ private:
+  Status Open() {
+    auto& file = static_cast<arrow::dataset::ParquetFileFragment&>(*file_);
+    ARROW_RETURN_NOT_OK(file.EnsureCompleteMetadata());
+    if (groups_.empty()) {
+      ARROW_ASSIGN_OR_RAISE(const auto wanted, file.SplitByRowGroup(reading_.options->filter));
+      for (const auto& group : wanted) groups_.push_back(static_cast<const arrow::dataset::ParquetFileFragment&>(*group).row_groups().front());
+    }
+    metadata_ = file.metadata();
+    return Status::OK();
+  }
+
+  Status OpenGroup(int group) {
+    const auto columns = StoredColumns(*metadata_, reading_);
+    ARROW_ASSIGN_OR_RAISE(const auto size, SizeOf(*metadata_, group, columns));
+    auto options = std::make_shared<arrow::dataset::ScanOptions>(*reading_.options);
+    const int64_t row_bytes = std::max<int64_t>(size.decoded / std::max<int64_t>(size.rows, 1), 1);
+    options->batch_size = std::clamp<int64_t>(reading_.batch.max_bytes / row_bytes, 1, reading_.batch.max_rows);
+    options->use_threads = size.decoded > 1 << 20;  // to hand out small columns takes longer than to read them
+    // On disk, columns are read in small parts. On a store every part is a request, so all that is needed is fetched before
+    // any of it is decoded, unless that takes too much memory, or is a lot for a few rows.
+    const bool few = reading_.batch.max_rows < kBatchRows;
+    const int64_t count = std::max<int64_t>(static_cast<int64_t>(columns.size()), 1);
+    const int64_t part = std::clamp<int64_t>(reading_.room / count, 64 << 10, !reading_.remote ? 64 << 10 : few ? 1 << 20 : 8 << 20);
+    const bool in_parts = size.stored > (reading_.remote && !few ? reading_.room : part * count);
+    const auto how = std::make_shared<arrow::dataset::ParquetFragmentScanOptions>();
+    how->arrow_reader_properties->set_pre_buffer(false);
+    if (in_parts) {
+      how->reader_properties->enable_buffered_stream();
+      how->reader_properties->set_buffer_size(part);
+    }
+    options->fragment_scan_options = how;
+    rows_.reset();  // which uses the reader
+    ARROW_ASSIGN_OR_RAISE(reader_, static_cast<const arrow::dataset::ParquetFileFormat&>(*file_->format()).GetReader(file_->source(), options, metadata_));
+    if (reading_.remote && !in_parts) {
+      BEGIN_PARQUET_CATCH_EXCEPTIONS
+      reader_->parquet_reader()->PreBuffer({group}, columns, file_->source().filesystem()->io_context(), arrow::io::CacheOptions::Defaults());
+      END_PARQUET_CATCH_EXCEPTIONS
+      ARROW_RETURN_NOT_OK(reader_->parquet_reader()->WhenBuffered({group}, columns).status());
+    }
+    ARROW_ASSIGN_OR_RAISE(rows_, reader_->GetRecordBatchReader({group}, columns));
+    return Status::OK();
+  }
+
+  /// Every batch comes with a copy of the dictionaries of its row group, and those can be larger than the rows. This lets
+  /// batches with the same ones share them.
+  std::shared_ptr<arrow::RecordBatch> WithOneDictionary(std::shared_ptr<arrow::RecordBatch> batch) {
+    if (!std::any_of(batch->schema()->fields().begin(), batch->schema()->fields().end(), [](const auto& field) { return HasDictionary(*field->type()); })) return batch;
+    arrow::ArrayVector columns = batch->columns();
+    for (int i = 0; i < batch->num_columns() && last_ != nullptr; ++i) {
+      const auto& known = *last_->column_data(i);
+      if (HasDictionary(*known.type) && SameDictionaries(*columns[static_cast<size_t>(i)]->data(), known)) {
+        columns[static_cast<size_t>(i)] = arrow::MakeArray(WithDictionariesOf(*columns[static_cast<size_t>(i)]->data(), known));
+      }
+    }
+    last_ = arrow::RecordBatch::Make(batch->schema(), batch->num_rows(), std::move(columns));
+    return last_;
+  }
+
+  const Reading& reading_;
+  const std::shared_ptr<arrow::dataset::FileFragment> file_;
+  std::shared_ptr<parquet::FileMetaData> metadata_;
+  std::deque<int> groups_;  // to read
+  std::shared_ptr<parquet::arrow::FileReader> reader_;
+  std::unique_ptr<arrow::RecordBatchReader> rows_;  // of one row group
+  std::shared_ptr<arrow::RecordBatch> last_;        // if it has dictionaries
+};
+
+/// The record batches of an Arrow file, checked. Such a file is taken at its word otherwise: its buffers become the
+/// table's as they are, and columns that have other types than those of the dataset are converted before this program
+/// sees them. Columns that are not Selectable are converted here, because the scanner cannot do that for all of them.
+///
+/// Arrow's scanner has at least three record batches in memory. This has one, unless there is room for more.
+class ArrowRows {
+ public:
+  ArrowRows(const Reading& reading, const Piece& piece) : reading_(reading), file_(piece.file) {}
+
+  /// The next record batch, or null at the end.
+  Result<std::shared_ptr<arrow::RecordBatch>> Next() {
+    if (next_ == nullptr) ARROW_RETURN_NOT_OK(Open());
+    for (; unread_ > 0 && coming_.size() <= ahead_; --unread_) coming_.push_back(next_());
+    if (coming_.empty()) return nullptr;
+    const auto read = std::move(coming_.front());
+    coming_.pop_front();
+    ARROW_ASSIGN_OR_RAISE(auto batch, read.result());
+    ARROW_RETURN_NOT_OK(CheckBatch(*batch));
+    for (int i = 0; i < batch->num_columns(); ++i) {
+      const auto type = batch->column(i)->type();
+      const auto field = reading_.schema->GetFieldByName(batch->column_name(i));
+      if (Selectable(*type) || field == nullptr || !field->type()->Equals(mcp::adbc::NormalizedType(type, mcp::adbc::Layouts::kPickable))) continue;
+      ARROW_ASSIGN_OR_RAISE(const auto plain, mcp::adbc::Normalize(batch->column(i), reading_.options->pool, mcp::adbc::Layouts::kPickable));
+      ARROW_ASSIGN_OR_RAISE(batch, batch->SetColumn(i, field, plain));
+    }
+    return batch;
+  }
+
+ private:
+  Status Open() {
+    arrow::ipc::IpcReadOptions options;
+    options.memory_pool = reading_.options->pool;
+    ARROW_ASSIGN_OR_RAISE(const auto schema, file_->ReadPhysicalSchema());
+    for (int i = 0; i < schema->num_fields(); ++i) {
+      if (reading_.columns.contains(schema->field(i)->name())) options.included_fields.push_back(i);
+    }
+    if (options.included_fields.empty() && schema->num_fields() > 0) {
+      // Nothing of the file is wanted but the number of its rows. Arrow takes an empty list for all columns, so one is
+      // read: the narrowest of those whose width is known.
+      const auto width = [&schema](int i) {
+        const auto* const fixed = dynamic_cast<const arrow::FixedWidthType*>(schema->field(i)->type().get());
+        return fixed == nullptr || fixed->id() == arrow::Type::DICTIONARY ? std::numeric_limits<int>::max() : fixed->bit_width();
+      };
+      int narrowest = 0;
+      for (int i = 1; i < schema->num_fields(); ++i) narrowest = width(i) < width(narrowest) ? i : narrowest;
+      options.included_fields.push_back(narrowest);
+    }
+    ARROW_ASSIGN_OR_RAISE(const auto file, file_->source().Open());
+    ARROW_ASSIGN_OR_RAISE(const auto reader, arrow::ipc::RecordBatchFileReader::Open(file, options));
+    unread_ = reader->num_record_batches();
+    if (reading_.remote && reading_.batch.max_rows >= kBatchRows) {  // each is a request, and to wait for them one by one takes long
+      const int64_t batch_bytes = 2 * file_->source().Size() / std::max(unread_, 1) + 1;  // as it is in the file, and decompressed
+      ahead_ = static_cast<size_t>(std::clamp<int64_t>(reading_.room / batch_bytes, 0, arrow::dataset::kDefaultBatchReadahead));
+    }
+    ARROW_ASSIGN_OR_RAISE(next_, reader->GetRecordBatchGenerator(false, file_->source().filesystem()->io_context()));
+    return Status::OK();
+  }
+
+  const Reading& reading_;
+  const std::shared_ptr<arrow::dataset::FileFragment> file_;
+  arrow::RecordBatchGenerator next_;
+  std::deque<arrow::Future<std::shared_ptr<arrow::RecordBatch>>> coming_;  // that have been asked for
+  int unread_ = 0;
+  size_t ahead_ = 0;
+};
+
+/// Another way to read a file that a scan cannot, for the end of a message: SQL in DuckDB. It is not offered for a store,
+/// where that takes more than the path.
+std::string OrInSql(const arrow::dataset::FileFragment& file, std::string_view function, std::string_view options = "") {
+  if (file.source().filesystem()->type_name() != "local") return {};
+  return std::format(", or read the file in SQL on duckdb://, if this server may: select * from {}('{}'{})", function, file.source().path(), options);
+}
+
+/// What to say about a CSV file whose lines do not all have as many values as the first: with one name there, the values
+/// are probably separated by something else, and a comma in one of them makes two of it.
+std::string SeparatorHint(const Status& status, const arrow::dataset::FileFragment& file) {
+  if (status.message().find("Expected 1 columns, got") == std::string::npos) return {};
+  return ". The first line has one name, so these values may be separated by something else than commas. A .tsv file is read with tabs" + OrInSql(file, "read_csv");
+}
+
+/// Why a CSV file could not be read. When a value is not of the type that its column was taken for, this names the column,
+/// which Arrow only counts, and says what can be done: the caller has no way to give another type.
+Status ExplainCsv(const Status& status, arrow::dataset::FileFragment& file) {
+  constexpr std::string_view kColumn = "In CSV column #";
+  const std::string& said = status.message();
+  const size_t at = said.find(kColumn);
+  const auto schema = file.ReadPhysicalSchema();
+  if (const std::string hint = SeparatorHint(status, file); !hint.empty()) return status.WithMessage(said, hint);
+  if (at == std::string::npos || said.find("conversion error") == std::string::npos || !schema.ok()) return status;
+  int column = -1;
+  const char* const after = std::from_chars(said.data() + at + kColumn.size(), said.data() + said.size(), column).ptr;
+  if (column < 0 || column >= (*schema)->num_fields()) return status;
+  return status.WithMessage("Column '", (*schema)->field(column)->name(), "' of ", std::filesystem::path(file.source().path()).filename().string(), " looked like ",
+                            (*schema)->field(column)->type()->ToString(), " in the first megabyte, and has something else further on", after,
+                            ". Leave the column out with 'columns'", OrInSql(file, "read_csv", ", all_varchar = true"));
+}
+
+/// Calls `take` with the rows of a piece that are wanted, batch by batch, until it returns false.
+Status ReadPiece(const Reading& reading, const Piece& piece, const std::function<bool(std::shared_ptr<arrow::RecordBatch>)>& take) {
+  std::function<Result<std::shared_ptr<arrow::RecordBatch>>()> next;
+  if (piece.file->type_name() == arrow::dataset::kParquetTypeName) {
+    next = [rows = std::make_shared<ParquetRows>(reading, piece)] { return rows->Next(); };
+  } else if (piece.file->type_name() == arrow::dataset::kIpcTypeName) {
+    next = [rows = std::make_shared<ArrowRows>(reading, piece)] { return rows->Next(); };
+  } else {
+    ARROW_ASSIGN_OR_RAISE(const auto batches, piece.file->ScanBatchesAsync(reading.options));
+    next = [batches, &piece]() -> Result<std::shared_ptr<arrow::RecordBatch>> {
+      const auto batch = batches().result();
+      return batch.ok() ? batch : ExplainCsv(batch.status(), *piece.file);
+    };
+  }
+  while (true) {
+    if (reading.stop.stop_requested()) return Status::Cancelled("The call was cancelled");
+    ARROW_ASSIGN_OR_RAISE(auto batch, next());
+    if (batch == nullptr) return Status::OK();
+    // Arrow makes the rows of a file those of the dataset: it adds the columns of the directories, and nulls for those that
+    // this file does not have, converts what is of another type, and leaves out what is not wanted.
+    const auto fragment = std::make_shared<arrow::dataset::InMemoryFragment>(arrow::RecordBatchVector{std::move(batch)}, piece.file->partition_expression());
+    arrow::dataset::ScannerBuilder builder(reading.schema, fragment, std::make_shared<arrow::dataset::ScanOptions>(*reading.options));
+    ARROW_ASSIGN_OR_RAISE(const auto scanner, builder.Finish());
+    ARROW_ASSIGN_OR_RAISE(const auto wanted, scanner->ToRecordBatchReader());
+    while (true) {
+      ARROW_ASSIGN_OR_RAISE(auto rows, wanted->Next());
+      if (rows == nullptr) break;
+      reading.turn->Moved();
+      ARROW_ASSIGN_OR_RAISE(rows, Accept(rows, reading.result, reading.options->pool));
+      if (!take(std::move(rows))) return Status::OK();
+    }
+  }
+}
+
+/// The pieces that a file is read in. The footer of a Parquet file says which of its row groups cannot have a row that is
+/// wanted, and those are left out. `every_row` says that every other row is wanted.
+Result<std::vector<Piece>> PiecesOf(const Reading& reading, const std::shared_ptr<arrow::dataset::FileFragment>& file, bool every_row) {
+  const int64_t size = file->source().Size();
+  if (file->type_name() != arrow::dataset::kParquetTypeName) {  // text becomes numbers, and an Arrow file may be compressed
+    return std::vector<Piece>{{.file = file, .bytes = (file->type_name() == arrow::dataset::kCsvTypeName ? 8 : 2) * size}};
+  }
+  auto& parquet = static_cast<arrow::dataset::ParquetFileFragment&>(*file);
+  // To ask a store for the footers of small files here would be one request after the other. Whoever reads the file asks.
+  if (reading.remote && parquet.metadata() == nullptr && size < 32 << 20) return std::vector<Piece>{{.file = file, .bytes = 8 * size}};
+  ARROW_RETURN_NOT_OK(parquet.EnsureCompleteMetadata());
+  ARROW_ASSIGN_OR_RAISE(const auto wanted, parquet.SplitByRowGroup(reading.options->filter));
+  const auto columns = StoredColumns(*parquet.metadata(), reading);
+  std::vector<Piece> pieces;
+  for (const auto& each : wanted) {
+    const int group = static_cast<const arrow::dataset::ParquetFileFragment&>(*each).row_groups().front();
+    ARROW_ASSIGN_OR_RAISE(const auto takes, SizeOf(*parquet.metadata(), group, columns));
+    pieces.push_back({file, group, every_row ? takes.rows : 0, takes.decoded + (reading.remote ? takes.stored : 0)});
+  }
+  return pieces;
+}
+
+/// Reads files one after the other, up to the limits. While this thread reads a piece, others read the next ones, so that
+/// there are up to `at_once`: as many as take no more than an eighth of the memory that is free, and may become a part of
+/// the result. `every_row` says that the filter leaves out no row of these files.
+Result<Fetched> ReadFiles(const Reading& reading, Files files, Limits limits, size_t at_once, bool every_row) {
+  struct Ahead {
+    Piece piece;
+    std::future<Result<BatchVector>> rows;
+  };
+  std::stop_source over;  // the call was cancelled, or what is read ahead is not needed any more
+  const std::stop_callback cancelled(reading.stop, [&over] { over.request_stop(); });
+  Reading others = reading;
+  others.stop = over.get_token();
+  others.options = std::make_shared<arrow::dataset::ScanOptions>(*reading.options);
+  others.options->pool = BudgetPool::Modest();
+  const auto read_ahead = [&others](const Piece& piece) -> Result<BatchVector> {
+    BatchVector rows;
+    ARROW_RETURN_NOT_OK(ReadPiece(others, piece, [&rows](std::shared_ptr<arrow::RecordBatch> batch) {
+      rows.push_back(std::move(batch));
+      return true;
+    }));
+    return rows;
+  };
+  std::deque<Ahead> ahead;  // in the order of the files. The end of this function waits for the threads that read them
+  const struct Ending {
+    std::stop_source& over;
+    ~Ending() { over.request_stop(); }
+  } ending{over};
+
+  Collector collector(limits, reading.options->pool);
+  bool full = false;
+  const auto take = [&](std::shared_ptr<arrow::RecordBatch> batch) {
+    full = !collector.Add(std::move(batch));
+    return !full;
+  };
+  std::deque<Piece> waiting;  // the pieces after those
+  size_t opened = 0;
+  int64_t rows = 0, ahead_bytes = 0;
+  while (!full) {
+    const auto enough = [&] { return rows > limits.max_rows; };
+    while (waiting.size() + ahead.size() < at_once && opened < files.size() && !enough()) {
+      const auto file = std::move(files[opened++]);  // the footer goes with the last piece
+      auto pieces = PiecesOf(reading, file, every_row);
+      if (!pieces.ok()) pieces = std::vector<Piece>{{.file = file}};  // what is wrong with it is said when its turn comes, if it comes
+      for (size_t i = 0; i < pieces->size() && !enough(); ++i) {
+        rows += (*pieces)[i].rows;
+        waiting.push_back(std::move((*pieces)[i]));
+      }
+    }
+    if (waiting.empty() && ahead.empty()) break;
+
+    const size_t own = ahead.empty() ? 1 : 0;  // nobody has begun with the next piece, so this thread reads it
+    while (waiting.size() > own && ahead.size() + 1 < at_once) {
+      const Piece& next = waiting[own];
+      if (ahead_bytes + next.bytes > BudgetPool::Instance()->unused() / 8 || (every_row && collector.bytes() + ahead_bytes > limits.max_bytes)) break;
+      try {
+        ahead.push_back({next, std::async(std::launch::async, read_ahead, next)});
+      } catch (const std::system_error&) {  // there are no more threads
+        break;
+      }
+      ahead_bytes += next.bytes;
+      waiting.erase(waiting.begin() + static_cast<std::ptrdiff_t>(own));
+    }
+    if (own == 1) {
+      const Piece piece = std::move(waiting.front());
+      waiting.pop_front();
+      ARROW_RETURN_NOT_OK(ReadPiece(reading, piece, take));
+    } else {
+      Ahead next = std::move(ahead.front());
+      ahead.pop_front();
+      ahead_bytes -= next.piece.bytes;
+      auto batches = next.rows.get();
+      if (batches.status().IsOutOfMemory()) {  // it takes more than its file says. This thread can do with one batch at a time
+        at_once = 1;
+        ARROW_RETURN_NOT_OK(ReadPiece(reading, next.piece, take));
+      } else {
+        ARROW_RETURN_NOT_OK(batches.status());
+        for (size_t i = 0; i < batches->size() && !full; ++i) take(std::move((*batches)[i]));
+      }
+    }
+    ARROW_RETURN_NOT_OK(collector.failure());
+  }
+  return collector.Finish(reading.result);
+}
+
+/// A type that holds the values of both, for a column that has type `a` in some files and `b` in others. Null if there is
+/// none. All that a CSV file has can be read as text.
+std::shared_ptr<arrow::DataType> CommonType(const std::shared_ptr<arrow::DataType>& a, const std::shared_ptr<arrow::DataType>& b, bool csv) {
+  if (a->Equals(*b) && !mcp::adbc::SameType(*a, *b)) return nullptr;  // Arrow would take one for the other
+  const auto merged = arrow::field("", a)->MergeWith(*arrow::field("", b), arrow::Field::MergeOptions::Permissive());
+  if (!merged.ok()) {
+    if (csv) return a->id() == arrow::Type::BINARY || b->id() == arrow::Type::BINARY ? arrow::binary() : arrow::utf8();
+    // A timestamp holds a date as well. A date would lose the time of day of a timestamp.
+    const auto is_local = [](const arrow::DataType& type) {
+      return type.id() == arrow::Type::TIMESTAMP && static_cast<const arrow::TimestampType&>(type).timezone().empty();
+    };
+    return arrow::is_date(a->id()) && is_local(*b) ? b : arrow::is_date(b->id()) && is_local(*a) ? a : nullptr;
+  }
+  const auto type = (*merged)->type();
+  for (const auto& given : {a, b}) {
+    // For whole numbers and decimals Arrow (27.0.0) names a decimal with fewer digits than its own conversion asks for.
+    if (!arrow::is_decimal(type->id()) || !arrow::is_integer(given->id())) continue;
+    const auto& decimal = static_cast<const arrow::DecimalType&>(*type);
+    const int32_t digits = std::min(arrow::MaxDecimalDigitsForInteger(given->id()).ValueOr(0) + decimal.scale(), arrow::Decimal256Type::kMaxPrecision);
+    if (digits <= decimal.precision()) continue;
+    return digits <= arrow::Decimal128Type::kMaxPrecision ? arrow::decimal128(digits, decimal.scale()) : arrow::decimal256(digits, decimal.scale());
+  }
+  return type;
+}
+
+/// The names that more than one column of a file has, as a list. Arrow (27.0.0) does not scan such files.
+std::string RepeatedNames(const arrow::Schema& schema) {
+  std::map<std::string, int> count;
+  for (const auto& field : schema.fields()) ++count[field->name()];
+  std::string names;
+  for (const auto& [name, times] : count) {
+    if (times > 1) names += (names.empty() ? "'" : ", '") + name + "'";
+  }
+  return names;
+}
+
+/// The schemas of files, asked `at_once` at a time, or why one could not be read. One that is as `first` is that very one.
+/// `keep` keeps the footers of Parquet files in memory for the scan.
+std::vector<Result<std::shared_ptr<arrow::Schema>>> SchemasOf(const Files& files, const std::shared_ptr<arrow::Schema>& first, size_t at_once, bool keep,
+                                                              ScanTurns::Turn* turn, const std::stop_token& stop) {
+  std::vector<Result<std::shared_ptr<arrow::Schema>>> schemas(files.size(), Status::Cancelled("The call was cancelled"));
+  std::atomic<size_t> next{0};
+  const auto work = [&] {
+    for (size_t i = next.fetch_add(1); i < files.size() && !stop.stop_requested(); i = next.fetch_add(1)) {
+      schemas[i] = files[i]->ReadPhysicalSchema();
+      turn->Moved();
+      if (schemas[i].ok() && SameColumns(**schemas[i], *first)) schemas[i] = first;
+      if (!keep) (void)files[i]->ClearCachedMetadata();
+    }
+  };
+  std::vector<std::jthread> workers;
+  try {
+    for (size_t i = 1; i < std::min(at_once, files.size()); ++i) workers.emplace_back(work);
+  } catch (const std::system_error&) {  // there are no more threads: those there are ask all of them
+  }
+  work();
+  workers.clear();  // which waits for them
+  return schemas;
+}
+
+/// The columns of a dataset.
+struct Columns {
+  std::shared_ptr<arrow::Schema> schema;
+  std::set<std::string> differ = {};  // the names of those with types in the files that no type holds together
+  size_t answered = 0;                // how many of the files say what they have
+};
+
+/// The columns of files that need not agree: every one that any of them has, with a type that holds the values of all.
+/// `places` are the columns of the directories. They count before ones of the same name in the files.
+///
+/// On disk every file is asked. On a store that takes requests, so of more than kAskedFiles some are, from the first to the
+/// last: a column that was added at some time is in the later ones. `first` is the schema of the first file of the dataset,
+/// which need not be one of these.
+Result<Columns> ColumnsOf(const Files& files, const std::shared_ptr<arrow::Schema>& first, const arrow::Schema& places, bool csv, bool remote, size_t at_once,
+                          ScanTurns::Turn* turn, const std::stop_token& stop) {
+  Files asked;
+  const size_t count = remote ? std::min(files.size(), kAskedFiles) : files.size();
+  for (size_t i = 0; i < count; ++i) asked.push_back(files[count > 1 ? i * (files.size() - 1) / (count - 1) : 0]);
+
+  Columns columns;
+  arrow::FieldVector fields = first->fields();
+  std::map<std::string, size_t> at;  // where the column of a name is in `fields`
+  for (size_t i = 0; i < fields.size(); ++i) at.emplace(fields[i]->name(), i);
+  bool complete = files.size() == 1;  // no file lacks a column
+  for (const auto& schema : SchemasOf(asked, first, at_once, remote, turn, stop)) {
+    if (stop.stop_requested()) return Status::Cancelled("The call was cancelled");
+    if (schema.status().IsOutOfMemory()) return schema.status();
+    if (!schema.ok() || (*schema != first && !RepeatedNames(**schema).empty())) continue;  // which is said when its turn to be read comes
+    ++columns.answered;
+    if (*schema == first) continue;
+    complete = false;
+    for (const auto& field : (*schema)->fields()) {
+      const auto [known, is_new] = at.try_emplace(field->name(), fields.size());
+      if (is_new) {
+        fields.push_back(field);
+      } else if (auto& column = fields[known->second]; !mcp::adbc::SameType(*column->type(), *field->type())) {
+        if (const auto type = CommonType(column->type(), field->type(), csv)) {
+          column = column->WithType(type);
+        } else {
+          columns.differ.insert(field->name());
+        }
+      }
+    }
+  }
+  for (const auto& place : places.fields()) {
+    const auto [known, is_new] = at.try_emplace(place->name(), fields.size());
+    if (is_new) {
+      fields.push_back(place);
+    } else {
+      fields[known->second] = place;
+      columns.differ.erase(place->name());
+    }
+  }
+  if (!complete) {  // a column is null in the files that do not have it
+    for (auto& field : fields) field = field->WithNullable(true);
+  }
+  columns.schema = arrow::schema(std::move(fields), first->metadata());
+  return columns;
+}
+
+/// The name of a file in small letters, without the ending that says how it is compressed, and that ending.
+std::pair<std::string, std::string> NameOf(const std::string& path) {
+  std::string name = Lower(path), packed;
+  for (const char* ending : {".gz", ".bz2", ".lz4", ".zst", ".zstd"}) {
+    if (packed.empty() && name.ends_with(ending)) packed = ending;
+  }
+  name.erase(name.size() - packed.size());
+  return {std::move(name), std::move(packed)};
+}
+
+/// Has CSV read the way the name of a file says.
+void ReadAsNamed(const std::string& path, arrow::dataset::CsvFileFormat* csv) {
+  const auto [name, packed] = NameOf(path);
+  csv->parse_options.newlines_in_values = true;  // without this, a file is refused when a quoted line break falls on the end of a block
+  if (name.ends_with(".tsv")) csv->parse_options.delimiter = '\t';
+  if (packed != ".zst") return;
+  // Arrow (27.0.0) decompresses the others by itself. It knows this ending as ".zstd" only.
+  const auto how = std::make_shared<arrow::dataset::CsvFragmentScanOptions>();
+  how->stream_transform_func = [](std::shared_ptr<arrow::io::InputStream> raw) -> Result<std::shared_ptr<arrow::io::InputStream>> {
+    ARROW_ASSIGN_OR_RAISE(static const std::shared_ptr<arrow::util::Codec> codec, arrow::util::Codec::Create(arrow::Compression::ZSTD));
+    return arrow::io::CompressedInputStream::Make(codec.get(), raw);
+  };
+  csv->default_fragment_scan_options = how;
 }
 
 /// Reads Parquet, Arrow IPC or CSV, from one file or from every file under a prefix, on S3, Azure or disk.
 ///
 /// A prefix is read as one dataset, many files at a time, and its key=value directories become columns. The limits
-/// apply to the rows that `filter` keeps. `may_open` is asked about every file below a local directory, if it is set.
-Result<Fetched> ScanStorage(std::string uri, std::string_view format_name, const std::vector<std::string>& columns, const RowFilter& filter, Limits limits,
-                            const std::stop_token& stop, const std::function<bool(const std::string&)>& may_open) {
+/// apply to the rows that `filter` keeps. `may_open` is asked about every file before one is opened, if it is set.
+/// The second try of a scan that ran out of memory has a turn alone, and reads as little at a time as it can.
+Result<Fetched> ScanFiles(std::string uri, std::string_view format_name, const std::vector<std::string>& columns, const RowFilter& filter, Limits limits,
+                          const std::stop_token& stop, const std::function<bool(const std::string&)>& may_open, ScanTurns::Turn* turn) {
   if (uri.starts_with("azure://")) uri.replace(0, 8, "abfss://");  // Arrow knows Azure as abfs:// and abfss://
   const std::string scheme = SchemeOf(uri);
   const bool remote = scheme == "s3" || scheme == "abfs" || scheme == "abfss" || scheme == "gs" || scheme == "gcs";
-  LoadFilesystemFor(scheme);
+  const std::string missing = LoadFilesystemFor(scheme);
   // The bytes of a file count against the memory limit, as what is decoded from them does. A call that is cancelled
-  // starts no more reads.
+  // starts no more reads, and neither does one that has the rows it wants.
   arrow::StopSource reads;
   const std::stop_callback on_stop(stop, [&reads] { reads.RequestStop(); });
-  const arrow::io::IOContext io(BudgetPool::Instance(), reads.token());
+  const struct Ending {
+    arrow::StopSource& reads;
+    ~Ending() { reads.RequestStop(); }
+  } ending{reads};
+  StoreThreads::Pool threads;
+  if (remote) ARROW_ASSIGN_OR_RAISE(threads, StoreThreads::Take());
+  const arrow::io::IOContext io(BudgetPool::Instance(), remote ? threads.get() : arrow::io::default_io_context().executor(), reads.token());
   std::string path;
   auto opened = arrow::fs::FileSystemFromUriOrPath(uri, io, &path);
   if (!opened.ok()) {
-    std::string hint;
-    if (remote) {
-      hint = std::format(" (reading {}:// needs Arrow's module for it, such as libarrow_{}.so." ARROW_SO_VERSION ")", scheme,
-                         scheme == "s3" ? "s3" : scheme.starts_with("abfs") ? "azure" : "gcs");
-    }
-    return Status::Invalid(opened.status().message(), hint);
+    const std::string& said = opened.status().message();
+    if (!missing.empty()) return Status::Invalid(said, " (reading ", scheme, ":// needs Arrow's module for it, ", missing, ")");
+    const bool escapes = said.starts_with("Cannot parse URI") || said.starts_with("Unexpected query parameter");
+    return Status::Invalid(said, escapes ? ". In a URI a space is %20, a % is %25, a ? in a name is %3F and a / in a key is %2F" : "");
   }
   // Given a path and not a URI, Arrow (27.0.0) opens the filesystem without the context.
   const std::shared_ptr<arrow::fs::FileSystem> filesystem = uri.starts_with('/') ? std::make_shared<arrow::fs::LocalFileSystem>(io) : *opened;
 
   std::string kind(format_name);
   if (kind.empty()) {
-    const std::string lower = Lower(path);
-    kind = lower.ends_with(".csv") ? "csv" : lower.ends_with(".arrow") || lower.ends_with(".feather") || lower.ends_with(".ipc") ? "ipc" : "parquet";
+    const std::string name = NameOf(path).first;
+    kind = name.ends_with(".csv") || name.ends_with(".tsv") ? "csv" : name.ends_with(".arrow") || name.ends_with(".feather") || name.ends_with(".ipc") ? "ipc" : "parquet";
   }
   std::shared_ptr<arrow::dataset::FileFormat> format;
+  const auto csv = std::make_shared<arrow::dataset::CsvFileFormat>();
   if (kind == "ipc") {
-    format = std::make_shared<CheckedIpcFormat>();
+    format = std::make_shared<arrow::dataset::IpcFileFormat>();
   } else if (kind == "csv") {
-    format = std::make_shared<arrow::dataset::CsvFileFormat>();
+    format = csv;
   } else if (kind == "parquet") {
-    auto parquet = std::make_shared<arrow::dataset::ParquetFileFormat>();
-    // On object storage every read is a request. Read the column chunks a batch needs in few, large
-    // ranges, and only when the batch is asked for.
-    auto options = std::make_shared<arrow::dataset::ParquetFragmentScanOptions>();
-    options->arrow_reader_properties->set_pre_buffer(true);
-    options->arrow_reader_properties->set_cache_options(arrow::io::CacheOptions::LazyDefaults());
-    parquet->default_fragment_scan_options = std::move(options);
-    format = std::move(parquet);
+    format = std::make_shared<arrow::dataset::ParquetFileFormat>();
   } else {
     return Status::Invalid("'format' must be parquet, ipc or csv");
   }
@@ -1595,19 +2473,11 @@ Result<Fetched> ScanStorage(std::string uri, std::string_view format_name, const
   if (info.type() == arrow::fs::FileType::NotFound) {
     return Status::Invalid("There is nothing at that location");
   } else if (info.type() == arrow::fs::FileType::File) {
-    ARROW_ASSIGN_OR_RAISE(factory, arrow::dataset::FileSystemDatasetFactory::Make(filesystem, std::vector<std::string>{path}, format, {}));
+    ARROW_ASSIGN_OR_RAISE(factory, arrow::dataset::FileSystemDatasetFactory::Make(filesystem, std::vector<arrow::fs::FileInfo>{info}, format, {}));
   } else {
     arrow::fs::FileSelector selector;
     selector.base_dir = path;
     selector.recursive = true;
-    if (may_open != nullptr && !remote) {
-      ARROW_ASSIGN_OR_RAISE(const auto entries, filesystem->GetFileInfo(selector));
-      for (const auto& entry : entries) {
-        if (!may_open(entry.path())) {
-          return Status::Invalid("This server only opens the sources it was started with, and there is a link in this directory that leads out of them: ", entry.base_name());
-        }
-      }
-    }
     arrow::dataset::FileSystemFactoryOptions options;
     arrow::dataset::HivePartitioningFactoryOptions hive;
     hive.null_fallback = "__HIVE_DEFAULT_PARTITION__";  // what the directory of a null is called
@@ -1615,49 +2485,145 @@ Result<Fetched> ScanStorage(std::string uri, std::string_view format_name, const
     options.partition_base_dir = path;
     ARROW_ASSIGN_OR_RAISE(factory, arrow::dataset::FileSystemDatasetFactory::Make(filesystem, selector, format, options));
   }
-  ARROW_ASSIGN_OR_RAISE(auto schema, factory->Inspect());
+
+  // The files, and the columns that their directories stand for. No file has been opened for that.
+  ARROW_ASSIGN_OR_RAISE(const auto places, factory->Inspect({.fragments = 0}));
+  ARROW_ASSIGN_OR_RAISE(const auto dataset, factory->Finish(places));
+  const auto files_with = [&dataset](const arrow::compute::Expression& rows) -> Result<Files> {
+    ARROW_ASSIGN_OR_RAISE(auto found, dataset->GetFragments(rows));
+    Files files;
+    while (true) {
+      ARROW_ASSIGN_OR_RAISE(auto file, found.Next());
+      if (!file) return files;
+      files.push_back(std::static_pointer_cast<arrow::dataset::FileFragment>(std::move(file)));
+    }
+  };
+  ARROW_ASSIGN_OR_RAISE(const auto all, files_with(arrow::compute::literal(true)));
+  if (all.empty()) return Status::Invalid("There are no files to read at that location. Files and directories whose names start with . or _ are skipped");
+  for (const auto& file : all) {
+    if (may_open != nullptr && !may_open(file->source().path())) {
+      return Status::Invalid("This server only opens the sources it was started with, and there is a link in this directory that leads out of them: ",
+                             std::filesystem::path(file->source().path()).filename().string());
+    }
+  }
+  ReadAsNamed(all.front()->source().path(), csv.get());
+  // The first file says what there is, also where the filter leaves nothing of it.
+  const auto inspected = all.front()->ReadPhysicalSchema();
+  if (!inspected.ok()) return inspected.status().WithMessage(inspected.status().message(), kind == "csv" ? SeparatorHint(inspected.status(), *all.front()) : "");
+  const auto& first = *inspected;
+  if (const std::string names = RepeatedNames(*first); !names.empty()) {
+    return Status::Invalid("A file that has several columns of one name cannot be read here, and in this one that is ", names, ". Rename them where it is made",
+                           kind == "parquet" ? OrInSql(*all.front(), "read_parquet") : "");
+  }
+  // Of the others only those count whose directories can have a row that is wanted.
+  RowFilter by_place;
+  std::copy_if(filter.begin(), filter.end(), std::back_inserter(by_place), [&](const auto& condition) { return places->GetFieldIndex(condition.first) >= 0; });
+  ARROW_ASSIGN_OR_RAISE(const auto place, RowsWanted(by_place, *places));
+  ARROW_ASSIGN_OR_RAISE(auto files, files_with(place));
+  const size_t at_once = static_cast<size_t>(!remote ? arrow::GetCpuThreadPoolCapacity() : turn->alone ? kFewFiles : kManyFiles);
+  ARROW_ASSIGN_OR_RAISE(const auto known, ColumnsOf(files, first, *places, kind == "csv", remote, at_once, turn, stop));
+  std::string remark;
+  if (known.answered < files.size()) {
+    remark = std::format(" The columns are those of {} of the {} files. One that only others have is left out.", Grouped(static_cast<int64_t>(known.answered)),
+                         Grouped(static_cast<int64_t>(files.size())));
+  }
+  auto schema = known.schema;
+  if (schema->num_fields() == 0) return Status::Invalid("The files at that location have no columns");
   if (!filter.empty()) {
     for (int i = 0; i < schema->num_fields(); ++i) {
       const auto field = schema->field(i);
-      if (!Selectable(*field->type())) ARROW_ASSIGN_OR_RAISE(schema, schema->SetField(i, field->WithType(mcp::adbc::NormalizedType(field->type()))));
+      if (Selectable(*field->type())) continue;
+      ARROW_ASSIGN_OR_RAISE(schema, schema->SetField(i, field->WithType(mcp::adbc::NormalizedType(field->type(), mcp::adbc::Layouts::kPickable))));
     }
   }
-  for (const auto& name : columns) ARROW_RETURN_NOT_OK(CheckColumn(*schema, name));
+  for (const auto& name : columns) {
+    if (const Status there = CheckColumn(*schema, name); !there.ok()) return there.WithMessage(there.message(), remark.empty() ? "" : ".", remark);
+  }
+  if (!columns.empty()) remark.clear();  // what was asked for is there
   ARROW_ASSIGN_OR_RAISE(const auto wanted, RowsWanted(filter, *schema));
-  ARROW_ASSIGN_OR_RAISE(const auto dataset, factory->Finish(schema));
-  ARROW_ASSIGN_OR_RAISE(const auto builder, dataset->NewScan());
-  ARROW_RETURN_NOT_OK(builder->Pool(BudgetPool::Instance()));
-  ARROW_RETURN_NOT_OK(builder->UseThreads(true));
-  ARROW_RETURN_NOT_OK(builder->BatchSize(kBatchRows));
-  if (!columns.empty()) ARROW_RETURN_NOT_OK(builder->Project(columns));
-  ARROW_RETURN_NOT_OK(builder->Filter(wanted));
-  if (remote && info.type() == arrow::fs::FileType::Directory) {
-    const size_t read = columns.empty() ? schema->fields().size() : columns.size() + filter.size();
-    ARROW_ASSIGN_OR_RAISE(const auto options, builder->GetScanOptions());
-    ARROW_ASSIGN_OR_RAISE(const int32_t at_once, FilesAtOnce(*dataset, options, read, limits));
-    ARROW_RETURN_NOT_OK(builder->FragmentReadahead(at_once));
-  }
-  ARROW_ASSIGN_OR_RAISE(const auto scanner, builder->Finish());
-  ARROW_ASSIGN_OR_RAISE(const auto reader, scanner->ToRecordBatchReader());
+  // Whether every row of these files is wanted: their directories decide about the filter, if there is one.
+  const bool every_row = filter.empty() || (by_place.size() == filter.size() && std::all_of(files.begin(), files.end(), [&wanted](const auto& file) {
+    const auto left = arrow::compute::SimplifyWithGuarantee(wanted, file->partition_expression());
+    return left.ok() && *left == arrow::compute::literal(true);
+  }));
 
-  const auto portable = Portable(*reader->schema());
-  Collector collector(limits, BudgetPool::Instance());
-  while (true) {
-    auto next = reader->Next();
-    if (stop.stop_requested()) return Status::Cancelled("The call was cancelled");
-    if (next.status().IsNotImplemented() && !filter.empty()) {
-      return Status::Invalid("'filter' does not work on these files, perhaps because a column does not have the same type in all of them (", next.status().message(),
-                             "). Read them without it.");
-    }
-    ARROW_ASSIGN_OR_RAISE(auto batch, std::move(next));
-    if (!batch) break;
-    ARROW_ASSIGN_OR_RAISE(auto accepted, Accept(batch, portable));
-    if (!collector.Add(std::move(accepted))) break;
+  arrow::dataset::ScannerBuilder builder(std::make_shared<arrow::dataset::InMemoryDataset>(schema, arrow::RecordBatchVector{}));
+  ARROW_RETURN_NOT_OK(builder.Pool(BudgetPool::Instance()));
+  ARROW_RETURN_NOT_OK(builder.UseThreads(false));  // it gets one batch at a time
+  ARROW_RETURN_NOT_OK(builder.BatchSize(kBatchRows));
+  if (!columns.empty()) ARROW_RETURN_NOT_OK(builder.Project(columns));
+  ARROW_RETURN_NOT_OK(builder.Filter(wanted));
+  ARROW_ASSIGN_OR_RAISE(const auto options, builder.GetScanOptions());
+  std::set<std::string, std::less<>> read(columns.begin(), columns.end());
+  for (const auto& condition : filter) read.insert(condition.first);
+  if (columns.empty()) {
+    for (const auto& field : schema->fields()) read.insert(field->name());
   }
-  // No Close() here: this reader closes by reading everything that is left.
-  Fetched fetched = collector.Finish(portable);
-  fetched.pooled = true;
+  const bool few = limits.max_rows < kBatchRows;
+  const Reading reading{
+      .schema = schema,
+      .result = Portable(*options->projected_schema),
+      .options = options,
+      .columns = std::move(read),
+      // One row more than is wanted tells whether there are more.
+      .batch = {every_row && few ? limits.max_rows + 1 : kBatchRows, std::max<int64_t>(limits.max_bytes / 64, 1)},
+      .room = turn->alone ? limits.max_bytes / 16 : BudgetPool::Instance()->unused() / 8,
+      .remote = remote,
+      .turn = turn,
+      .stop = stop,
+  };
+  // Where a few rows are wanted, the first pieces have them. Otherwise memory says how many are read side by side.
+  const size_t readers = turn->alone || (few && !remote) ? 1 : !remote ? at_once : few ? kFewFiles : kManyFiles;
+  auto fetched = ReadFiles(reading, std::move(files), limits, readers, every_row);
+  if (fetched.status().IsNotImplemented() && !filter.empty()) {
+    return Status::Invalid("'filter' does not work on these files, perhaps because a column does not have the same type in all of them (", fetched.status().message(),
+                           "). Read them without it.");
+  }
+  if (fetched.status().IsOutOfMemory() && kind == "ipc") {
+    return fetched.status().WithMessage(fetched.status().message(), " An Arrow file is read in whole record batches, so fewer rows may not help.");
+  }
+  ARROW_RETURN_NOT_OK(fetched.status());
+  fetched->pooled = fetched->pooled || kind != "csv";  // Arrow's reader of CSV does not allocate from that pool
+  std::string differ;
+  for (const auto& name : known.differ) {
+    if (reading.columns.contains(name)) differ += std::format("{}'{}' as {}", differ.empty() ? "" : ", ", name, schema->GetFieldByName(name)->type()->ToString());
+  }
+  if (differ.size() > 500) differ = std::string(detail::StartOf(differ, 497)) + "...";
+  if (!differ.empty()) remark += std::format(" These columns do not have the same type in all files, and are read as in the first: {}.", differ);
+  if (const std::string& name = first->num_fields() == 1 ? first->field(0)->name() : std::string(); kind == "csv" && name.find_first_of(";|\t") != std::string::npos) {
+    remark += " There is one column, and its name looks like several: these values are not separated by commas. A .tsv file is read with tabs" +
+              OrInSql(*all.front(), "read_csv") + ".";
+  }
+  fetched->remark = std::move(remark);
   return fetched;
+}
+
+/// Waits until what scans had asked for that ended early is there, and is let go. A store may never send it, so not for long.
+void WaitForLeftovers(const std::stop_token& stop) {
+  auto* const files = static_cast<arrow::internal::ThreadPool*>(arrow::io::default_io_context().executor());
+  const auto busy = [&] { return files->GetNumTasks() > 0 || arrow::internal::GetCpuThreadPool()->GetNumTasks() > 0 || StoreThreads::Busy(); };
+  for (const auto enough = Steady::now() + ScanTurns::kPatience; busy() && Steady::now() < enough && !stop.stop_requested();) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
+/// Reads files as ScanFiles does. A scan that runs out of memory next to others is tried once more when it is alone, so that
+/// whether it works does not depend on which others are running.
+///
+/// `turn` is to be kept until the table is a handle. Only then can its memory be had by a scan that needs all there is.
+Result<Fetched> ScanStorage(const std::string& uri, std::string_view format_name, const std::vector<std::string>& columns, const RowFilter& filter, Limits limits,
+                            const std::stop_token& stop, const std::function<bool(const std::string&)>& may_open, std::shared_ptr<void>* turn) {
+  static ScanTurns turns;
+  for (const bool alone : {false, true}) {
+    turn->reset();  // that of the first try
+    const auto own = turns.Take(alone, stop);
+    if (own == nullptr) break;
+    *turn = own;
+    if (alone) WaitForLeftovers(stop);
+    auto fetched = ScanFiles(uri, format_name, columns, filter, limits, stop, may_open, own.get());
+    if (alone || !fetched.status().IsOutOfMemory()) return fetched;
+  }
+  return Status::Cancelled("The call was cancelled");
 }
 
 // ============================================================================================ MCP
@@ -1831,7 +2797,7 @@ constexpr std::string_view kTools = R"json([
       "properties": {
         "uri": {"type": "string", "description": "profile://<name>, or a database URI"},
         "sql": {"type": "string", "description": "One SQL statement, in the database's own dialect"},
-        "maxRows": {"type": "integer", "minimum": 1, "default": 1000000, "description": "Keep at most this many rows. The answer says when the result was cut."},
+        "maxRows": {"type": "integer", "minimum": 1, "default": 1000000, "description": "Keep at most this many rows. The answer says when the result was cut. A question is then stopped in the database, and a statement that changes data runs to its end all the same."},
         "previewRows": {"type": "integer", "minimum": 0, "maximum": 50, "default": 5, "description": "How many rows to show in the answer"},
         "jsonldLayout": {"type": "string", "enum": ["framed_entities", "rdf_quads"], "default": "framed_entities", "description": "How the result reads as JSON-LD. framed_entities: every row is a node and every column a property. rdf_quads: every row is a statement, in text columns named subject, predicate and object, with optional object_datatype, object_language and graph."},
         "jsonldSubjectTemplate": {"type": "string", "description": "For framed_entities. An RFC 6570 template over column names, such as https://example.org/customer/{id}. It names each row for export_handle_jsonld. What is not a letter, a digit or _ in a name is percent-encoded: {first%20name}."},
@@ -1843,7 +2809,7 @@ constexpr std::string_view kTools = R"json([
   {
     "name": "scan_object_storage",
     "title": "Read files from object storage",
-    "description": "Reads Parquet, Arrow IPC or CSV into an Arrow table behind a handle: one file, or every file under a prefix as one dataset, where key=value directories become columns. Works on Amazon S3 and compatible stores (s3://bucket/prefix), Azure Blob Storage and ADLS Gen2 (abfss://container@account.dfs.core.windows.net/path, or azure://), and local files (file:///path or /path). Name the 'columns' you need, and in 'filter' the values you want: what cannot match is not read. The answer has the schema, the first rows and a handleId.",
+    "description": "Reads Parquet, Arrow IPC or CSV into an Arrow table behind a handle: one file, or every file under a prefix as one dataset with the columns of all of them, where key=value directories become columns. Works on Amazon S3 and compatible stores (s3://bucket/prefix), Azure Blob Storage and ADLS Gen2 (abfss://container@account.dfs.core.windows.net/path, or azure://), and local files (file:///path or /path). Name the 'columns' you need, and in 'filter' the values you want: what cannot match is not read. The answer has the schema, the first rows and a handleId.",
     "annotations": {"readOnlyHint": true, "openWorldHint": true},
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1851,10 +2817,10 @@ constexpr std::string_view kTools = R"json([
       "additionalProperties": false,
       "required": ["uri"],
       "properties": {
-        "uri": {"type": "string", "description": "A file or a prefix. Options go in the query, for example ?region=us-east-1"},
-        "format": {"type": "string", "enum": ["parquet", "ipc", "csv"], "description": "Defaults to what the file name says, and to parquet for a prefix"},
+        "uri": {"type": "string", "description": "A file or a prefix. Options go in the query, for example ?region=us-east-1. In a URI, percent-encode spaces, %, #, ? and letters outside ASCII in names. A local path is taken as it is."},
+        "format": {"type": "string", "enum": ["parquet", "ipc", "csv"], "description": "Defaults to what the file name says, and to parquet for a prefix. csv means commas, or tabs in a .tsv file, and a first line with the names."},
         "columns": {"type": "array", "items": {"type": "string"}, "description": "Read only these columns"},
-        "filter": {"type": "object", "additionalProperties": {"type": ["string", "number", "boolean", "null", "array"], "items": {"type": ["string", "number", "boolean", "null"]}}, "description": "Keep only the rows where every column named here has the value given for it, or one of a list of values: {\"year\": 2024, \"region\": [\"eu\", \"us\"]}. null stands for a missing value. Dates, times and decimals are text, as an answer shows them: \"2024-01-31\". key=value directories and parts of Parquet files that cannot have such a row are not read."},
+        "filter": {"type": "object", "additionalProperties": {"type": ["string", "number", "boolean", "null", "array"], "items": {"type": ["string", "number", "boolean", "null"]}}, "description": "Keep only the rows where every column named here has the value given for it, or one of a list of values: {\"year\": 2024, \"region\": [\"eu\", \"us\"]}. null stands for a missing value. Dates, times and decimals are text, as an answer shows them: \"2024-01-31\". NaN and infinity, which answers show as null, are \"NaN\", \"inf\" and \"-inf\". key=value directories and parts of Parquet files that cannot have such a row are not read."},
         "maxRows": {"type": "integer", "minimum": 1, "default": 5000000, "description": "Keep at most this many rows. The answer says when the result was cut."},
         "previewRows": {"type": "integer", "minimum": 0, "maximum": 50, "default": 5, "description": "How many rows to show in the answer"}
       }
@@ -1874,9 +2840,9 @@ constexpr std::string_view kTools = R"json([
         "handleId": {"type": "string", "description": "The handleId of the table to write"},
         "uri": {"type": "string", "description": "The destination: profile://<name>, or a database URI"},
         "table": {"type": "string", "description": "The table to write to"},
-        "schema": {"type": "string", "description": "The database schema of the table, when it is not the default one"},
+        "schema": {"type": "string", "description": "The database schema of the table, when it is not the one that SQL finds without it"},
         "catalog": {"type": "string", "description": "The catalog of the table, when it is not the default one"},
-        "mode": {"type": "string", "enum": ["create", "append", "replace", "create_append"], "default": "create", "description": "create fails if the table exists. append adds to a table that is there: columns are matched by name, and a value that the table cannot hold is refused. replace puts a new table in its place. create_append appends, and makes the table when it is missing."},
+        "mode": {"type": "string", "enum": ["create", "append", "replace", "create_append"], "default": "create", "description": "create fails if the table exists. append adds to a table that is there: columns are matched by name, those that the rows do not have get their defaults, and a value that would lose something in the table is refused. replace puts a new table in its place. create_append appends, and makes the table when it is missing."},
         "columns": {"type": "array", "items": {"type": "string"}, "description": "Write only these columns, in this order"},
         "rename": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Column names in the handle, and what to call them in the table"},
         "maxRows": {"type": "integer", "minimum": 1, "description": "Write at most this many rows"},
@@ -2297,20 +3263,31 @@ class Server {
       return Status::Invalid("This server only opens the sources it was started with, and this one is not written plainly enough to check");
     }
     Status refused = Status::Invalid("This server was started with a list of sources it may open, and this is not one of them");
+    const std::string scheme = SchemeOf(uri), place = PlaceOf(uri);
+    const auto parameters = ParametersOf(uri);
     for (const std::string_view allowed : config_.allow) {
-      const bool scheme = allowed.ends_with("://") || allowed.find(':') == allowed.size() - 1;  // everything of one kind
-      if ((!scheme && !allowed.ends_with('/')) || !uri.starts_with(allowed)) continue;
-      if (scheme) return Status::OK();
+      if (IsScheme(allowed)) {
+        if (uri.starts_with(allowed) || (allowed.starts_with("file:") && uri.starts_with('/'))) return Status::OK();
+        continue;
+      }
+      const std::string root = PlaceOf(allowed);
+      if (!allowed.ends_with('/')) {  // this source and no other, but it can be written in more than one way
+        if (place == root && parameters.empty() && ParametersOf(allowed).empty()) return Status::OK();
+        continue;
+      }
+      if (place != root && !place.starts_with(root + "/")) continue;
       // Nor through a parameter that names another server, as "host" and "endpoint_override" do.
-      const auto parameters = ParametersOf(uri);
-      const auto leaves = std::find_if(parameters.begin(), parameters.end(), [](const auto& parameter) { return !StaysInSource(parameter.first); });
+      const auto leaves = std::find_if(parameters.begin(), parameters.end(), [&scheme](const auto& parameter) {
+        return !StaysInSource(parameter.first) && !SignsIn(scheme, parameter.first);
+      });
       if (leaves != parameters.end()) {
-        refused = Status::Invalid("This server only opens the sources it was started with, and '", leaves->first, "' in the URI could lead to another one");
+        refused = Status::Invalid("This server only opens the sources it was started with, and '", leaves->first, "' in the URI could ",
+                                  IsAboutTls(leaves->first) ? "make the connection less secure" : "lead to another one, for all it knows");
         continue;
       }
       // Nor through a link.
-      const auto path = LocalPath(uri), root = LocalPath(allowed);
-      if (!path || !root || Inside(*root, *path)) return Status::OK();
+      const auto path = LocalPath(uri), directory = LocalPath(allowed);
+      if (!path || !directory || Inside(*directory, *path)) return Status::OK();
       refused = Status::Invalid("This server only opens the sources it was started with, and a link on this path leads out of them");
     }
     return refused;
@@ -2319,6 +3296,7 @@ class Server {
   /// Whether a file is in one of the local directories that tools may read.
   [[nodiscard]] bool Listed(const std::string& path) const {
     return std::any_of(config_.allow.begin(), config_.allow.end(), [&](const std::string& allowed) {
+      if (IsScheme(allowed)) return allowed.starts_with("file:");
       const std::string scheme = SchemeOf(allowed);
       return allowed.ends_with('/') && (scheme.empty() || scheme == "file") && Inside(*LocalPath(allowed), path);
     });
@@ -2396,7 +3374,7 @@ class Server {
       // The statement has run, and may have changed the database: a description that does not fit its result is
       // no reason to call it failed. The table is then held without one, and the answer says why.
       const bool quads = has_layout == Arg::kGiven && layout == kLayoutRdfQuads;
-      if (const Status fits = Describes(*fetched->schema, quads, subject_template); !fits.ok()) {
+      if (const Status fits = Describes(*fetched->schema, quads, subject_template, type, context); !fits.ok()) {
         remark += std::format(" It is held without the JSON-LD description, which does not fit it: {}.", fits.message());
       } else {
         // The description goes into the schema's metadata, where it travels with the table on every transport.
@@ -2414,13 +3392,16 @@ class Server {
         if (has_type == Arg::kGiven) set(kMetaType, std::string(type));
         fetched->schema = fetched->schema->WithMetadata(metadata);
         for (auto& batch : fetched->batches) batch = batch->ReplaceSchemaMetadata(metadata);
+        if (subject_template && subject_template->variables().empty() && fetched->rows > 1) {
+          remark += " jsonldSubjectTemplate names no column, so all rows are about one thing. With a column in it, such as {id}, each is about its own.";
+        }
       }
     }
     return Answer(call, uri, std::move(*fetched), preview_rows, max_rows, remark);
   }
 
-  /// Whether a table with this schema can be read the way the caller of query_database says.
-  static Status Describes(const arrow::Schema& schema, bool quads, const std::optional<Rfc6570Template>& subject) {
+  /// Whether a table has the columns that a description of it needs, and with types that this can read.
+  static Status HasColumnsFor(const arrow::Schema& schema, bool quads, const std::optional<Rfc6570Template>& subject) {
     if (quads) {
       std::vector<RdfQuadView> none;  // with no rows, this checks that the columns are there and are text
       ARROW_ASSIGN_OR_RAISE(const auto empty, arrow::RecordBatch::MakeEmpty(arrow::schema(schema.fields())));
@@ -2435,6 +3416,19 @@ class Server {
       }
     }
     return Status::OK();
+  }
+
+  /// Whether a table with this schema can be read the way the caller of query_database says. `type` is empty if none was given.
+  static Status Describes(const arrow::Schema& schema, bool quads, const std::optional<Rfc6570Template>& subject, std::string_view type,
+                          const std::optional<VerifiedContext>& context) {
+    if (!context && !detail::HasOnlyIriCharacters(type)) {
+      return Status::Invalid("jsonldType has a space or another character that no IRI has. Write it without, or define it in jsonldContext");
+    }
+    if (subject && !detail::IsNodeName(subject->Example()) && !(context && HasBase(*context))) {
+      return Status::Invalid("jsonldSubjectTemplate cannot give an absolute IRI, and JSON-LD readers drop rows with any other name. ",
+                             "Start it with one, as in https://example.org/{id}");
+    }
+    return HasColumnsFor(schema, quads, subject);
   }
 
   std::string ScanObjectStorage(const Call& call, dom::element args) {
@@ -2469,9 +3463,31 @@ class Server {
     if (const Status allowed = CheckSource(uri); !allowed.ok()) return ToolError(call, allowed.message());
     std::function<bool(const std::string&)> may_open;
     if (const auto root = LocalPath(uri); root && !config_.allow.empty()) may_open = [this, root](const std::string& path) { return Inside(*root, path) || Listed(path); };
-    auto fetched = ScanStorage(std::string(uri), format, columns, filter, {max_rows, config_.max_result_bytes}, call.stop, may_open);
+    std::shared_ptr<void> turn;
+    auto fetched = ScanStorage(std::string(uri), format, columns, filter, {max_rows, config_.max_result_bytes}, call.stop, may_open, &turn);
     if (!fetched.ok()) return ToolError(call, Redact(fetched.status().message(), uri));
-    return Answer(call, uri, std::move(*fetched), preview_rows, max_rows);
+    std::string remark = fetched->remark;
+    const Status fits = columns.empty() ? Status::OK() : OwnDescription(*fetched->schema);
+    if (!fits.ok()) {
+      const auto given = fetched->schema->metadata();
+      const auto rest = std::make_shared<arrow::KeyValueMetadata>();
+      for (int64_t i = 0; i < given->size(); ++i) {
+        if (!given->key(i).starts_with("jsonld:")) rest->Append(given->key(i), given->value(i));
+      }
+      fetched->schema = fetched->schema->WithMetadata(rest);
+      for (auto& batch : fetched->batches) batch = batch->ReplaceSchemaMetadata(rest);
+      remark += std::format(" It is held without the JSON-LD description of the files, which does not fit it: {}.", fits.message());
+    }
+    return Answer(call, uri, std::move(*fetched), preview_rows, max_rows, remark);
+  }
+
+  /// Whether a table has the columns that its own metadata needs to read it as JSON-LD. Files can bring such metadata, and a
+  /// scan can leave out a column of theirs. Whatever else is wrong with it is said when the table is exported.
+  static Status OwnDescription(const arrow::Schema& schema) {
+    std::optional<Rfc6570Template> subject;
+    if (const auto text = detail::FindMetadata(schema.metadata(), kMetaSubjectTemplate)) ARROW_ASSIGN_OR_RAISE(subject, Rfc6570Template::Parse(*text));
+    const auto layout = detail::FindMetadata(schema.metadata(), kMetaLayout);
+    return HasColumnsFor(schema, layout && *layout == kLayoutRdfQuads, subject);
   }
 
   /// A table to read: one of this server's own, or one that another server holds.
@@ -2573,7 +3589,7 @@ class Server {
         ARROW_RETURN_NOT_OK(current_->ReadNext(out));
         if (*out || ++at_ >= parts_.size()) return Status::OK();
         ARROW_ASSIGN_OR_RAISE(current_, mcp::adbc::OpenFlightReader(parts_[at_].first, parts_[at_].second, hosts_, BudgetPool::Instance(), patience_));
-        if (!current_->schema()->Equals(*schema_, false)) return Status::Invalid("The parts of the table do not have the same columns");
+        if (!SameColumns(*current_->schema(), *schema_)) return Status::Invalid("The parts of the table do not have the same columns");
       }
     }
 
@@ -2635,6 +3651,10 @@ class Server {
     }
     if (source->local && source->local->truncated) {
       note += std::format("{}The table itself was cut when it was made: its source has more rows.", note.empty() ? "" : " ");
+    }
+    if (report.not_finite > 0) {
+      note += std::format("{}{} of the numbers in lists, structs and maps {} NaN or infinite. JSON has no such numbers, and the document has null there.",
+                          note.empty() ? "" : " ", Grouped(report.not_finite), report.not_finite == 1 ? "is" : "are");
     }
     FastJsonWriter w = Begin(call, document->size() + 512);
     w.WriteRaw(",\"content\":[{\"type\":\"text\",\"text\":");
@@ -2715,7 +3735,12 @@ class Server {
     const auto started = Clock::now();
     // What another process sent is checked batch by batch on its way to the driver.
     const auto outcome = mcp::adbc::IngestStream(*target, source->reader, options, /*validate=*/!source->local, BudgetPool::Instance());
-    if (!outcome.ok()) return ToolError(call, Redact(outcome.status().message(), uri));
+    const std::string failure = outcome.ok() ? std::string() : Redact(outcome.status().message(), uri);
+    if (call.stop.stop_requested()) {  // nobody gets the answer
+      const std::string became = outcome.ok() ? ", but it was complete already" : ": " + failure;
+      std::fprintf(stderr, "arrow_mcp_server: a load into table %s was cancelled%s\n", options.table.c_str(), became.c_str());
+    }
+    if (!outcome.ok()) return ToolError(call, failure);
     const auto ended = Clock::now();
     const bool released = release && source->local && store_->Release({std::string(id)}) > 0;
 
@@ -2822,14 +3847,15 @@ class Server {
   /// are. The rows of a small table can come with an envelope too.
   enum class Route { kSummary, kInline, kSharedMemory, kFlightUds, kFlightTcp };
 
-  /// `text` as a part of an IRI. Characters that no IRI has are percent-encoded, and so are those in `also`.
+  /// `text` as a part of an IRI. Characters that no IRI has are percent-encoded, and so are white space and those in `also`.
   static std::string ForIri(std::string_view text, std::string_view also = {}) {
     std::string out;
-    for (size_t i = 0; i < text.size(); ++i) {
+    for (size_t i = 0, space_end = 0; i < text.size(); ++i) {
       const auto c = static_cast<unsigned char>(text[i]);
       const bool escape = c == '%' && i + 2 < text.size() && detail::kHexValue[static_cast<unsigned char>(text[i + 1])] >= 0 &&
                           detail::kHexValue[static_cast<unsigned char>(text[i + 2])] >= 0;
-      if ((c >= 0x80 || detail::kUriClass[c] != 0 || escape) && also.find(text[i]) == std::string_view::npos) {
+      space_end = std::max(space_end, i + detail::WideSpaceLength(text, i));
+      if (i >= space_end && (c >= 0x80 || detail::kUriClass[c] != 0 || escape) && also.find(text[i]) == std::string_view::npos) {
         out.push_back(text[i]);
       } else {
         out.append({'%', detail::kUpperHex[c >> 4], detail::kUpperHex[c & 15]});
@@ -2942,6 +3968,8 @@ class Server {
                          Iso(lease.expires));
       if (fetched.truncated) {
         text += held->rows >= max_rows ? std::format(" The source has more: the result was cut at maxRows={}.", max_rows)
+                : fetched.no_memory    ? std::string(" The source has more: the result was cut here because the memory of this server is full."
+                                                        " Release handles that are not needed any more, and ask again.")
                                        : std::format(" The source has more: the result was cut at this server's limit of {}.", HumanBytes(config_.max_result_bytes));
       }
       text += remark;
@@ -3116,22 +4144,26 @@ class Server {
 
 /// Writes responses to the client, one JSON document a line, whole lines at a time.
 ///
-/// A client that does not read fills the pipe. Whoever writes then waits for it, but not once a signal has said to
-/// stop (`stop_fd` can be read): a client that sends one may have stopped reading for good.
+/// A client that does not read fills the pipe, and whoever writes then waits for it. Not without end, though, once the
+/// client may have stopped reading for good: a signal has said to stop (`stop_fd` can be read), or the client has closed
+/// its end of the input (`in_fd`). The thread that reads the input hears of neither while it waits here itself.
 class Output {
  public:
-  Output(int fd, int stop_fd) : fd_(fd), stop_fd_(stop_fd) {}
+  Output(int fd, int stop_fd, int in_fd, std::chrono::milliseconds patience)
+      : fd_(fd), stop_fd_(stop_fd), in_fd_(in_fd), patience_ms_(static_cast<int>(std::max<int64_t>(patience.count(), kAtLeastMs))) {}
 
   void Send(std::string line) {
     if (line.empty()) return;
     line.push_back('\n');
     const std::lock_guard lock(mutex_);
     for (size_t sent = 0; sent < line.size() && !over_;) {
-      pollfd watched[2] = {{fd_, POLLOUT, 0}, {stop_fd_, POLLIN, 0}};
-      if (::poll(watched, 2, -1) < 0) continue;
-      if (watched[0].revents == 0 && ::poll(watched, 1, 1000) <= 0) {
-        over_ = true;
-        break;
+      pollfd watched[3] = {{fd_, POLLOUT, 0}, {stop_fd_, POLLIN, 0}, {in_fd_, POLLRDHUP, 0}};
+      if (::poll(watched, 3, -1) < 0) continue;
+      if (watched[0].revents == 0) {
+        const bool stopped = watched[1].revents != 0;
+        const int ready = ::poll(watched, stopped ? 1 : 2, stopped ? kAtLeastMs : patience_ms_);
+        over_ = ready == 0 || (stopped && ready < 0);
+        if (watched[0].revents == 0) continue;
       }
       // This much fits into a pipe that can be written to, so the write does not wait where the poll above cannot see it.
       const ssize_t wrote = ::write(fd_, line.data() + sent, std::min<size_t>(line.size() - sent, PIPE_BUF));
@@ -3141,7 +4173,9 @@ class Output {
   }
 
  private:
-  const int fd_, stop_fd_;
+  static constexpr int kAtLeastMs = 1000;
+
+  const int fd_, stop_fd_, in_fd_, patience_ms_;
   std::mutex mutex_;
   bool over_ = false;  // a line may have ended in the middle, so nothing can follow it
 };
@@ -3219,30 +4253,35 @@ class LineReader {
 
 /// The tool calls that run or wait to run, each with the id of its request.
 ///
-/// A call that is told to stop asks its database to stop, and that can take a while. So it happens on threads
-/// of its own, and while a call has not stopped yet another one gets a thread in its place: calls that nobody
-/// waits for any more, and that never end, do not keep others from running.
+/// A call that is told to stop can take a while to do so. Another one gets a thread in its place meanwhile: calls that
+/// nobody waits for any more, and that never end, do not keep others from running.
 class RunningCalls {
  public:
+  /// All of the threads start here. Where the system has no more of them later on, calls run all the same, and not on
+  /// the thread that hears of cancellations and signals.
   Status Start() {
     ARROW_ASSIGN_OR_RAISE(workers_, arrow::internal::ThreadPool::Make(kWorkers));
-    ARROW_ASSIGN_OR_RAISE(stoppers_, arrow::internal::ThreadPool::Make(4));
+    std::promise<void> all_there;
+    const std::shared_future<void> start = all_there.get_future().share();
+    for (int i = 0; i < kWorkers; ++i) (void)workers_->Spawn([start] { start.wait(); });
+    all_there.set_value();
     return Status::OK();
   }
 
-  /// Runs `call` on a thread of its own, as soon as there is one.
-  void Run(std::string id, std::function<void(const std::stop_token&)> call) {
+  /// Runs `call` on a thread of its own, as soon as there is one, and sends what it returns.
+  void Run(std::string id, std::function<std::string(const std::stop_token&)> call, std::function<void(std::string)> send) {
     std::list<Running>::iterator entry;
     {
       const std::lock_guard lock(mutex_);
       entry = running_.insert(running_.end(), Running{std::move(id)});
     }
-    const auto run = [this, entry, call = std::move(call)] {
+    const auto run = [this, entry, call = std::move(call), send = std::move(send)] {
+      std::string answer = call(entry->stop.get_token());
       {
         const std::lock_guard lock(mutex_);
-        entry->started = true;
+        entry->answered = true;  // before the client can know: it may end this process as soon as it does
       }
-      call(entry->stop.get_token());
+      send(std::move(answer));
       const std::lock_guard lock(mutex_);
       running_.erase(entry);
       Resize();
@@ -3253,27 +4292,28 @@ class RunningCalls {
 
   /// Tells the call with this id to stop, or every call when there is no id.
   void Stop(const std::optional<std::string>& id = std::nullopt) {
-    const std::lock_guard lock(mutex_);
-    for (Running& call : running_) {
-      if (call.stopping || (id && call.id != *id)) continue;
-      call.stopping = true;
-      // One that waits for its turn has nothing to stop yet, and must not begin.
-      if (!call.started || !stoppers_->Spawn([stop = call.stop]() mutable { stop.request_stop(); }).ok()) call.stop.request_stop();
+    std::vector<std::stop_source> told;
+    {
+      const std::lock_guard lock(mutex_);
+      for (Running& call : running_) {
+        if (call.stopping || (id && call.id != *id)) continue;
+        call.stopping = true;
+        told.push_back(call.stop);
+      }
+      Resize();
     }
-    Resize();
+    for (auto& call : told) call.request_stop();
   }
 
-  /// Waits until every call is over, but not longer than this. Returns how many are not.
+  /// Waits until every call is over, but not longer than this. Returns how many have no answer yet.
   size_t Wait(std::chrono::milliseconds longest) {
     std::unique_lock lock(mutex_);
     changed_.wait_for(lock, longest, [this] { return running_.empty(); });
-    return running_.size();
+    return static_cast<size_t>(std::count_if(running_.begin(), running_.end(), [](const Running& call) { return !call.answered; }));
   }
 
-  void Shutdown() {
-    (void)workers_->Shutdown();
-    (void)stoppers_->Shutdown();
-  }
+  /// Waits until the last answers are sent. For when no call is without one.
+  void Shutdown() { (void)workers_->Shutdown(); }
 
  private:
   static constexpr int kWorkers = 8, kMostReplaced = 64;
@@ -3281,7 +4321,7 @@ class RunningCalls {
   struct Running {
     std::string id;
     std::stop_source stop = {};
-    bool started = false, stopping = false;
+    bool stopping = false, answered = false;
   };
 
   void Resize() {
@@ -3292,7 +4332,7 @@ class RunningCalls {
   std::mutex mutex_;
   std::condition_variable changed_;
   std::list<Running> running_;
-  std::shared_ptr<arrow::internal::ThreadPool> workers_, stoppers_;
+  std::shared_ptr<arrow::internal::ThreadPool> workers_;
 };
 
 int g_stop_pipe[2] = {-1, -1};
@@ -3367,7 +4407,8 @@ the rows are served from sealed shared memory and over Arrow Flight.
 
   --flight-uri URI         Where Flight listens: grpc+tcp://host:port, or grpc+unix:///path for a Unix socket that
                            only this user can reach. Default grpc+tcp://127.0.0.1:0 (any free port).
-  --flight-advertise URI   The address clients should use, if it differs from where Flight listens.
+  --flight-advertise URI   The address clients should use, if it differs from where Flight listens:
+                           grpc+tcp://data.example:9000, for example.
   --private-tickets        Do not accept a handle id as a Flight ticket, and do not tell the model where
                            Flight is. Only clients that speak the io.github.josaum/arrow extension can
                            then fetch rows.
@@ -3388,6 +4429,14 @@ the rows are served from sealed shared memory and over Arrow Flight.
                            Give up on a handle of another server that sends nothing for so long. Default 60.
   --version, --help
 )";
+
+/// Whether a Flight client can go to this address. One without its scheme, such as data.example:9000, looks right as well.
+bool IsFlightAddress(const std::string& address) {
+  arrow::util::Uri uri;
+  if (!uri.Parse(address).ok()) return false;
+  if (uri.scheme() == "grpc+unix") return uri.path().starts_with('/');
+  return mcp::adbc::OneOf(uri.scheme(), {"grpc", "grpc+tcp", "grpc+tls"}) && !uri.host().empty() && uri.port() > 0;
+}
 
 Result<Config> ParseArguments(int argc, char** argv) {
   Config config;
@@ -3415,7 +4464,10 @@ Result<Config> ParseArguments(int argc, char** argv) {
       config.flight_uri = value;
     } else if (name == "--flight-advertise") {
       config.flight_advertise = value;
+      if (!IsFlightAddress(value)) return Status::Invalid(name, " needs an address with its scheme and port, such as grpc+tcp://data.example:9000");
     } else if (name == "--allow") {
+      // As a variable that is not set gives it. To go on without the entry could leave no list at all, and that allows everything.
+      if (*value == '\0') return Status::Invalid("--allow needs a source, and this one is empty");
       config.allow.emplace_back(value);
     } else if (name == "--allow-flight-host") {
       config.flight_hosts.emplace_back(value);
@@ -3464,6 +4516,21 @@ bool IsWildcard(const std::string& host) {
   in_addr v4{};
   in6_addr v6{};
   return (::inet_aton(host.c_str(), &v4) != 0 && v4.s_addr == INADDR_ANY) || (::inet_pton(AF_INET6, host.c_str(), &v6) == 1 && IN6_IS_ADDR_UNSPECIFIED(&v6));
+}
+
+/// Whether some of what was sent from this TCP port has not arrived yet. The kernel goes on with that when a connection is
+/// closed, but only until the other side says something.
+bool HasUnsent(int port) {
+  std::error_code failed;
+  for (std::filesystem::directory_iterator entry("/proc/self/fd", failed), end; !failed && entry != end; entry.increment(failed)) {
+    const int fd = std::atoi(entry->path().filename().c_str());
+    sockaddr_in6 own{};  // large enough for IPv4 too, which has the port in the same place
+    socklen_t size = sizeof(own);
+    int unsent = 0;
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&own), &size) != 0 || (own.sin6_family != AF_INET && own.sin6_family != AF_INET6)) continue;
+    if (ntohs(own.sin6_port) == port && ::ioctl(fd, TIOCOUTQ, &unsent) == 0 && unsent > 0) return true;
+  }
+  return false;
 }
 
 /// Flight where --flight-uri says it is.
@@ -3575,10 +4642,12 @@ int Run(const Config& config) {
     return 1;
   };
   if (const Status st = arrow::compute::Initialize(); !st.ok()) return fail("Arrow could not start", st);
-  // Reading object storage is waiting on many requests at once: give Arrow's I/O pool the threads for it.
+  // Arrow's own I/O threads read local files. But Arrow (27.0.0) also reads the CSV files of a store there, whatever threads
+  // it is given for that: one request at a time for each of up to 32 files. There are threads for eight such scans, so that
+  // a store that does not answer does not take all of them.
   const int cores = static_cast<int>(std::max(4U, std::thread::hardware_concurrency()));
   (void)arrow::SetCpuThreadPoolCapacity(cores);
-  (void)arrow::io::SetIOThreadPoolCapacity(std::max(64, cores * 4));
+  (void)arrow::io::SetIOThreadPoolCapacity(std::max(64, cores * 4) + 8 * 32);
   // Half of the descriptors are for handles in shared memory, the rest for drivers, files and connections.
   rlimit descriptors{};
   if (::getrlimit(RLIMIT_NOFILE, &descriptors) == 0 && descriptors.rlim_cur < descriptors.rlim_max) {
@@ -3589,6 +4658,7 @@ int Run(const Config& config) {
   const auto most = static_cast<int64_t>(std::clamp<rlim_t>(descriptors.rlim_cur / 2, 16, 1 << 20));
   auto store = std::make_shared<HandleStore>(std::chrono::seconds(config.lease_seconds), config.max_held_bytes, most);
   BudgetPool::Instance()->Limit(config.max_held_bytes + config.max_result_bytes, [store](int64_t size) { return store->MakeRoom(size); });
+  BudgetPool::Modest()->Limit(config.max_held_bytes + config.max_result_bytes / 8, nullptr);
   auto signer = std::make_shared<const TicketSigner>();
 
   auto flight = config.flight_uri.starts_with(kUnixScheme) ? StartUnixFlight(config, store, signer) : StartTcpFlight(config, store, signer);
@@ -3627,7 +4697,7 @@ int Run(const Config& config) {
 #endif
 
   Server server(config, store, signer, tcp_location, uds_location, claim_path);
-  Output output(out_fd, g_stop_pipe[0]);
+  Output output(out_fd, g_stop_pipe[0], STDIN_FILENO, std::chrono::seconds(config.drain_seconds));
   RunningCalls calls;
   if (const Status st = calls.Start(); !st.ok()) return fail("Could not start worker threads", st);
 
@@ -3639,17 +4709,18 @@ int Run(const Config& config) {
       return send({});
     }
     if (!Server::IsToolCall(*message)) return send(server.Dispatch(*message));
-    calls.Run(Server::IdOf(*message), [&server, message, send, named = server.Named(*message)](const std::stop_token& stop) {
+    const auto call = [&server, message, named = server.Named(*message)](const std::stop_token& stop) {
       std::string text = stop.stop_requested() ? std::string() : server.Dispatch(*message, stop, named);
       if (stop.stop_requested()) text.clear();  // who cancels a request does not wait for its answer
-      send(std::move(text));
-    });
+      return text;
+    };
+    calls.Run(Server::IdOf(*message), call, send);
   };
   LineReader reader(STDIN_FILENO, g_stop_pipe[0], size_t{64} << 20);
   std::string line;
   while (true) {
     const LineReader::Next next = reader.Read(&line);
-    if (next == LineReader::Next::kStopped || next == LineReader::Next::kEnd) break;
+    if (next == LineReader::Next::kStopped || next == LineReader::Next::kEnd || StopRequested()) break;  // a line may have been read before the signal came
     if (next == LineReader::Next::kTooLong) {
       output.Send(R"({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"The message is longer than 64 MiB"}})");
       continue;
@@ -3707,27 +4778,35 @@ int Run(const Config& config) {
   const int code = running > 0 && !signalled ? 1 : 0;
   calls.Shutdown();
   // Rows that clients are still reading get the rest of the time, too. Only then is Flight shut down: it would wait without
-  // end for a client that has stopped reading, and it sometimes closes a connection before the last rows have arrived.
-  const auto sending = [&] { return flight->service->sending() > 0 || (uds_flight && uds_flight->sending() > 0); };
+  // end for a client that has stopped reading, and it closes a connection when the last rows have been sent, which is
+  // before they have arrived.
+  const int port = flight->socket.empty() ? flight->service->port() : 0;
+  const auto sending = [&] { return flight->service->sending() > 0 || (uds_flight && uds_flight->sending() > 0) || HasUnsent(port); };
   if (sending()) {
     while (sending() && time_left()) std::this_thread::sleep_for(kLook);
-    std::this_thread::sleep_for(kLook);  // for the last rows to arrive: their stream ends when they are on their way
+    std::this_thread::sleep_for(kLook);  // for the end of the stream, which follows the last rows
     if (sending()) leave_now(code);
   }
   // Shutting Flight down takes milliseconds, except after a large table was sent: then gRPC can sleep for ten seconds over
-  // it, with nothing left to wait for.
-  const auto gone = std::async(std::launch::async, [&] {
-    (void)flight->service->Shutdown();
-    if (uds_flight) (void)uds_flight->Shutdown();
-    flight->service.reset();
-    uds_flight.reset();
-  });
+  // it, with nothing left to wait for. So a thread of its own does it, if there is one.
+  std::future<void> gone;
+  try {
+    gone = std::async(std::launch::async, [&] {
+      (void)flight->service->Shutdown();
+      if (uds_flight) (void)uds_flight->Shutdown();
+      flight->service.reset();
+      uds_flight.reset();
+    });
+  } catch (const std::system_error&) {
+    leave_now(code);
+  }
   if (gone.wait_for(std::chrono::milliseconds(500)) != std::future_status::ready) std::_Exit(code);
   store->Clear();
   // A scan that failed, or that was cut, may have left reads and decoding behind in Arrow's threads. On the ordinary way
   // out those would meet what they use while it is destroyed.
 #if defined(__SANITIZE_ADDRESS__)  // which looks for leaks on the ordinary way out
   if (mcp::adbc::ThreadsLeftWaiting() == 0) {
+    StoreThreads::WaitForIdle();
     static_cast<arrow::internal::ThreadPool*>(arrow::io::default_io_context().executor())->WaitForIdle();
     arrow::internal::GetCpuThreadPool()->WaitForIdle();
     arrow::fs::EnsureFinalized();
@@ -3738,6 +4817,25 @@ int Run(const Config& config) {
 }
 
 }  // namespace mcp::hyperplane
+
+#if defined(__linux__)
+/// Starts this program over in the same process, with a setting for the drivers that are written in Go.
+///
+/// The runtime of Go in such a driver can stand still for minutes: to collect garbage it waits for a thread that has left
+/// the driver, and the thread that would notice sleeps for a minute at a time. It does not sleep while it is to print a line
+/// now and then. The setting has that done every 24 days. Go reads it from the environment that the process began with, so
+/// to set it here is too late. Where this cannot be done, the server runs without it.
+void StartOverForGo(char** argv) {
+  const char* const given = std::getenv("GODEBUG");
+  const std::string settings = given == nullptr ? "" : given;
+  if (settings.find("schedtrace=") != std::string::npos) return;  // that is so after this, or somebody has set it
+  std::error_code none;
+  const std::filesystem::path program = std::filesystem::read_symlink("/proc/self/exe", none);
+  if (none || program.filename().string().starts_with("ld")) return;  // started by way of the loader, which wants other arguments
+  if (::setenv("GODEBUG", (settings + (settings.empty() ? "" : ",") + "schedtrace=2147483647").c_str(), 1) != 0) return;
+  ::execv(program.c_str(), argv);
+}
+#endif
 
 int main(int argc, char** argv) {
   using namespace mcp::hyperplane;
@@ -3753,10 +4851,17 @@ int main(int argc, char** argv) {
       return 0;
     }
   }
+#if defined(__linux__)
+  // After starting over the process is called what its file is called, and not the link that it was started by.
+  if (const std::string name = std::filesystem::path(argv[0]).filename().string(); !name.empty()) ::prctl(PR_SET_NAME, name.c_str());
+#endif
   const auto config = ParseArguments(argc, argv);
   if (!config.ok()) {
     std::fprintf(stderr, "arrow_mcp_server: %s\n\n%s", config.status().message().c_str(), std::string(kUsage).c_str());
     return 2;
   }
+#if defined(__linux__)
+  StartOverForGo(argv);
+#endif
   return Run(*config);
 }

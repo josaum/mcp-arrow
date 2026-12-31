@@ -55,6 +55,7 @@
 #include <optional>
 #include <random>
 #include <stop_token>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -389,6 +390,7 @@ enum class Layouts {
   kPostgres,  // its driver knows UUIDs and JSON as well, and has no unsigned 64-bit integer
   kDuckDb,    // reads Arrow's newer layouts itself, though not every way of nesting them
   kPortable,  // any Arrow library: no run ends, no list views, no narrow decimals. The rest stays as it is
+  kPickable,  // the same, for values that are picked out by their positions: no views and no dictionaries either
 };
 
 inline Layouts LayoutsFor(Dialect dialect) {
@@ -410,7 +412,22 @@ inline bool IsOpaqueBytes(const arrow::DataType& type) {
 }
 
 /// The layouts for values that are picked out by their positions. Arrow C++ 27.0.0 cannot do that with views.
-inline Layouts PickedLayouts(Layouts layouts) { return layouts == Layouts::kPortable ? Layouts::kPlain : layouts; }
+inline Layouts PickedLayouts(Layouts layouts) { return layouts == Layouts::kPortable ? Layouts::kPickable : layouts; }
+
+/// Whether two types are the same. Arrow (27.0.0) says so of any two dictionary types that both have an extension type
+/// somewhere in their values, whatever these values and the indices are. So this looks into dictionaries itself.
+inline bool SameType(const arrow::DataType& a, const arrow::DataType& b, bool check_metadata = false) {
+  if (!a.Equals(b, check_metadata)) return false;
+  if (a.id() == arrow::Type::DICTIONARY) {
+    const auto &x = static_cast<const arrow::DictionaryType&>(a), &y = static_cast<const arrow::DictionaryType&>(b);
+    return x.index_type()->id() == y.index_type()->id() && x.ordered() == y.ordered() && SameType(*x.value_type(), *y.value_type(), check_metadata);
+  }
+  if (a.id() == arrow::Type::EXTENSION) {
+    return SameType(*static_cast<const arrow::ExtensionType&>(a).storage_type(), *static_cast<const arrow::ExtensionType&>(b).storage_type(), check_metadata);
+  }
+  return std::equal(a.fields().begin(), a.fields().end(), b.fields().begin(), b.fields().end(),
+                    [&](const auto& x, const auto& y) { return SameType(*x->type(), *y->type(), check_metadata); });
+}
 
 /// Whether DuckDB reads a type for what it is. A dictionary or run ends inside another column's values it reads
 /// as their indices, for some of the types that have values, and does not say so. Before 2.0.1 it fails on others.
@@ -454,7 +471,9 @@ inline std::shared_ptr<arrow::DataType> NormalizedType(const std::shared_ptr<arr
       const auto& extension = static_cast<const arrow::ExtensionType&>(*type);
       const std::string name = extension.extension_name();
       const bool known = layouts == Layouts::kPostgres && (name == "arrow.uuid" || name == "arrow.json");
-      return portable || known ? type : NormalizedType(extension.storage_type(), layouts);
+      const auto storage = NormalizedType(extension.storage_type(), layouts);
+      if (!portable && !known && layouts != Layouts::kPickable) return storage;
+      return SameType(*storage, *extension.storage_type(), true) ? type : extension.Deserialize(storage, extension.Serialize()).ValueOr(storage);
     }
     case Type::LIST: return arrow::list(child(0, layouts));
     case Type::LIST_VIEW: return arrow::list(child(0, picked));
@@ -466,10 +485,14 @@ inline std::shared_ptr<arrow::DataType> NormalizedType(const std::shared_ptr<arr
       return std::make_shared<arrow::MapType>(map.key_field()->WithType(NormalizedType(map.key_type(), layouts)),
                                               map.item_field()->WithType(NormalizedType(map.item_type(), layouts)), map.keys_sorted());
     }
-    case Type::STRUCT: {
+    case Type::STRUCT:
+    case Type::SPARSE_UNION:
+    case Type::DENSE_UNION: {
       arrow::FieldVector fields;
       for (int i = 0; i < type->num_fields(); ++i) fields.push_back(child(i, layouts));
-      return arrow::struct_(std::move(fields));
+      if (type->id() == Type::STRUCT) return arrow::struct_(std::move(fields));
+      const auto& codes = static_cast<const arrow::UnionType&>(*type).type_codes();
+      return type->id() == Type::SPARSE_UNION ? arrow::sparse_union(std::move(fields), codes) : arrow::dense_union(std::move(fields), codes);
     }
     default: return type;
   }
@@ -561,7 +584,7 @@ inline arrow::Result<std::shared_ptr<arrow::Array>> Normalize(const std::shared_
                                                               Layouts layouts = Layouts::kPlain) {
   using arrow::Type;
   const auto target = NormalizedType(array->type(), layouts);
-  if (target->Equals(*array->type(), /*check_metadata=*/true)) return array;
+  if (SameType(*target, *array->type(), /*check_metadata=*/true)) return array;
   if (layouts == Layouts::kDuckDb) layouts = Layouts::kPlain;  // a column it cannot read is rewritten all the way
   const Layouts pick = PickedLayouts(layouts);
   arrow::compute::ExecContext context(pool);
@@ -607,7 +630,10 @@ inline arrow::Result<std::shared_ptr<arrow::Array>> Normalize(const std::shared_
     }
     case Type::EXTENSION: {
       const auto storage = static_cast<const arrow::ExtensionArray&>(*array).storage();
-      if (OpaqueName(*array->type()) != "citext") return Normalize(storage, pool, layouts);
+      if (OpaqueName(*array->type()) != "citext") {
+        ARROW_ASSIGN_OR_RAISE(const auto values, Normalize(storage, pool, layouts));
+        return target->id() == Type::EXTENSION ? arrow::ExtensionType::WrapArray(target, values) : values;
+      }
       ARROW_ASSIGN_OR_RAISE(const auto text, arrow::compute::Cast(arrow::Datum(storage), arrow::utf8(), arrow::compute::CastOptions::Safe(), &context));
       return text.make_array();
     }
@@ -620,7 +646,7 @@ inline arrow::Result<std::shared_ptr<arrow::Array>> Normalize(const std::shared_
       data->type = array->type_id() == Type::LIST_VIEW ? arrow::list_view(item) : arrow::large_list_view(item);
       return SafeListViewToList(*arrow::MakeArray(data), pool);
     }
-    default: {  // a list, map or struct: the same buffers around normalized children
+    default: {  // a list, map, struct or union: the same buffers around normalized children
       auto data = array->data()->Copy();
       for (auto& child : data->child_data) {
         ARROW_ASSIGN_OR_RAISE(const auto normalized, Normalize(arrow::MakeArray(child), pool, layouts));
@@ -720,7 +746,7 @@ inline std::shared_ptr<arrow::DataType> TypeForPostgres(const std::shared_ptr<ar
     const auto item = TypeForPostgres(from->field(0)->type(), name.substr(1), modifier, *to.field(0)->type());
     return item == nullptr ? nullptr : item->Equals(*from->field(0)->type()) ? from : arrow::list(item);
   }
-  if (name.starts_with("unnamed<") || name.empty()) return from;  // PostgreSQL checks what it gets
+  if (name.starts_with("unnamed<")) return from;  // PostgreSQL checks what it gets
   // An enum is read as text, and a domain as the type that it is made of.
   if (name != "money" && to.id() != Type::EXTENSION && !IsPlainBinary(to)) {
     return IsPlainText(to) ? TypeForPostgres(from, "text", -1, to) : from->Equals(to) ? from : converted();
@@ -729,28 +755,56 @@ inline std::shared_ptr<arrow::DataType> TypeForPostgres(const std::shared_ptr<ar
   return IsPlainBinary(*from) ? from : nullptr;
 }
 
+/// The same for DuckDB and MySQL. These convert by themselves, by value and without a word: 30.5 becomes 30, and a time the
+/// day that it is on.
+inline std::shared_ptr<arrow::DataType> TypeForOthers(const std::shared_ptr<arrow::DataType>& from, const std::shared_ptr<arrow::DataType>& to) {
+  using arrow::Type;
+  const auto plain = [](const arrow::DataType& each) {
+    return IsNumber(each) || IsPlainText(each) || arrow::is_date(each.id()) || arrow::is_time(each.id()) || each.id() == Type::BOOL || each.id() == Type::TIMESTAMP;
+  };
+  const auto given = NormalizedType(from), wanted = NormalizedType(to);
+  if (arrow::is_list_like(given->id()) && arrow::is_list_like(wanted->id()) && given->id() != Type::MAP && wanted->id() != Type::MAP) {
+    const auto of = given->field(0)->type(), item = TypeForOthers(of, wanted->field(0)->type());
+    return item == nullptr ? nullptr : item->Equals(*of) ? from : arrow::list(item);
+  }
+  if ((given->id() == Type::STRUCT && wanted->id() == Type::STRUCT) || (given->id() == Type::MAP && wanted->id() == Type::MAP)) {
+    // DuckDB puts fields where their names are, whatever the case of the letters. One that the column does not have it
+    // leaves out without a word. The key and the value of a map go by their places.
+    const bool map = given->id() == Type::MAP;
+    arrow::FieldVector fields = map ? given->field(0)->type()->fields() : given->fields();
+    const arrow::FieldVector& places = map ? wanted->field(0)->type()->fields() : wanted->fields();
+    bool same = true;
+    std::set<std::ptrdiff_t> taken;  // two fields whose names differ in case only would go to one place
+    for (size_t i = 0; i < fields.size(); ++i) {
+      const auto place = map ? places.begin() + static_cast<std::ptrdiff_t>(i)
+                             : std::find_if(places.begin(), places.end(), [&](const auto& each) { return arrow::internal::AsciiEqualsCaseInsensitive(each->name(), fields[i]->name()); });
+      const auto type = place == places.end() || !taken.insert(place - places.begin()).second ? nullptr : TypeForOthers(fields[i]->type(), (*place)->type());
+      if (type == nullptr) return nullptr;
+      if (type->Equals(*fields[i]->type())) continue;
+      fields[i] = fields[i]->WithType(type);
+      same = false;
+    }
+    if (same) return from;
+    if (!map) return arrow::struct_(std::move(fields));
+    return std::make_shared<arrow::MapType>(fields[0], fields[1], static_cast<const arrow::MapType&>(*given).keys_sorted());
+  }
+  const bool flag = given->id() == Type::BOOL && arrow::is_integer(wanted->id());  // MySQL has no other type for it
+  if (!plain(*given) || !plain(*wanted) || IsPlainText(*wanted) || flag || given->Equals(*wanted)) return from;
+  if (!Convertible(*given, *wanted)) return nullptr;
+  if (given->id() != Type::TIMESTAMP || wanted->id() != Type::TIMESTAMP) return wanted;
+  // Whether the column has a time zone is for the database to deal with, as it does with an INSERT.
+  return arrow::timestamp(static_cast<const arrow::TimestampType&>(*wanted).unit(), static_cast<const arrow::TimestampType&>(*given).timezone());
+}
+
 /// The same for a column of any table, once the driver has said what is in it.
 inline arrow::Result<std::shared_ptr<arrow::DataType>> TypeForColumn(const std::shared_ptr<arrow::DataType>& from, const arrow::Field& column, Dialect dialect) {
-  using arrow::Type;
   std::shared_ptr<arrow::DataType> type = from;
   std::string name = column.type()->ToString();
   if (dialect == Dialect::kPostgres) {
     name = FieldMetadata(column, "POSTGRESQL:type");
     type = TypeForPostgres(from, name, ModifierOf(column), *column.type());
   } else if (dialect != Dialect::kOther) {
-    // These convert by themselves, by value and without a word: 30.5 becomes 30, and a time the day that it is on.
-    const auto plain = [](const arrow::DataType& each) {
-      return IsNumber(each) || IsPlainText(each) || arrow::is_date(each.id()) || arrow::is_time(each.id()) || each.id() == Type::BOOL || each.id() == Type::TIMESTAMP;
-    };
-    const auto to = NormalizedType(column.type());
-    const bool flag = from->id() == Type::BOOL && arrow::is_integer(to->id());  // MySQL has no other type for it
-    if (plain(*from) && plain(*to) && !IsPlainText(*to) && !flag) {
-      type = !Convertible(*from, *to) ? nullptr : to;
-      // Whether the column has a time zone is for the database to deal with, as it does with an INSERT.
-      if (from->id() == Type::TIMESTAMP && to->id() == Type::TIMESTAMP) {
-        type = arrow::timestamp(static_cast<const arrow::TimestampType&>(*to).unit(), static_cast<const arrow::TimestampType&>(*from).timezone());
-      }
-    }
+    type = TypeForOthers(from, column.type());
   }
   if (type == nullptr) {
     return arrow::Status::Invalid("Column '", column.name(), "' of the table is ", name, ", and the rows have ", from->ToString(),
@@ -771,14 +825,14 @@ inline int DigitsOfSeconds(const arrow::Field& column, Dialect dialect) {
 inline arrow::Status CheckDigits(const arrow::Array& array, int digits) {
   using arrow::Type;
   if (digits < 0 || (array.type_id() != Type::TIMESTAMP && !arrow::is_time(array.type_id()))) return arrow::Status::OK();
-  const auto unit = array.type_id() == Type::TIMESTAMP ? static_cast<const arrow::TimestampType&>(*array.type()).unit() : static_cast<const arrow::TimeType&>(*array.type()).unit();
+  const arrow::DataType& type = *array.type();
+  const auto unit = type.id() == Type::TIMESTAMP ? static_cast<const arrow::TimestampType&>(type).unit() : static_cast<const arrow::TimeType&>(type).unit();
   int64_t step = 1;
   for (int more = 3 * static_cast<int>(unit) - digits; more > 0; --more) step *= 10;
   if (step == 1) return arrow::Status::OK();
+  const bool wide = type.id() != Type::TIME32;  // 64 bits, and not 32
   for (int64_t i = 0; i < array.length(); ++i) {
-    if (array.IsNull(i)) continue;
-    const int64_t value = array.type_id() == Type::TIME32 ? array.data()->GetValues<int32_t>(1)[i] : array.data()->GetValues<int64_t>(1)[i];
-    if (value % step == 0) continue;
+    if (array.IsNull(i) || (wide ? array.data()->GetValues<int64_t>(1)[i] : array.data()->GetValues<int32_t>(1)[i]) % step == 0) continue;
     ARROW_ASSIGN_OR_RAISE(const auto shown, array.GetScalar(i));
     return arrow::Status::Invalid(shown->ToString(), " has more than ", digits, " digits after the second");
   }
@@ -794,7 +848,8 @@ inline arrow::Result<std::shared_ptr<arrow::Array>> UuidsOf(const arrow::Array& 
       bytes.UnsafeAppendNull();
       continue;
     }
-    const std::string_view text = array.type_id() == arrow::Type::STRING ? static_cast<const arrow::StringArray&>(array).GetView(i) : static_cast<const arrow::LargeStringArray&>(array).GetView(i);
+    const bool large = array.type_id() == arrow::Type::LARGE_STRING;
+    const std::string_view text = large ? static_cast<const arrow::LargeStringArray&>(array).GetView(i) : static_cast<const arrow::StringArray&>(array).GetView(i);
     std::string hex;
     for (size_t k = 0; k < text.size(); ++k) {
       if (text.size() == 36 && (k == 8 || k == 13 || k == 18 || k == 23) && text[k] == '-') continue;
@@ -809,19 +864,53 @@ inline arrow::Result<std::shared_ptr<arrow::Array>> UuidsOf(const arrow::Array& 
 }
 
 /// `array` as `type`, which MakePlan or TypeForColumn chose for it. Fails when a value would not be the same.
-inline arrow::Result<std::shared_ptr<arrow::Array>> ConvertTo(const std::shared_ptr<arrow::Array>& array, const std::shared_ptr<arrow::DataType>& type, arrow::MemoryPool* pool) {
+inline arrow::Result<std::shared_ptr<arrow::Array>> ConvertTo(const std::shared_ptr<arrow::Array>& given, const std::shared_ptr<arrow::DataType>& type,
+                                                              arrow::MemoryPool* pool) {
   using arrow::Type;
-  if (array->type()->Equals(*type)) return array;
-  if (array->null_count() == array->length()) return arrow::MakeArrayOfNull(type, array->length(), pool);
-  if (type->id() == Type::EXTENSION && IsPlainText(*array->type()) && static_cast<const arrow::ExtensionType&>(*type).extension_name() == "arrow.uuid") return UuidsOf(*array, pool);
-  if (type->id() == Type::EXTENSION) return arrow::ExtensionType::WrapArray(type, array);
+  if (SameType(*given->type(), *type)) return given;
+  if (given->null_count() == given->length()) return arrow::MakeArrayOfNull(type, given->length(), pool);
+  ARROW_ASSIGN_OR_RAISE(const auto array, Normalize(given, pool));  // DuckDB gets some layouts as they are, and no cast knows all of them
+  if (type->id() == Type::EXTENSION) {
+    const bool uuids = IsPlainText(*array->type()) && static_cast<const arrow::ExtensionType&>(*type).extension_name() == "arrow.uuid";
+    return uuids ? UuidsOf(*array, pool) : arrow::ExtensionType::WrapArray(type, array);
+  }
   arrow::compute::ExecContext context(pool);
-  const auto cast = [&](const arrow::Datum& values, const std::shared_ptr<arrow::DataType>& to) { return arrow::compute::Cast(values, to, arrow::compute::CastOptions::Safe(), &context); };
+  const auto cast = [&](const arrow::Datum& values, const std::shared_ptr<arrow::DataType>& to) {
+    return arrow::compute::Cast(values, to, arrow::compute::CastOptions::Safe(), &context);
+  };
+  // A copy has the items of these rows only: the array may be a slice of one that goes on, and a list that is null may
+  // have items all the same, which nobody is to judge.
+  const auto own_rows = [&]() -> arrow::Result<std::shared_ptr<arrow::Array>> {
+    if (array->null_count() == 0) return arrow::Concatenate({array}, pool);
+    arrow::Int64Builder all(pool);
+    ARROW_RETURN_NOT_OK(all.Reserve(array->length()));
+    for (int64_t i = 0; i < array->length(); ++i) all.UnsafeAppend(i);
+    ARROW_ASSIGN_OR_RAISE(const auto rows, all.Finish());
+    ARROW_ASSIGN_OR_RAISE(const auto taken, arrow::compute::Take(arrow::Datum(array), arrow::Datum(rows), arrow::compute::TakeOptions::NoBoundsCheck(), &context));
+    return taken.make_array();
+  };
   if (type->id() == Type::LIST && arrow::is_list_like(array->type_id())) {  // item by item, by the same rules
-    ARROW_ASSIGN_OR_RAISE(const auto list, cast(array, arrow::list(array->type()->field(0)->type())));
+    ARROW_ASSIGN_OR_RAISE(const auto own, own_rows());
+    ARROW_ASSIGN_OR_RAISE(const auto list, cast(own, arrow::list(array->type()->field(0)->type())));
     auto data = list.array()->Copy();
     ARROW_ASSIGN_OR_RAISE(const auto items, ConvertTo(arrow::MakeArray(data->child_data[0]), type->field(0)->type(), pool));
     data->child_data[0] = items->data();
+    data->type = type;
+    return arrow::MakeArray(std::move(data));
+  }
+  if ((type->id() == Type::STRUCT || type->id() == Type::MAP) && array->type_id() == type->id()) {  // field by field, in the same way
+    ARROW_ASSIGN_OR_RAISE(const auto own, own_rows());
+    auto data = own->data()->Copy();
+    for (int i = 0; i < own->num_fields(); ++i) {
+      const auto& wanted = type->field(i)->type();
+      if (SameType(*own->type()->field(i)->type(), *wanted)) continue;  // and a union takes no nulls from outside
+      std::shared_ptr<arrow::Array> part = arrow::MakeArray(data->child_data[static_cast<size_t>(i)]);
+      // What is in the fields of a struct that is null does not count.
+      if (type->id() == Type::STRUCT) ARROW_ASSIGN_OR_RAISE(part, static_cast<const arrow::StructArray&>(*own).GetFlattenedField(i, pool));
+      ARROW_ASSIGN_OR_RAISE(const auto converted, ConvertTo(part, wanted, pool));
+      if (converted->length() != own->length() && type->id() == Type::STRUCT) return arrow::Status::Invalid("A struct lost its rows while its fields were converted");
+      data->child_data[static_cast<size_t>(i)] = converted->data();
+    }
     data->type = type;
     return arrow::MakeArray(std::move(data));
   }
@@ -831,7 +920,9 @@ inline arrow::Result<std::shared_ptr<arrow::Array>> ConvertTo(const std::shared_
   const bool by_digits = arrow::is_decimal(array->type_id()) ? arrow::is_floating(type->id()) : IsNumber(*array->type()) && arrow::is_decimal(type->id());
   if (by_digits) ARROW_ASSIGN_OR_RAISE(values, cast(values, arrow::utf8()));
   if (IsPlainText(*values.type()) && arrow::is_time(type->id())) {  // Arrow reads a time only as a part of a timestamp
-    ARROW_ASSIGN_OR_RAISE(values, arrow::compute::CallFunction("binary_join_element_wise", {arrow::Datum(arrow::MakeScalar("1970-01-01")), values, arrow::Datum(arrow::MakeScalar(" "))}, &context));
+    ARROW_ASSIGN_OR_RAISE(values, cast(values, arrow::utf8()));     // which is what the texts are that it is joined with
+    const arrow::Datum first_day(arrow::MakeScalar("1970-01-01")), blank(arrow::MakeScalar(" "));
+    ARROW_ASSIGN_OR_RAISE(values, arrow::compute::CallFunction("binary_join_element_wise", {first_day, values, blank}, &context));
     ARROW_ASSIGN_OR_RAISE(values, cast(values, arrow::timestamp(static_cast<const arrow::TimeType&>(*type).unit())));
   }
   ARROW_ASSIGN_OR_RAISE(const auto made, cast(values, type));
@@ -846,7 +937,7 @@ inline arrow::Result<std::shared_ptr<arrow::Array>> ConvertTo(const std::shared_
   if ((type->id() == Type::BOOL && arrow::is_integer(array->type_id())) || (type->id() == Type::DATE32 && array->type_id() == Type::TIMESTAMP)) {
     ARROW_ASSIGN_OR_RAISE(const auto back, cast(converted, array->type()));
     const auto again = back.make_array();
-    for (int64_t i = 0; i < array->length(); ++i) {
+    for (int64_t i = array->Equals(*again) ? array->length() : 0; i < array->length(); ++i) {
       if (array->RangeEquals(i, i + 1, i, *again)) continue;
       ARROW_ASSIGN_OR_RAISE(const auto shown, array->GetScalar(i));
       return arrow::Status::Invalid(shown->ToString(), type->id() == Type::BOOL ? " is neither 0 nor 1" : " has a time of day");
@@ -1029,7 +1120,7 @@ class IngestStreamAdapter final : public arrow::RecordBatchReader {
     bool fitted = false;   // to a table that is there
     bool partial = false;  // the table has columns that the rows do not fill, and its driver goes by position
     arrow::MemoryPool* pool = arrow::default_memory_pool();
-    std::string remark;  // for the caller: what became of a column that is not what it was
+    std::vector<std::string> remarks;  // for the caller, column by column: what became of one that is not what it was
   };
 
   /// `validate` for a source outside this process.
@@ -1065,10 +1156,11 @@ class IngestStreamAdapter final : public arrow::RecordBatchReader {
       plan.empty.push_back(field->type()->id() == arrow::Type::NA);
       plan.digits.push_back(-1);
       auto type = detail::NumericType(*field, dialect);
-      plan.remark += detail::RemarkOn(*field, type != nullptr, dialect);
+      plan.remarks.push_back(detail::RemarkOn(*field, type != nullptr, dialect));
       if (type == nullptr) type = plan.types.back();
       if (dialect == Dialect::kSqlite && (arrow::is_decimal(type->id()) || arrow::is_time(type->id()))) type = arrow::utf8();
-      if (type->id() == arrow::Type::NA) type = arrow::utf8();  // a column without a type of its own would never take a value in DuckDB
+      // A column of nothing but nulls: DuckDB would make one that never takes a value. In SQLite it has no type, and takes every value as it is.
+      if (type->id() == arrow::Type::NA && dialect != Dialect::kSqlite) type = arrow::utf8();
       fields.push_back(field->WithType(std::move(type)));
     }
     for (size_t r = 0; r < renamed.size(); ++r) {
@@ -1092,10 +1184,11 @@ class IngestStreamAdapter final : public arrow::RecordBatchReader {
     fitted.types.clear();
     fitted.empty.clear();
     fitted.digits.clear();
-    fitted.remark.clear();  // it was about a new table
+    fitted.remarks.clear();
     arrow::FieldVector fields;
     std::vector<bool> placed(plan->columns.size(), false);
     for (const auto& column : table.fields()) {
+      const std::string postgres = detail::FieldMetadata(*column, "POSTGRESQL:type");
       const bool generated = detail::FieldMetadata(*column, kGenerated) == "true";
       size_t at = 0;
       while (at < placed.size() && (placed[at] || !same(plan->schema->field(static_cast<int>(at))->name(), column->name()))) ++at;
@@ -1113,22 +1206,26 @@ class IngestStreamAdapter final : public arrow::RecordBatchReader {
       std::shared_ptr<arrow::DataType> type;
       if (plan->empty[at]) {
         // Nulls fit everywhere, in a type that the driver can write there. It reads a numeric as text, and cannot write one from text.
-        const std::string postgres = detail::FieldMetadata(*column, "POSTGRESQL:type");
         const auto number = arrow::decimal128(38, 0);
         type = postgres == "numeric" ? number : postgres == "_numeric" ? arrow::list(number) : NormalizedType(column->type(), plan->layouts);
       } else {
         // What was text before it was made a decimal is text again for a text column.
         ARROW_ASSIGN_OR_RAISE(type, detail::TypeForColumn(detail::IsPlainText(*column->type()) ? plan->types[at] : field->type(), *column, dialect));
       }
-      if (dialect == Dialect::kPostgres && detail::FieldMetadata(*column, "POSTGRESQL:type") == "timestamptz" && type->id() == arrow::Type::TIMESTAMP &&
-          static_cast<const arrow::TimestampType&>(*type).timezone().empty()) {
-        fitted.remark += " Column " + column->name() + " has a time zone in the table and none in the rows: its times were taken as UTC.";
+      // The remarks are about a new table. Money and the bytes of other types are the same in any.
+      const bool still_true = detail::FieldMetadata(*field, "POSTGRESQL:type") == "money" || detail::IsPlainBinary(*column->type());
+      std::string remark = still_true ? plan->remarks[at] : std::string();
+      const arrow::DataType& given = *plan->types[at];
+      const bool zoned = given.id() == arrow::Type::TIMESTAMP && !static_cast<const arrow::TimestampType&>(given).timezone().empty();
+      if (postgres == "timestamptz" && !zoned && (arrow::is_date(given.id()) || given.id() == arrow::Type::TIMESTAMP)) {
+        remark += " Column " + column->name() + " has a time zone in the table and none in the rows: its times were taken as UTC.";
       }
       fields.push_back(field->WithType(std::move(type)));
       fitted.columns.push_back(plan->columns[at]);
       fitted.types.push_back(plan->types[at]);
       fitted.empty.push_back(plan->empty[at]);
       fitted.digits.push_back(detail::DigitsOfSeconds(*column, dialect));
+      fitted.remarks.push_back(std::move(remark));
     }
     for (size_t at = 0; at < placed.size(); ++at) {
       if (placed[at]) continue;
@@ -1169,7 +1266,7 @@ class IngestStreamAdapter final : public arrow::RecordBatchReader {
       const int index = plan_.columns[at];
       if (index >= batch.num_columns()) return arrow::Status::Invalid("The source changed its columns between batches");
       ARROW_ASSIGN_OR_RAISE(auto array, Normalize(batch.column(index), plan_.pool, plan_.layouts));
-      if (!array->type()->Equals(*plan_.types[at])) return arrow::Status::Invalid("The source changed its columns between batches");
+      if (!SameType(*array->type(), *plan_.types[at])) return arrow::Status::Invalid("The source changed its columns between batches");
       const auto& field = plan_.schema->field(static_cast<int>(at));
       auto converted = detail::ConvertTo(array, field->type(), plan_.pool);
       if (converted.ok()) {
@@ -1212,7 +1309,7 @@ class ArrowArrayStreamGuard {
 inline arrow::Status BindAndExecute(Connection& connection, std::shared_ptr<arrow::RecordBatchReader> reader, const IngestOptions& options, const char* mode,
                                     int64_t* rows_affected) {
   ARROW_ASSIGN_OR_RAISE(const auto statement, Statement::Make(connection));
-  const std::stop_callback on_stop(options.stop, [&statement] { statement->Cancel(); });
+  const Interrupter on_stop(options.stop, [&statement] { statement->Cancel(); });
   ARROW_RETURN_NOT_OK(statement->SetOption(ADBC_INGEST_OPTION_TARGET_TABLE, options.table));
   ARROW_RETURN_NOT_OK(statement->SetOption(ADBC_INGEST_OPTION_MODE, mode));
   if (options.db_schema) ARROW_RETURN_NOT_OK(statement->SetOption(ADBC_INGEST_OPTION_TARGET_DB_SCHEMA, *options.db_schema));
@@ -1233,7 +1330,7 @@ inline arrow::Status BindAndExecute(Connection& connection, std::shared_ptr<arro
 /// Runs a statement that returns nothing.
 inline arrow::Status Execute(Connection& connection, const std::string& sql, const std::stop_token& stop = {}, int64_t* rows_affected = nullptr) {
   ARROW_ASSIGN_OR_RAISE(const auto statement, Statement::Make(connection));
-  const std::stop_callback on_stop(stop, [&statement] { statement->Cancel(); });
+  const Interrupter on_stop(stop, [&statement] { statement->Cancel(); });
   ARROW_RETURN_NOT_OK(statement->SetQuery(sql));
   if (stop.stop_requested()) return arrow::Status::Cancelled("The call was cancelled");
   Problem problem;
@@ -1297,8 +1394,8 @@ inline std::shared_ptr<arrow::Schema> TableThatIsThere(Connection& connection, c
     const bool duckdb = dialect == Dialect::kDuckDb;
     const auto within = [&](const std::optional<std::string>& given, const char* current) { return given ? QuotedText(*given, dialect) : std::string(current); };
     const std::string found = connection.TextOf(
-        (duckdb ? "select string_agg(column_name, chr(31)) from information_schema.columns where is_generated = 'ALWAYS' and table_catalog = " + within(options.catalog, "current_database()") +
-                      " and table_schema = " + within(options.db_schema, "current_schema()") + " and lower(table_name) = lower("
+        (duckdb ? "select string_agg(column_name, chr(31)) from information_schema.columns where is_generated = 'ALWAYS' and table_catalog = " +
+                      within(options.catalog, "current_database()") + " and table_schema = " + within(options.db_schema, "current_schema()") + " and lower(table_name) = lower("
                 : "select cast(group_concat(column_name separator '\x1f') as char) from information_schema.columns where generation_expression <> '' and table_schema = " +
                       within(options.catalog, "database()") + " and table_name = (") + QuotedText(options.table, dialect) + ")");
     for (const std::string& name : parts(found, '\x1f')) more[name] = {{kGenerated, "true"}};
@@ -1333,12 +1430,14 @@ class MySqlTables {
   [[nodiscard]] const std::string& name() const { return name_; }
   [[nodiscard]] std::string old() const { return name_ + "_old"; }
 
+  /// Learns which connection this is, to be able to end it.
+  void Learn() { id_ = connection_->TextOf("select cast(connection_id() as char)"); }
+
   /// Whether this user may put one table in the place of another. Asks MySQL to rename one that is not there: it
-  /// looks at the rights first. And learns which connection this is, to be able to end it.
+  /// looks at the rights first.
   arrow::Status Prepare() {
-    id_ = connection_->TextOf("select cast(connection_id() as char)");
     const arrow::Status asked = Execute(*connection_, "RENAME TABLE " + Quoted(name_) + " TO " + Quoted(old()));
-    if (asked.message().find("denied") == std::string::npos) return arrow::Status::OK();
+    if (asked.message().find("SQLSTATE 42000") == std::string::npos) return arrow::Status::OK();  // it says 42S02: there is no such table
     return arrow::Status::Invalid("To replace a table this server loads the rows beside it first, which takes the rights CREATE, INSERT, ALTER and DROP for the whole database (",
                                   asked.message(), "). Nothing was changed. Without them, DELETE the rows and append");
   }
@@ -1353,8 +1452,7 @@ class MySqlTables {
     if (!renamed.ok() || options_.stop.stop_requested()) {
       // MySQL may have done it all the same. While it waits for others to finish with the table, it does not notice that
       // nobody waits for the answer.
-      const std::string there = Working() ? connection_->TextOf("select cast(count(*) as char) from information_schema.tables where table_schema = " + Within() +
-                                                                " and table_name = " + QuotedText(old(), Dialect::kMySql)) : std::string();
+      const std::string there = Tables(old());
       *known = !there.empty();
       if (there != "1") return renamed.ok() ? arrow::Status::IOError("The connection was lost") : renamed;
       if (options_.stop.stop_requested()) {
@@ -1369,18 +1467,33 @@ class MySqlTables {
     return arrow::Status::OK();
   }
 
+  /// Whether a statement that was to make a table has done so although it failed: there is one, and it has no rows. To
+  /// ask for the rows of a table that somebody else is just making would mean to wait for that. Nothing if there is one
+  /// and this user may not see its rows.
+  std::optional<bool> HasMade(const std::string& table) {
+    if (Tables(table) != "1") return false;
+    const std::string rows = connection_->TextOf("select cast(count(*) as char) from (select 1 from " + Quoted(table) + " limit 1) r");
+    return rows.empty() ? std::nullopt : std::optional(rows == "0");
+  }
+
   /// False if the table could not be removed.
   bool Drop(const std::string& table) { return Working() && Execute(*connection_, "DROP TABLE IF EXISTS " + Quoted(table)).ok(); }
 
   /// The engine of the table that is written to, if it has no transactions. Empty for any other.
   std::string EngineWithoutTransactions() {
-    return connection_->TextOf("select t.engine from information_schema.tables t join information_schema.engines e on e.engine = t.engine where e.transactions <> 'YES' and t.table_schema = " +
-                               Within() + " and t.table_name = " + QuotedText(options_.table, Dialect::kMySql));
+    return connection_->TextOf("select t.engine from information_schema.tables t join information_schema.engines e on e.engine = t.engine where e.transactions <> 'YES' and "
+                               "t.table_schema = " + Within() + " and t.table_name = " + QuotedText(options_.table, Dialect::kMySql));
   }
 
  private:
   [[nodiscard]] std::string Quoted(const std::string& name) const { return QualifiedName(options_, name, Dialect::kMySql); }
   [[nodiscard]] std::string Within() const { return options_.catalog ? QuotedText(*options_.catalog, Dialect::kMySql) : "database()"; }
+
+  /// How many tables have that name: "0" or "1". Empty if it cannot be told.
+  std::string Tables(const std::string& name) {
+    return Working() ? connection_->TextOf("select cast(count(*) as char) from information_schema.tables where table_schema = " + Within() + " and table_name = " +
+                                           QuotedText(name, Dialect::kMySql)) : std::string();
+  }
 
   arrow::Status PutBack() {
     const std::string here = Quoted(options_.table);
@@ -1437,38 +1550,39 @@ inline arrow::Result<IngestOutcome> IngestStream(const Target& target, std::shar
   if (options.table.empty()) return arrow::Status::Invalid("'table' is required");
 
   ARROW_ASSIGN_OR_RAISE(const auto database, Database::Open(target, options.stop));
-  std::vector<std::unique_ptr<Connection>> connections;
-  ARROW_ASSIGN_OR_RAISE(auto first, Connection::Open(database));
-  connections.push_back(std::move(first));
-  Connection& main = *connections[0];
+  // What has to be asked first is asked on a connection of its own, which is closed again before the load gets one.
+  // PostgreSQL's driver 1.12 begins no transaction on a connection that has answered a question, and does not say so. Every
+  // statement of the load would then stay, whatever became of the rest, and a table that was to be replaced would be gone.
+  ARROW_ASSIGN_OR_RAISE(auto asking, Connection::Open(database));
 
   IngestOutcome outcome;
-  outcome.vendor = main.VendorName();
-  const Dialect dialect = main.dialect();
+  outcome.vendor = asking->VendorName();
+  const Dialect dialect = asking->dialect();
   ARROW_ASSIGN_OR_RAISE(auto plan, IngestStreamAdapter::MakePlan(*source->schema(), options, dialect, validate, pool));
 
   // What is there already decides how the rows have to look. SQLite is left alone: its columns take any
   // value, its driver goes by name, and what it says about types is a guess from the first rows.
   IngestOptions writing = options;
-  const auto existing = TableThatIsThere(main, options, &writing.db_schema);
+  const auto existing = TableThatIsThere(*asking, options, &writing.db_schema);
+  asking.reset();
+  std::vector<std::unique_ptr<Connection>> connections;
+  ARROW_ASSIGN_OR_RAISE(auto first, Connection::Open(database));
+  connections.push_back(std::move(first));
+  Connection& main = *connections[0];
   const bool adds = options.mode == "append" || (options.mode == "create_append" && existing != nullptr);
   if (adds && existing != nullptr && dialect != Dialect::kSqlite) ARROW_RETURN_NOT_OK(IngestStreamAdapter::FitInto(*existing, dialect, &plan));
   outcome.schema = plan.schema;
-  outcome.remark = plan.remark;
-  if (dialect == Dialect::kPostgres && !options.db_schema && writing.db_schema && *writing.db_schema != "public") outcome.remark += " The table is in the schema " + *writing.db_schema + ".";
+  for (const std::string& remark : plan.remarks) outcome.remark += remark;
+  if (dialect == Dialect::kPostgres && !options.db_schema && writing.db_schema && *writing.db_schema != "public") {
+    outcome.remark += " The table is in the schema " + *writing.db_schema + ".";
+  }
 
   outcome.connections = std::clamp(options.parallel_connections, 1, 16);
   const auto one_connection = [&](const char* why) {
     if (outcome.connections > 1) outcome.remark += std::string(" One connection was used, because ") + why;
     outcome.connections = 1;
   };
-  if (dialect == Dialect::kSqlite) {
-    one_connection("SQLite has one writer at a time.");
-    // SQLite waits for another writer, but not where the transaction has only read so far. So its first statement has to
-    // write: neither a DROP TABLE IF EXISTS without a table, nor a CREATE TABLE IF NOT EXISTS with one.
-    if (options.mode == "replace" && existing == nullptr) writing.mode = "create";
-    if (options.mode == "create_append" && existing != nullptr) writing.mode = "append";
-  }
+  if (dialect == Dialect::kSqlite) one_connection("SQLite has one writer at a time.");
 
   MySqlTables mysql(database, main, options);
   bool atomic = true;
@@ -1476,6 +1590,7 @@ inline arrow::Result<IngestOutcome> IngestStream(const Target& target, std::shar
     if (options.mode == "create" && existing != nullptr) return arrow::Status::Invalid("Table '", options.table, "' already exists");
     writing.mode = adds ? "append" : "create";  // making a table that is there ends the transaction as well
     outcome.staged = options.mode == "replace" && existing != nullptr;
+    if (!adds) mysql.Learn();
     if (outcome.staged) {
       ARROW_RETURN_NOT_OK(mysql.Prepare());
       writing.table = mysql.name();
@@ -1500,22 +1615,50 @@ inline arrow::Result<IngestOutcome> IngestStream(const Target& target, std::shar
 
   // Says what state the table is in: that is what decides whether to simply try again.
   const bool makes = dialect == Dialect::kMySql && !adds;  // a table that a rollback does not remove
-  bool made = false;
+  std::optional<bool> made = false;                         // nothing if that cannot be told
   const auto failed = [&](const arrow::Status& why, const std::string& state) {
     const arrow::Status reason = cursor->error().ok() ? why : cursor->error();  // the source's own words, when it was the source
     if (!makes) return arrow::Status::IOError(reason.message(), " (", state, ")");
-    // The driver makes the table before it asks for rows, and fails if there is one of that name.
-    if (!(made || cursor->asked()) || mysql.Drop(writing.table)) {
-      return arrow::Status::IOError(reason.message(), outcome.staged ? " (the rows went into a table of their own, which is gone again: nothing was changed)" : " (nothing was written)");
+    if (!made) {
+      return arrow::Status::IOError(reason.message(), " (no rows were written. There is a table '", writing.table, "' now that this user may not read. If this call made it, it is empty)");
     }
-    return arrow::Status::IOError(reason.message(), outcome.staged ? " (nothing was changed" : " (the load is not complete", ", but the unfinished table '", writing.table, "' could not be removed)");
+    if (!*made || mysql.Drop(writing.table)) {
+      return arrow::Status::IOError(reason.message(), outcome.staged ? " (the rows went into a table of their own, which is gone again: nothing was changed)"
+                                                                     : " (nothing was written)");
+    }
+    return arrow::Status::IOError(reason.message(), outcome.staged ? " (nothing was changed" : " (the load is not complete", ", but the unfinished table '", writing.table,
+                                  "' could not be removed)");
+  };
+
+  // Makes the table, without any rows in it.
+  const auto make = [&]() -> arrow::Status {
+    if (options.stop.stop_requested()) return arrow::Status::Cancelled("The call was cancelled");
+    int64_t ignored = -1;
+    ARROW_ASSIGN_OR_RAISE(auto nothing, arrow::RecordBatchReader::Make({}, plan.schema));
+    const arrow::Status status = BindAndExecute(main, std::move(nothing), writing, mode, &ignored);
+    // MySQL's driver also prepares the INSERT, and can fail or be stopped at that. 42S01 says that somebody else has made the table meanwhile.
+    made = status.ok();
+    if (!status.ok() && makes && status.message().find("42S01") == std::string::npos) made = mysql.HasMade(writing.table);
+    mode = ADBC_INGEST_OPTION_MODE_APPEND;
+    return status;
   };
 
   arrow::Status status;
   if (outcome.connections == 1) {
+    if (makes) {
+      if (status = make(); !status.ok()) return failed(status, "");
+    }
     Problem problem;
     const bool transaction = AdbcConnectionSetOption(main.get(), ADBC_CONNECTION_OPTION_AUTOCOMMIT, ADBC_OPTION_VALUE_DISABLED, problem.slot()) == ADBC_STATUS_OK;
     outcome.transactional = transaction && atomic;
+    if (dialect == Dialect::kSqlite && transaction) {
+      // SQLite waits for another writer, but not in a transaction that has read already, as a DROP TABLE IF EXISTS does
+      // that finds no table. So the lock is taken first.
+      for (const char* sql : {"ROLLBACK", "BEGIN IMMEDIATE"}) {
+        if (status.ok()) status = Execute(main, sql, options.stop);
+      }
+      if (!status.ok()) return failed(status, "nothing was written");
+    }
     status = BindAndExecute(main, std::make_shared<IngestStreamAdapter>(cursor, plan), writing, mode, &outcome.rows_affected);
     if (status.ok()) status = cursor->error();  // a driver that stopped reading early without saying why
     if (status.ok() && plan.partial) {
@@ -1524,15 +1667,20 @@ inline arrow::Result<IngestOutcome> IngestStream(const Target& target, std::shar
       IngestOptions beside = options;
       beside.db_schema.reset();
       if (dialect != Dialect::kMySql) beside.catalog.reset();
-      status = Execute(main, "INSERT INTO " + QualifiedName(options, options.table, dialect) + " (" + columns + ") SELECT " + columns + " FROM " + QualifiedName(beside, writing.table, dialect),
-                       options.stop, &outcome.rows_affected);
+      const std::string into = QualifiedName(options, options.table, dialect), from = QualifiedName(beside, writing.table, dialect);
+      status = Execute(main, "INSERT INTO " + into + " (" + columns + ") SELECT " + columns + " FROM " + from, options.stop, &outcome.rows_affected);
+    } else if (plan.partial && !cursor->asked()) {
+      status = status.WithMessage(status.message(), ". The rows go through a temporary table, because the table has columns that they do not have. That takes the right to make one");
     }
     bool committing = false;
-    if (status.ok() && options.stop.stop_requested()) status = arrow::Status::Cancelled("The call was cancelled");
-    if (status.ok() && transaction) {
-      committing = true;
-      const std::stop_callback on_stop(options.stop, [&main] { main.Cancel(); });  // checks that were put off are made now, which can take time
-      status = problem.ToStatus(AdbcConnectionCommit(main.get(), problem.slot()), "Could not commit");
+    if (status.ok()) {
+      const Interrupter on_stop(options.stop, [&main] { main.Cancel(); });  // checks that were put off are made at the commit, which can take time
+      if (options.stop.stop_requested()) {
+        status = arrow::Status::Cancelled("The call was cancelled");
+      } else if (transaction) {
+        committing = true;
+        status = problem.ToStatus(AdbcConnectionCommit(main.get(), problem.slot()), "Could not commit");
+      }
     }
     if (!status.ok()) {
       const bool undone = transaction && AdbcConnectionRollback(main.get(), problem.slot()) == ADBC_STATUS_OK;
@@ -1547,10 +1695,7 @@ inline arrow::Result<IngestOutcome> IngestStream(const Target& target, std::shar
       connections.push_back(std::move(another));
     }
     if (writing.mode != "append") {  // make the table once, before anyone appends to it
-      int64_t ignored = -1;
-      ARROW_ASSIGN_OR_RAISE(auto nothing, arrow::RecordBatchReader::Make({}, plan.schema));
-      if (status = BindAndExecute(main, std::move(nothing), writing, mode, &ignored); !status.ok()) return failed(status, "nothing was written");
-      made = true;
+      if (status = make(); !status.ok()) return failed(status, "nothing was written");
     }
     std::vector<arrow::Status> results(connections.size());
     std::vector<int64_t> counted(connections.size(), 0);
@@ -1583,7 +1728,8 @@ inline arrow::Result<IngestOutcome> IngestStream(const Target& target, std::shar
     std::string left;
     if (status = mysql.TakePlace(&known, &left); !status.ok()) {
       if (known) return failed(status, "");
-      return arrow::Status::IOError(status.message(), " (the rows were loaded beside the table, and whether they have taken its place is not known. If so, the old table is called '", mysql.old(), "')");
+      return arrow::Status::IOError(status.message(), " (the rows were loaded beside the table, and whether they have taken its place is not known. If so, the old table is called '",
+                                    mysql.old(), "')");
     }
     outcome.transactional = false;
     if (!left.empty()) outcome.remark += " The table that was replaced could not be removed. It is called " + left + " now.";
