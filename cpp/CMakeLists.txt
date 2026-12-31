@@ -63,7 +63,9 @@ if(ARROW_MCP_SANITIZE)
 endif()
 if(ARROW_MCP_COVERAGE)
   # Optimized a little, so that the tests take as long as they do elsewhere. A process that is killed writes no counts.
-  target_compile_options(arrow_mcp_options INTERFACE --coverage -Og -g)
+  # The counts are updated atomically: the server has many threads, and two that count one line at a time would
+  # otherwise lose counts, or leave one that is below zero and that no report can be made of.
+  target_compile_options(arrow_mcp_options INTERFACE --coverage -fprofile-update=atomic -Og -g)
   target_compile_definitions(arrow_mcp_options INTERFACE ARROW_MCP_COVERAGE)
   target_link_options(arrow_mcp_options INTERFACE --coverage)
 endif()

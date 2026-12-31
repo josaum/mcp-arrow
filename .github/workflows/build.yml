@@ -108,6 +108,7 @@ jobs:
       - name: Lines that the tests run
         if: ${{ matrix.coverage }}
         run: |
+          set -o pipefail  # so that the step fails when gcovr does, and not only when tee does
           pip install gcovr==8.9
           mkdir coverage
           gcovr --root cpp --object-directory cpp/build --filter cpp/src/ --filter cpp/include/ --merge-mode-functions=merge-use-line-min \
