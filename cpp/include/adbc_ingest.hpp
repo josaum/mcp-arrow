@@ -777,7 +777,7 @@ inline arrow::Status CheckDigits(const arrow::Array& array, int digits) {
   if (step == 1) return arrow::Status::OK();
   for (int64_t i = 0; i < array.length(); ++i) {
     if (array.IsNull(i)) continue;
-    const int64_t value = array.type_id() == Type::TIME32 ? static_cast<const arrow::Time32Array&>(array).Value(i) : static_cast<const arrow::NumericArray<arrow::Int64Type>&>(array).raw_values()[i];
+    const int64_t value = array.type_id() == Type::TIME32 ? array.data()->GetValues<int32_t>(1)[i] : array.data()->GetValues<int64_t>(1)[i];
     if (value % step == 0) continue;
     ARROW_ASSIGN_OR_RAISE(const auto shown, array.GetScalar(i));
     return arrow::Status::Invalid(shown->ToString(), " has more than ", digits, " digits after the second");
