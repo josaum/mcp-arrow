@@ -1,7 +1,8 @@
 cmake_minimum_required(VERSION 3.25)
 project(arrow_mcp_hyperplane VERSION 0.1.0 LANGUAGES CXX)
 
-# C++23 is what the code needs. C++26 is used where the compiler has it (Clang 17+, GCC 14+).
+# C++23 is what the code needs. C++26 is used where CMake lists it for the compiler, which takes a CMake newer
+# than 3.28 and Clang 17 or GCC 14 at least. The program is the same with either.
 if(NOT DEFINED CMAKE_CXX_STANDARD)
   if("cxx_std_26" IN_LIST CMAKE_CXX_COMPILE_FEATURES)
     set(CMAKE_CXX_STANDARD 26)
@@ -87,6 +88,10 @@ if(BUILD_TESTING)
   add_executable(test_result_limits tests/test_result_limits.cpp)
   target_link_libraries(test_result_limits PRIVATE arrow_mcp_options ArrowCompute::arrow_compute_shared Arrow::arrow_shared Threads::Threads)
   add_test(NAME result_limits COMMAND test_result_limits)
+
+  # Not a test by itself: cpp/tests/test_limits.py has the server load it.
+  add_library(noisy_driver MODULE tests/noisy_driver.cpp)
+  target_include_directories(noisy_driver PRIVATE $<TARGET_PROPERTY:AdbcDriverManager::adbc_driver_manager_shared,INTERFACE_INCLUDE_DIRECTORIES>)
 endif()
 
 include(GNUInstallDirs)

@@ -31,18 +31,19 @@ from .fetch import FetchPolicy, fetch, read
 
 @dataclass
 class DataResult:
-    """A tool call's answer. ``handle`` is None when the rows came in the message itself."""
+    """A tool call's answer. ``handle`` is None when the server gave none: the rows are in the message then."""
 
     result: CallToolResult
     handle: str | None
     envelope: dict[str, Any] | None
     _owner: DataClient = field(repr=False)
     _table: pa.Table | None = field(default=None, repr=False)
+    _key: str | None = field(default=None, repr=False)
 
     async def table(self) -> pa.Table | None:
         """The rows as a table: fetched from the data plane on first use, or built from the inline rows."""
         if self._table is None and self.envelope is not None:
-            self._table = await anyio.to_thread.run_sync(self._owner.fetch, self.envelope)
+            self._table = await anyio.to_thread.run_sync(self._owner._fetched, self.result, self.envelope, self._key)
         return self._table
 
     def read(self) -> Iterator[pa.RecordBatch]:
@@ -121,7 +122,7 @@ class DataClient(ClientExtension):
             for handle in list(self._known)[:1024]:
                 del self._known[handle]
         self._known[envelope["handleId"]] = (envelope, weakref.ref(client))
-        return DataResult(answer.result, envelope["handleId"], envelope, self)
+        return DataResult(answer.result, envelope["handleId"], envelope, self, _key=key)
 
     def fetch(self, source: Any) -> pa.Table:
         """The table behind a result, an envelope or a handle id. Blocks while it fetches."""
@@ -135,8 +136,9 @@ class DataClient(ClientExtension):
         """The rows of any tool result: fetched when it carries a handle, built from its inline rows otherwise."""
         if isinstance(source, DataResult):
             return await source.table()
-        if isinstance(source, CallToolResult) and EXT not in (source.meta or {}):
-            return _table_in(source, key)
+        if isinstance(source, CallToolResult):
+            envelope = (source.meta or {}).get(EXT)
+            return _table_in(source, key) if envelope is None else await anyio.to_thread.run_sync(self._fetched, source, envelope, key)
         return await anyio.to_thread.run_sync(self.fetch, source)
 
     async def release(self, client: Client, *handles: Any, reason: str = "consumed") -> int:
@@ -154,6 +156,19 @@ class DataClient(ClientExtension):
         if known is not None:
             known[0]["lease"] = {**known[0]["lease"], "expiresAt": answer.expires_at}
         return answer.expires_at
+
+    def _fetched(self, result: CallToolResult, envelope: Any, key: str | None) -> pa.Table | None:
+        """The table behind a result's envelope. A small result can have its rows in the message as well. They are less
+        exact, as JSON has fewer types, but they are there when the handle is gone or cannot be reached from here."""
+        try:
+            return self.fetch(envelope)
+        except ValueError:
+            content = result.structured_content
+            rows = content.get(key) if isinstance(content, dict) else None
+            table = _table_in(result, key)
+            if table is None and rows != []:
+                raise
+            return table
 
     def _handle(self, source: Any) -> str:
         if isinstance(source, DataResult):

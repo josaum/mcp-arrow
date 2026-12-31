@@ -6,6 +6,7 @@ import signal
 import subprocess
 import time
 
+import anyio
 import jsonschema
 import mcp_types
 import pytest
@@ -41,9 +42,13 @@ def test_discovery_needs_no_handshake(server):
     assert called["structuredContent"]["rowCount"] == 1 and '{"one":1}' in text_of(called)
 
 
+def handshake(server, version):
+    return server.result("initialize", {"protocolVersion": version, "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}, modern=False)
+
+
 @pytest.mark.parametrize("asked, answered", [("2025-11-25", "2025-11-25"), ("2025-03-26", "2025-03-26"), ("2024-11-05", "2024-11-05"), ("1999-01-01", "2025-11-25")])
 def test_the_2025_handshake(server, asked, answered):
-    hello = server.result("initialize", {"protocolVersion": asked, "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}, modern=False)
+    hello = handshake(server, asked)
     mcp_types.InitializeResult.model_validate(hello)
     assert hello["protocolVersion"] == answered and hello["serverInfo"]["name"] == "arrow-mcp-hyperplane"
     assert EXT in hello["capabilities"]["extensions"] and "resultType" not in hello and "_meta" not in hello
@@ -54,6 +59,50 @@ def test_the_2025_handshake(server, asked, answered):
     assert [tool["name"] for tool in listed["tools"]] == TOOLS and "resultType" not in listed and "ttlMs" not in listed
     called = server.ok("query_database", ONE, modern=False)
     assert "resultType" not in called and "_meta" not in called and called["structuredContent"]["rowCount"] == 1
+    server.send([{"jsonrpc": "2.0", "id": "in a batch", "method": "ping"}])
+    if answered == "2025-03-26":  # the only version that has batches
+        assert server.read() == [{"jsonrpc": "2.0", "id": "in a batch", "result": {}}]
+    else:
+        assert (refused := server.read())["id"] is None and refused["error"]["code"] == -32600
+
+
+def test_a_batch_is_answered_with_a_batch(server):
+    """MCP 2025-03-26: a client may send several messages as an array. Every request in it is answered, and nothing else."""
+    handshake(server, "2025-03-26")
+    ping, note, response = {"jsonrpc": "2.0", "id": 1, "method": "ping"}, {"jsonrpc": "2.0", "method": "notifications/initialized"}, {"jsonrpc": "2.0", "id": 9, "result": {}}
+    call = {"jsonrpc": "2.0", "id": "two", "method": "tools/call", "params": {"name": "query_database", "arguments": ONE}}
+    server.send([ping, note, call, response, {**ping, "id": 3, "method": "tools/list"}, {**ping, "id": 4, "method": "no/such"}, {**ping, "id": 5, "method": "initialize"}])
+    answers = {answer["id"]: answer for answer in server.read()}
+    assert set(answers) == {1, "two", 3, 4, 5} and answers[1]["result"] == {} and len(answers[3]["result"]["tools"]) == len(TOOLS)
+    assert answers["two"]["result"]["structuredContent"]["rowCount"] == 1
+    assert answers[4]["error"]["code"] == -32601 and answers[5]["error"]["code"] == -32600  # a handshake stands alone
+
+    server.send([note, response])
+    server.silent()
+    server.send([])  # not a batch: there is nothing in it
+    assert (answer := server.read())["id"] is None and answer["error"]["code"] == -32600
+    server.send([5, [ping]])
+    assert [(answer["id"], answer["error"]["code"]) for answer in server.read()] == [(None, -32600)] * 2
+    # Which request the unreadable number is in cannot be told, so none of them is carried out.
+    server.send('[{"jsonrpc":"2.0","id":6,"method":"ping"},{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"query_database","arguments":{"uri":"sqlite://","sql":"select 1","maxRows":1e400}}}]')
+    assert [(answer["id"], answer["error"]["code"]) for answer in server.read()] == [(6, -32602), (7, -32602)]
+
+    handshake(server, "2025-11-25")
+    server.send([ping])
+    assert server.read()["error"]["code"] == -32600
+
+
+def test_a_batch_does_not_hold_anything_up(server, gate):
+    """The calls in a batch run side by side, and what is sent after it is answered while they do."""
+    handshake(server, "2025-03-26")
+    held = gate()
+    server.send([{"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": held.query} for id in ("a", "b")] + [{"jsonrpc": "2.0", "id": "c", "method": "ping"}])
+    for _ in range(2):
+        assert held.waiting.acquire(timeout=60)  # both queries are running, and neither can end
+    assert server.result("ping", modern=False) == {}
+    held.open.set()
+    answers = {answer["id"]: answer["result"] for answer in server.read()}
+    assert answers["c"] == {} and answers["a"]["structuredContent"]["rowCount"] == answers["b"]["structuredContent"]["rowCount"] == 1000
 
 
 @pytest.mark.anyio
@@ -99,6 +148,21 @@ def test_what_is_not_understood_is_said_so(server):
         server.send(quiet)
     server.silent()
 
+    # JSON does not limit its numbers. A request with one that cannot be read here has a sender who waits, and is told which request it was.
+    for number in ("100000000000000000000", "18446744073709551616", "-9223372036854775809", "1e400", "-1.5E+999"):
+        for place in ('"method":"tools/call","params":{"name":"query_database","arguments":{"uri":"sqlite://","sql":"select 1","maxRows":%s}}', '"method":"ping","params":{"_meta":{"progressToken":%s}}'):
+            server.send('{"jsonrpc":"2.0","id":"n\\"1",' + place % number + "}")
+            answer = server.read()
+            assert answer["id"] == 'n"1' and answer["error"]["code"] == -32602 and "beyond 64 bits" in answer["error"]["message"], number
+        server.send('{"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":%s}}' % number)
+        server.send('{"jsonrpc":"2.0","id":9,"result":{"x":%s}}' % number)
+        server.send('{"jsonrpc":"2.0","id":%s,"method":"ping"}' % number)  # as an id it cannot be given back
+        assert (answer := server.read())["id"] is None and answer["error"]["code"] == -32600
+    for broken in ('{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":01}}', '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":1.}}', '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":1e400,}}'):
+        server.send(broken)
+        assert (answer := server.read())["id"] is None and answer["error"]["code"] == -32700, broken
+    server.silent()
+
     # String ids come back as they were sent, whatever is in them.
     server.send({"jsonrpc": "2.0", "id": 'a "quoted" \u00e9\n id', "method": "ping"})
     assert server.read()["id"] == 'a "quoted" \u00e9\n id'
@@ -125,7 +189,7 @@ def test_wrong_arguments_are_for_the_model_to_fix(server):
         ("ingest_arrow_handle", {"handleId": "hdl_" + "0" * 26, "uri": "sqlite://"}, "'handleId', 'uri' and 'table' are required"),
         ("ingest_arrow_handle", {"handleId": "hdl_" + "0" * 26, "uri": "sqlite://", "table": "t", "mode": "upsert"}, "create, append, replace or create_append"),
         ("ingest_arrow_handle", {"handleId": "hdl_" + "0" * 26, "uri": "sqlite://", "table": "t", "parallelConnections": 64}, "from 1 to 16"),
-        ("ingest_arrow_handle", {"handleId": "hdl_" + "0" * 26, "uri": "sqlite://", "table": "t"}, "Unknown or expired"),
+        ("ingest_arrow_handle", {"handleId": "hdl_" + "0" * 26, "uri": "sqlite:///tmp/x.db", "table": "t"}, "Unknown or expired"),
     ]:
         assert says in server.refused(name, arguments), (name, arguments)
     assert "needs arguments" in text_of(server.result("tools/call", {"name": "query_database"}))
@@ -133,8 +197,38 @@ def test_wrong_arguments_are_for_the_model_to_fix(server):
     assert server.ok("query_database", {**ONE, "maxRows": 5.0, "previewRows": 0.0})["structuredContent"]["rowCount"] == 1
 
 
-def test_calls_run_side_by_side(server):
+def test_an_argument_that_a_tool_does_not_have_is_refused(server):
+    """A misspelt argument is not ignored without a word. What a tool accepts is what its schema says."""
+    for tool in server.result("tools/list")["tools"]:
+        name, schema = tool["name"], tool["inputSchema"]
+        said = server.refused(name, {**dict.fromkeys(schema["required"], "x"), "max_rows": 5})
+        assert said == f"{name} has no argument 'max_rows'. Its arguments are: {', '.join(schema['properties'])}"
+        assert schema["additionalProperties"] is False
+        for argument in schema["properties"]:
+            assert "has no argument" not in text_of(server.tool(name, {argument: None})), (name, argument)
+
+
+def test_a_preview_is_short_whatever_the_rows_are(server):
+    """The model is shown the first rows. A row that is long because it has many columns, or because of what is in them, is not all it gets to see."""
+    wide = server.ok("query_database", {"uri": "sqlite://", "sql": "select " + ", ".join(f"'{'x' * 100}' as column_{n}" for n in range(1500))})
+    assert "The first row is too long to show here." in text_of(wide) and len(text_of(wide)) < 5_000 and wide["structuredContent"]["rowCount"] == 1
+    for pad in range(4):  # the list of columns is cut too, and never inside a character
+        names = server.ok("query_database", {"uri": "sqlite://", "sql": "select " + ", ".join(f'1 as "{"x" * pad}{"é€😀" * 3}{n}"' for n in range(120))})
+        assert "...]" in text_of(names) and "\ufffd" not in text_of(names)
+    long = server.ok("query_database", {"uri": "sqlite://", "sql": "with recursive n(i) as (select 0 union all select i + 1 from n limit 50) select i, "
+                                        + ", ".join(f"'{'y' * 190}' as c{n}" for n in range(20)) + " from n", "previewRows": 50})
+    shown = text_of(long).count('{"i":')
+    assert 1 < shown < 50 and f"First {shown} rows:" in text_of(long) and len(text_of(long)) < 25_000
+
+
+def test_calls_run_side_by_side(server, gate):
     """Tool calls do not wait for each other, and each answer is still one whole line."""
+    held = gate()
+    long = server.post("tools/call", held.query)
+    assert held.waiting.acquire(timeout=60)  # it runs, and does not end before the others have been answered
+    assert '{"one":1}' in text_of(server.ok("query_database", ONE)) and server.result("tools/list")["tools"]
+    held.open.set()
+    assert server.read()["id"] == long
     slow = "with recursive n(i) as (select 0 union all select i + 1 from n limit 300000) select count(*) as c, {} as tag from n"
     sent = [server.post("tools/call", {"name": "query_database", "arguments": {"uri": "sqlite://", "sql": slow.format(tag)}}) for tag in range(12)]
     quick = server.post("tools/list")
@@ -148,7 +242,7 @@ def test_calls_run_side_by_side(server):
 
 
 def test_stdout_carries_only_the_protocol(start, tmp_path):
-    """Whatever a library prints, and however large a message is, the stream stays one JSON document a line."""
+    """However large a message is, the stream stays one JSON document a line."""
     server = start()
     big = "x" * (3 << 20)
     echoed = server.ok("query_database", {"uri": "sqlite://", "sql": f"select '{big}' as s", "previewRows": 1})
@@ -171,7 +265,9 @@ def test_leaving(start):
     assert os.path.exists(socket_path) and oct(os.stat(os.path.dirname(socket_path)).st_mode)[-3:] == "700"
     # A call that is still running when the stream closes is answered before the process goes.
     last = server.post("tools/call", {"name": "query_database", "arguments": {"uri": "sqlite://", "sql": "with recursive n(i) as (select 0 union all select i + 1 from n limit 500000) select count(*) as c from n"}})
+    server.process.stdin.write(b'{"jsonrpc":"2.0","id":"no newline","method":"ping"}')  # it is a message all the same
     server.process.stdin.close()
+    assert server.read() == {"jsonrpc": "2.0", "id": "no newline", "result": {}}
     answer = server.read()
     assert answer["id"] == last and '{"c":500000}' in text_of(answer["result"])
     assert server.close() == 0 and not os.path.exists(os.path.dirname(socket_path))
@@ -184,13 +280,55 @@ def test_leaving(start):
     assert other.process.wait(20) == 0 and time.monotonic() - started < 10 and not os.path.exists(os.path.dirname(path))
 
 
+def test_calls_that_do_not_end_are_stopped(place, start, gate):
+    """The server waits for running calls when its input ends, but not for ever. Then it stops them, says how many, and that it failed."""
+    held, short = gate(), gate()
+    server = start("--drain-seconds", "0", env={"XDG_RUNTIME_DIR": str(place)})
+    for _ in range(2):
+        server.post("tools/call", held.query)
+        assert held.waiting.acquire(timeout=60)
+    assert server.close() == 1 and "2 calls were still running 0 s after the input ended (--drain-seconds), and got no answer. 0 did not stop." in server.stderr()
+    assert os.listdir(place) == []
+
+    # A signal is heard during that wait as well, however long it was meant to be.
+    server = start("--drain-seconds", "3600", env={"XDG_RUNTIME_DIR": str(place)})
+    server.post("tools/call", held.query)
+    last = server.post("tools/call", short.query)
+    assert held.waiting.acquire(timeout=60) and short.waiting.acquire(timeout=60)
+    server.process.stdin.close()
+    short.open.set()
+    assert server.read()["id"] == last  # so the server has gone on without its input
+    server.process.send_signal(signal.SIGTERM)
+    assert server.process.wait(60) == 0 and "1 call was still running when the signal to stop came" in server.stderr()
+    assert os.listdir(place) == []
+
+
+@pytest.mark.anyio
+async def test_a_client_that_hangs_up_during_a_call_leaves_nothing_behind(place, gate):
+    """The SDK gives a server two seconds to leave, then two more after a signal, and then kills it. Its sockets are gone by then."""
+    held = gate()
+    async with Client(StdioServerParameters(command=str(BINARY), env={**os.environ, "XDG_RUNTIME_DIR": str(place)})) as client:
+        async with anyio.create_task_group() as calls:
+            calls.start_soon(client.call_tool, "query_database", held.query["arguments"])
+            await anyio.to_thread.run_sync(held.waiting.acquire)
+            assert len(os.listdir(place)) == 1
+            calls.cancel_scope.cancel()
+    assert os.listdir(place) == []
+
+
 def test_options(start):
     usage = subprocess.run([str(BINARY), "--help"], capture_output=True, text=True)
     assert usage.returncode == 0 and "--flight-uri" in usage.stdout and "--allow" in usage.stdout
     assert "Apache Arrow 27." in subprocess.run([str(BINARY), "--version"], capture_output=True, text=True).stdout
-    for wrong in (["--no-such-option", "1"], ["--lease-seconds", "soon"], ["--lease-seconds"], ["--flight-uri", "grpc+tls://127.0.0.1:0"], ["stray"]):
+    for wrong in (["--no-such-option", "1"], ["--lease-seconds", "soon"], ["--lease-seconds"], ["--lease-seconds", "0"], ["--lease-seconds", "10000000000"], ["--max-held-bytes", str(2**63 - 1)],
+                  ["--max-result-bytes", str(2**63)], ["--flight-uri", "grpc+tls://127.0.0.1:0"], ["--flight-uri", "grpc://127.0.0.1"], ["--flight-uri", "grpc+unix://tmp/tmp/flight.sock"],
+                  ["--flight-uri", "grpc+unix:///no/such/directory/flight.sock"], ["--drain-seconds", "3601"], ["--drain-seconds", "-1"], ["stray"]):
         failed = subprocess.run([str(BINARY), *wrong], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
         assert failed.returncode != 0 and failed.stdout == "" and "arrow_mcp_server:" in failed.stderr, wrong
+    # The longest lease there is works like any other.
+    patient = start("--lease-seconds", "315532800")
+    kept = patient.ok("query_database", ONE)["structuredContent"]["handleId"]
+    assert patient.ok("export_handle_jsonld", {"handleId": kept}) and patient.result("io.github.josaum/arrow/extendLease", {"handleId": kept})["expiresAt"] > "2035"
     # Listening beyond this machine is allowed, and warned about.
     wide = start("--flight-uri", "grpc://0.0.0.0:0", "--flight-advertise", "grpc://data.example:9000")
     assert wide.ok("query_database", ONE)["structuredContent"]["flightLocation"] == "grpc://data.example:9000"

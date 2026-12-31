@@ -62,6 +62,20 @@ def make_server(name: str = "data", **settings):
         return plane.result(ctx, numbers(rows), consume_once=once, partitions=parts, inline_limit=limit, rest={"source": name})
 
     @server.tool()
+    async def both(rows: int, ctx: Context) -> CallToolResult:
+        """A handle, with the rows in the message as well: as JSON has them, a price is text."""
+        made = plane.result(ctx, pa.table({"id": pa.array(range(rows), pa.int64()), "price": pa.array(["3.50"] * rows).cast(pa.decimal128(9, 2))}))
+        made.structured_content["rows"] = [{"id": i, "price": "3.50"} for i in range(rows)]
+        return made
+
+    @server.tool()
+    async def large(ctx: Context) -> CallToolResult:
+        """Integers that JSON cannot carry as numbers are text in the message, next to others that are not."""
+        made = plane.result(ctx, pa.table({"id": pa.array([1, 2**53 + 1], pa.int64())}))
+        made.structured_content["rows"] = [{"id": 1}, {"id": str(2**53 + 1)}]
+        return made
+
+    @server.tool()
     async def head(handle: str, rows: int, ctx: Context) -> CallToolResult:
         return plane.result(ctx, plane.table(ctx, handle).slice(0, rows))
 
@@ -185,6 +199,26 @@ async def test_small_results_and_other_machines():
         arrow.offer["hostId"] = "another-machine"
         if "flight-grpc" not in plane.transports:
             assert (await arrow.call_tool(client, "make", {"rows": 5000})).handle is None  # nothing reaches that client: rows
+
+
+@EACH
+async def test_a_result_with_a_handle_and_its_rows(kind):
+    """The client fetches the table, as Arrow has it exactly. Where it cannot, the rows in the message are still there."""
+    async with session(transports=[kind], inline_threshold=0, client_settings={"inline_threshold": 0}) as (plane, arrow, client):
+        made = await arrow.call_tool(client, "both", {"rows": 2})
+        assert made.handle in plane.handles() and (await made.table()).schema.field("price").type == pa.decimal128(9, 2)
+        late, empty, alone = [await arrow.call_tool(client, tool, {"rows": rows}) for tool, rows in (("both", 2), ("both", 0), ("make", 2))]
+        assert await arrow.release(client, late, empty, alone) == 3
+        for table in (await late.table(), await arrow.table(late.result)):
+            assert table.to_pylist() == [{"id": 0, "price": "3.50"}, {"id": 1, "price": "3.50"}]
+        assert await empty.table() is None  # no rows, so no types either
+        exact, lost = await arrow.call_tool(client, "large"), await arrow.call_tool(client, "large")
+        assert (await exact.table()).to_pylist() == [{"id": 1}, {"id": 2**53 + 1}]
+        assert await arrow.release(client, lost) == 1
+        with pytest.raises(ValueError):  # these rows make no table, so there is none
+            await lost.table()
+        with pytest.raises(ValueError):
+            await alone.table()
 
 
 @EACH

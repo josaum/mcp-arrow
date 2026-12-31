@@ -20,6 +20,7 @@ function factory(plane: DataPlane) {
   return () => {
     const server = new McpServer({ name: 'orders', version: '1' }, { extensions: [plane] });
     server.registerTool('orders', { inputSchema: z.object({ rows: z.number() }) }, async ({ rows }, ctx) => plane.result(ctx, ordersTable(rows), { rest: { source: 'sample' } }));
+    server.registerTool('both', { inputSchema: z.object({ rows: z.number() }) }, async ({ rows }, ctx) => plane.result(ctx, ordersTable(rows), { rest: { rows: makeOrders(rows).slice(0, 5) } }));
     server.registerTool('head', { inputSchema: z.object({ handle: z.string(), rows: z.number() }) }, async ({ handle, rows }, ctx) => plane.result(ctx, (await plane.table(ctx, handle)).slice(0, rows)));
     server.registerTool('count', { inputSchema: z.object({ handle: z.string() }) }, async ({ handle }, ctx) => ({ content: [{ type: 'text' as const, text: String((await plane.table(ctx, handle)).numRows) }] }));
     return server;
@@ -68,6 +69,13 @@ describe.skipIf(!linux).each(Object.keys(links))('data plane, control channel: %
     expect(rowsFromTable((await small.table())!)).toEqual(makeOrders(5));
     const plain = await client.callTool({ name: 'orders', arguments: { rows: 3000 } }); // no offer on this call: rows
     expect((plain.structuredContent as any).rows).toHaveLength(3000);
+
+    // A server may send rows along with a handle. The client fetches the table, and has those rows when it cannot.
+    const [both, late] = [await arrow.callTool(client, { name: 'both', arguments: { rows: 3000 } }), await arrow.callTool(client, { name: 'both', arguments: { rows: 3000 } })];
+    expect((await both.table())!.numRows).toBe(3000);
+    expect(await arrow.release(client, both, late)).toBe(2);
+    expect(rowsFromTable((await late.table())!)).toEqual(makeOrders(5));
+    expect(rowsFromTable((await arrow.table(late.result))!)).toEqual(makeOrders(5));
 
     expect(Date.parse(await arrow.extendLease(client, made, 300))).toBeGreaterThan(Date.now() + 200_000);
     expect(plane.handles()).toHaveLength(2);

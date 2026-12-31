@@ -20,9 +20,19 @@ jobs:
       - run: npm run build
 
   cpp-server:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: cpp-server, options: "" }
+          - { name: cpp-server-sanitizers, options: "-DARROW_MCP_SANITIZE=ON" }
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       ADBC_DRIVER_PATH: ${{ github.workspace }}/adbc-drivers
+      ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -38,20 +48,24 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build libssl-dev libsimdjson-dev libadbc-driver-manager-dev libarrow-dev libarrow-compute-dev \
             libarrow-dataset-dev libarrow-flight-dev libparquet-dev libarrow-s3-dev libarrow-azure-dev
-      - run: cmake -S cpp -B cpp/build -G Ninja
+      - run: cmake -S cpp -B cpp/build -G Ninja ${{ matrix.options }}
       - run: cmake --build cpp/build
       - run: ctest --test-dir cpp/build --output-on-failure
       - name: ADBC drivers
         run: |
-          curl -LsSf https://dbc.columnar.tech/install.sh | DBC_INSTALL_DIR="$RUNNER_TEMP/dbc" DBC_NO_MODIFY_PATH=1 sh
+          curl -LsSf https://dbc.columnar.tech/install.sh | DBC_INSTALL_DIR="$RUNNER_TEMP/dbc" DBC_NO_MODIFY_PATH=1 sh -s -- --version 0.3.1
           mkdir -p "$ADBC_DRIVER_PATH"
-          for driver in sqlite duckdb postgresql flightsql; do "$RUNNER_TEMP/dbc/dbc" install "$driver"; done
-      - run: pip install "./python[dev]" pyld grpcio "moto[server]" azure-storage-blob adbc-driver-postgresql
-      - run: npm install --global azurite
+          # Drivers change what they say and which types they take, and the tests look at both.
+          for driver in sqlite=1.13.0 duckdb=2.0.1 postgresql=1.13.0 flightsql=1.13.2 mysql=0.9.0; do "$RUNNER_TEMP/dbc/dbc" install "$driver"; done
+      - run: pip install "./python[dev]" -r cpp/tests/requirements.txt
+      - run: npm install --global azurite@3.38.0
+      - run: sudo systemctl start mysql  # it comes with the runner, with this user and password
       # The tests start the server as a process, and bring up PostgreSQL and the S3 and Azure emulators themselves.
       # Elsewhere they skip what is not installed. Here everything is, so a skip is a failure.
       - run: python -m pytest cpp/tests
-        env: { ARROW_MCP_TESTS_NO_SKIPS: "1" }
+        env:
+          ARROW_MCP_TESTS_NO_SKIPS: "1"
+          ARROW_MCP_TEST_MYSQL: mysql://root:root@127.0.0.1:3306
 
   wheels:
     strategy:

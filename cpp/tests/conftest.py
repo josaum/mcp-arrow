@@ -1,14 +1,17 @@
 """What the C++ server is tested with: the binary as a process, and real databases and stores around it.
 
 The server is found at $ARROW_MCP_SERVER, or else at cpp/build/arrow_mcp_server. Drivers are found as the
-server finds them: installed libraries, and manifests in $ADBC_DRIVER_PATH (`dbc install duckdb flightsql`).
-A test whose database or driver is not there is skipped, and says which. Where everything is promised to be
-there, as in CI, ARROW_MCP_TESTS_NO_SKIPS=1 turns every skip into a failure, so that a missing piece is seen.
+server finds them: installed libraries, and manifests in $ADBC_DRIVER_PATH (`dbc install duckdb`, and so on).
+A test whose database or driver is not there is skipped, and says which. SQLite's is needed for all of them.
+Where everything is promised to be there, as in CI, ARROW_MCP_TESTS_NO_SKIPS=1 turns every skip into a
+failure, so that a missing piece is seen.
 """
 
+import functools
 import json
 import os
 import queue
+import resource
 import shutil
 import socket
 import subprocess
@@ -16,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 
 import pyarrow as pa
@@ -32,12 +36,21 @@ SERVER_INFO = "io.modelcontextprotocol/serverInfo"
 NO_SKIPS = os.environ.get("ARROW_MCP_TESTS_NO_SKIPS") == "1"
 
 
+def _missing() -> str | None:
+    """What none of the tests can do without."""
+    if not BINARY.exists():
+        return f"the server is not built: {BINARY} (cmake -S cpp -B cpp/build && cmake --build cpp/build)"
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "query_database", "arguments": {"uri": "sqlite://", "sql": "select 1"}}}
+    said = subprocess.run([str(BINARY)], input=json.dumps(request).encode(), capture_output=True, timeout=60).stdout.decode()
+    return "no SQLite driver, which nearly every test uses (dbc install sqlite, with ADBC_DRIVER_PATH set)" if "driver on this machine" in said else None
+
+
 def pytest_collection_modifyitems(config, items):
-    if BINARY.exists():
-        return
-    skip = pytest.mark.skip(reason=f"the server is not built: {BINARY} (cmake -S cpp -B cpp/build && cmake --build cpp/build)")
-    for item in items:
-        item.add_marker(skip)
+    own = [item for item in items if item.path.is_relative_to(Path(__file__).parent)]  # from the root, pytest brings the others too
+    why = _missing() if own else None
+    for item in own:
+        if why:
+            item.add_marker(pytest.mark.skip(reason=why))
 
 
 def _no_skips(report):
@@ -71,14 +84,16 @@ def free_port() -> int:
 class Raw:
     """The server as a process, spoken to one JSON line at a time."""
 
-    def __init__(self, *args, env=None):
+    def __init__(self, *args, env=None, descriptors=None, stdout=subprocess.PIPE):
         self.errors = tempfile.TemporaryFile()
+        limit = None if descriptors is None else lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (descriptors, descriptors))
         self.process = subprocess.Popen(
-            [str(BINARY), *map(str, args)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.errors, env={**os.environ, **(env or {})}
+            [str(BINARY), *map(str, args)], stdin=subprocess.PIPE, stdout=stdout, stderr=self.errors, env={**os.environ, **(env or {})}, preexec_fn=limit
         )
         self.lines: queue.Queue = queue.Queue()
         self.ids = 0
-        threading.Thread(target=self._pump, daemon=True).start()
+        if self.process.stdout is not None:  # else the test reads the other end itself
+            threading.Thread(target=self._pump, daemon=True).start()
 
     def _pump(self):
         for line in self.process.stdout:
@@ -95,7 +110,7 @@ class Raw:
         assert line is not None, "the server closed its output: " + self.stderr()
         assert line.endswith(b"\n") and b"\n" not in line[:-1] and b"\r" not in line
         message = json.loads(line)  # every line is one whole JSON document
-        assert message["jsonrpc"] == "2.0"
+        assert all(answer["jsonrpc"] == "2.0" for answer in (message if isinstance(message, list) else [message]))
         return message
 
     def post(self, method, params=None, *, modern=True, meta=None):
@@ -150,6 +165,21 @@ class Raw:
             self.process.stdin.close()
         return self.process.wait(timeout)
 
+    def stop(self):
+        """Ends the server as a client does, by closing its input. Only one that does not leave is killed: that leaves its sockets behind."""
+        if self.errors.closed:
+            return
+        try:
+            self.close(timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            self.process.kill()
+            self.process.wait()
+        if self.process.stdout is not None:
+            self.process.stdout.close()
+        said = self.stderr()
+        self.errors.close()
+        assert "Sanitizer" not in said and "runtime error:" not in said, said  # on a build with the sanitizers, whatever the test was about
+
     def stderr(self) -> str:
         self.errors.seek(0)
         return self.errors.read().decode(errors="replace")
@@ -160,17 +190,13 @@ def start():
     """Starts servers, and stops them when the test is over."""
     started = []
 
-    def make(*args, env=None) -> Raw:
-        started.append(Raw(*args, env=env))
+    def make(*args, **options) -> Raw:
+        started.append(Raw(*args, **options))
         return started[-1]
 
     yield make
     for server in started:
-        if server.process.poll() is None:
-            server.process.kill()
-            server.process.wait()
-        server.process.stdout.close()
-        server.errors.close()
+        server.stop()
 
 
 @pytest.fixture
@@ -190,13 +216,12 @@ def drivers() -> set:
     probe = Raw()
     found = set()
     try:
-        for name, uri in {"sqlite": "sqlite://", "duckdb": "duckdb://", "postgresql": "postgresql://127.0.0.1:1/x", "flightsql": "flightsql://127.0.0.1:1"}.items():
+        for name, uri in {"sqlite": "sqlite://", "duckdb": "duckdb://", "postgresql": "postgresql://127.0.0.1:1/x", "mysql": "mysql://127.0.0.1:1/x", "flightsql": "flightsql://127.0.0.1:1"}.items():
             answer = probe.tool("query_database", {"uri": uri, "sql": "select 1"})
-            if not answer.get("isError") or "Could not load" not in text_of(answer):
+            if not answer.get("isError") or "driver on this machine" not in text_of(answer):
                 found.add(name)
     finally:
-        probe.process.kill()
-        probe.process.wait()
+        probe.stop()
     return found
 
 
@@ -205,7 +230,7 @@ def need(drivers):
     def check(*names):
         missing = [name for name in names if name not in drivers]
         if missing:
-            pytest.skip(f"no ADBC driver for {', '.join(missing)} on this machine (dbc install {' '.join(missing)})")
+            pytest.skip(f"no ADBC driver for {', '.join(missing)} on this machine ({'; '.join('dbc install ' + name for name in missing)})")
 
     return check
 
@@ -217,7 +242,7 @@ def postgres(tmp_path_factory):
     if not found:
         pytest.skip("PostgreSQL is not installed")
     tools = found[-1].parent
-    home = Path(tempfile.mkdtemp(prefix="mcpa-pg-"))  # short: a Unix socket path has to fit
+    home = Path(tempfile.mkdtemp(prefix="mcpa-pg-", dir="/tmp"))  # short, as a Unix socket path has to fit, and open to the user postgres
     as_user = []
     if os.geteuid() == 0:  # PostgreSQL will not run as root
         if not shutil.which("runuser"):
@@ -252,6 +277,41 @@ def pg(postgres, need):
             return cursor.fetch_arrow_table() if cursor.description else None
 
     run.uri = postgres
+    return run
+
+
+@pytest.fixture(scope="session")
+def mysql_database():
+    """A database of our own on the MySQL server that $ARROW_MCP_TEST_MYSQL names, as mysql://user:password@host:port."""
+    address = os.environ.get("ARROW_MCP_TEST_MYSQL")
+    if not address:
+        pytest.skip("ARROW_MCP_TEST_MYSQL does not name a MySQL server (mysql://user:password@host:port)")
+    pymysql = pytest.importorskip("pymysql")
+    parts = urllib.parse.urlsplit(address)
+    connect = functools.partial(pymysql.connect, host=parts.hostname, port=parts.port or 3306, user=parts.username, password=urllib.parse.unquote(parts.password or ""), autocommit=True)
+    name = f"mcp_arrow_{os.urandom(4).hex()}"
+    with connect() as connection, connection.cursor() as cursor:
+        cursor.execute(f"create database {name}")
+    try:
+        yield f"{address.rstrip('/')}/{name}", functools.partial(connect, database=name)
+    finally:
+        with connect() as connection, connection.cursor() as cursor:
+            cursor.execute(f"drop database {name}")
+
+
+@pytest.fixture
+def mysql(mysql_database, need):
+    """Runs SQL on the MySQL server with PyMySQL, so that results are checked by other code."""
+    uri, connect = mysql_database
+    need("mysql")
+
+    def run(sql: str):
+        with connect() as connection, connection.cursor() as cursor:
+            cursor.execute(sql)
+            rows = cursor.fetchall()
+            return list(rows) if rows else ()
+
+    run.uri = uri
     return run
 
 
@@ -301,6 +361,44 @@ def warehouse(need):
     yield make
     for server in started:
         server.shutdown()
+
+
+class Gate(Warehouse):
+    """A Flight SQL server that holds every query until `open` is set, and counts those it holds in `waiting`."""
+
+    def __init__(self):
+        super().__init__(1)
+        self.open, self.waiting = threading.Event(), threading.Semaphore(0)
+        self.query = {"name": "query_database", "arguments": {"uri": f"flightsql://127.0.0.1:{self.port}", "sql": "select 1"}}
+
+    def do_get(self, context, ticket):
+        self.waiting.release()
+        self.open.wait()
+        return super().do_get(context, ticket)
+
+
+@pytest.fixture
+def gate(need):
+    """Makes queries that run for as long as the test wants them to."""
+    need("flightsql")
+    started = []
+
+    def make() -> Gate:
+        started.append(Gate())
+        threading.Thread(target=started[-1].serve, daemon=True).start()
+        return started[-1]
+
+    yield make
+    for server in started:
+        server.open.set()
+        server.shutdown()
+
+
+@pytest.fixture
+def place():
+    """An empty directory with a short name: the path of a Unix socket has to fit in 107 characters, and pytest's own are longer."""
+    with tempfile.TemporaryDirectory(prefix="mcp-", dir="/tmp") as path:
+        yield Path(path)
 
 
 @pytest.fixture(scope="session")

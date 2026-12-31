@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <thread>
@@ -107,6 +108,16 @@ void TestLayouts() {
 
   // A slice of any of them is still what it shows, not what lies around it.
   EXPECT_NORMALIZED(Json(arrow::list_view(int32()), "[[9], [1, 2], null, [], [3], [8, 8]]")->Slice(1, 4), Json(arrow::list(int32()), lists));
+
+  // The values of a list view can go on for longer than the offsets of a list can count. Nulls take no memory,
+  // so four billion of them are enough to see that this is refused, and not counted past the end.
+  const auto nulls = std::make_shared<arrow::NullArray>(int64_t{4294967294});
+  const auto two_halves = MUST(arrow::ListViewArray::FromArrays(*Json(int32(), "[0, 2147483647]"), *Json(int32(), "[2147483647, 2147483647]"), *nulls));
+  CHECK(two_halves->ValidateFull().ok());
+  CHECK(mcp::adbc::Normalize(two_halves).status().IsCapacityError());
+  const auto exactly = MUST(arrow::ListViewArray::FromArrays(*Json(int32(), "[0, 2147483646, 2147483647]"), *Json(int32(), "[2147483646, 1, 0]"), *nulls));
+  const auto fits = MUST(mcp::adbc::Normalize(exactly));
+  CHECK(fits->ValidateFull().ok() && static_cast<const arrow::ListArray&>(*fits).value_offset(3) == 2147483647);
   EXPECT_NORMALIZED(shuffled->Slice(2, 2), Json(arrow::list(int64()), "[[10, 20], [20]]"));
   EXPECT_NORMALIZED(Json(arrow::utf8_view(), R"(["skip", "alpha", null])")->Slice(1), Json(utf8(), R"(["alpha", null])"));
   EXPECT_NORMALIZED(MUST(arrow::RunEndEncodedArray::Make(5, Json(int32(), "[2, 3, 5]"), Json(utf8(), R"(["a", null, "c"])")))->Slice(1, 3), Json(utf8(), R"(["a", null, "c"])"));
@@ -147,14 +158,14 @@ void TestPlan() {
   const auto source = Numbers(1, 3);
 
   IngestOptions options;
-  auto plan = MUST(IngestStreamAdapter::MakePlan(*source->schema(), options, /*normalize=*/false, /*validate=*/false));
+  auto plan = MUST(IngestStreamAdapter::MakePlan(*source->schema(), options, mcp::adbc::Dialect::kDuckDb, /*validate=*/false));
   CHECK(plan.schema->Equals(*source->schema()));
-  plan = MUST(IngestStreamAdapter::MakePlan(*source->schema(), options, /*normalize=*/true, /*validate=*/false));
+  plan = MUST(IngestStreamAdapter::MakePlan(*source->schema(), options, mcp::adbc::Dialect::kOther, /*validate=*/false));
   CHECK(plan.schema->field(1)->type()->id() == arrow::Type::STRING);
 
   options.columns = {"name", "id"};
   options.rename = {{"name", "label"}};
-  plan = MUST(IngestStreamAdapter::MakePlan(*source->schema(), options, true, false));
+  plan = MUST(IngestStreamAdapter::MakePlan(*source->schema(), options, mcp::adbc::Dialect::kOther, false));
   CHECK(plan.schema->ToString() == "label: string\nid: int64");
   auto cursor = std::make_shared<mcp::adbc::SharedCursor>(source, 2);
   IngestStreamAdapter adapter(cursor, plan);
@@ -167,7 +178,7 @@ void TestPlan() {
   CHECK(adapter.ReadNext(&batch).ok() && batch == nullptr);
   CHECK(cursor->rows() == 2 && cursor->truncated() && cursor->error().ok());
 
-  const auto refuses = [&](IngestOptions wrong) { return !IngestStreamAdapter::MakePlan(*source->schema(), wrong, true, false).ok(); };
+  const auto refuses = [&](IngestOptions wrong) { return !IngestStreamAdapter::MakePlan(*source->schema(), wrong, mcp::adbc::Dialect::kOther, false).ok(); };
   CHECK(refuses({.table = "t", .columns = {"nope"}}));
   CHECK(refuses({.table = "t", .columns = {"id", "id"}}));
   CHECK(refuses({.table = "t", .rename = {{"nope", "x"}}}));
@@ -203,7 +214,7 @@ void TestSharedCursor() {
   constexpr int kBatches = 400, kRowsEach = 50, kReaders = 8;
   for (const int64_t cap : {int64_t{kBatches} * kRowsEach + 10, int64_t{7777}}) {
     const auto source = Numbers(kBatches, kRowsEach);
-    const auto plan = MUST(mcp::adbc::IngestStreamAdapter::MakePlan(*source->schema(), {}, true, true));
+    const auto plan = MUST(mcp::adbc::IngestStreamAdapter::MakePlan(*source->schema(), {}, mcp::adbc::Dialect::kOther, true));
     const auto cursor = std::make_shared<mcp::adbc::SharedCursor>(source, cap);
     std::vector<std::vector<int64_t>> seen(kReaders);
     {
@@ -264,6 +275,152 @@ void TestSharedCursor() {
   }
 }
 
+/// What is read from a statement decides whether it may be stopped half way and asked twice.
+void TestStatements() {
+  using mcp::adbc::HasSeveralStatements;
+  using mcp::adbc::MayChangeData;
+  for (const char* question : {"select 1", "  SELECT * from t", "-- delete\nselect 1", "/* update; */ (select 1)", "values (1)", "from t", "explain delete from t", "show tables",
+                               "with a as (select 1) select * from a", "pragma table_info(t)", "with a as (select updated_at, is_deleted, replace(x, 'a', 'b') from t) select * from a",
+                               "with a as (select 'delete' as \"insert\") /* update */ select * from a -- merge"}) {
+    CHECK(!MayChangeData(question));
+  }
+  for (const char* change : {"insert into t values (1)", "update t set a = 1 returning a", "DELETE from t", "create table t (a int)", "call p()", "copy t to 'x'", "",
+                             "with a as (delete from t returning *) select * from a", "WITH a AS (SELECT 1) INSERT INTO t SELECT * FROM a", "merge into t using s on true",
+                             // Each has a quote that only some databases read as one, and the change stands behind it.
+                             "with a as (select E'it\\'s') insert into t select * from a", "with a as (select 'it\\'s') update t set x = 1", "with a as (select $$it's$$) delete from t",
+                             "with a as (select $x$ it's $$ $x$) delete from t", "with a as (select array['x]y']) insert into t select 1", "with a as (select [it's]) delete from t",
+                             "with a as (select 1) replace into t select 1"}) {
+    CHECK(MayChangeData(change));
+  }
+  for (const char* one : {"select 1", "select 1;", ";;select 1; -- and; more;\n", "select ';' as a, \"b;c\" from [x;y]", "select 'it''s; fine'", "select 1 /* ; */", "",
+                          "create temp trigger x after insert on t begin update t set a = 1; end;", "CREATE TRIGGER IF NOT EXISTS x after insert on t begin select 1; end",
+                          "create trigger x after insert on t begin update t set a = case when a then 1 end; end; -- done"}) {
+    CHECK(!HasSeveralStatements(one));
+  }
+  for (const char* more : {"select 1; select 2", "delete from t;drop table t;", "create table t (a); insert into t values (1)", "select 1;\n--x\nselect 2",
+                           "create trigger x after insert on t begin select 1; end; insert into t values (1)"}) {
+    CHECK(HasSeveralStatements(more));
+  }
+  using mcp::adbc::Mentions;
+  CHECK(Mentions("ATTACH 'x.db' as x", "attach") && Mentions("set threads = 1; attach 'x.db'", "attach"));
+  CHECK(!Mentions("select 'attach', attachment /* attach */ from t", "attach"));
+  using mcp::adbc::WithoutEnd;
+  CHECK(WithoutEnd("select 1;") == "select 1" && WithoutEnd("select 1 ; ;\n -- done; or\n") == "select 1 " && WithoutEnd("select ';'") == "select ';'");
+  CHECK(WithoutEnd("select E'a\\'; '") == "select E'a\\'; '" && WithoutEnd("select 1 -- one") == "select 1 -- one" && WithoutEnd("select 1; select 2") == "select 1; select 2");
+  CHECK((mcp::adbc::CalledFunctions("select Archive (id), count(*), 'no(' from s.moved(1)") == std::vector<std::string>{"archive", "count", "moved"}));
+}
+
+/// A URI names a driver, never a library, and its parts reach the driver under the names that it knows.
+void TestTargets() {
+  using mcp::adbc::ResolveTarget;
+  using Options = std::vector<std::pair<std::string, std::string>>;
+  const auto loads = [](const char* uri, const char* driver, const Options& options) {
+    const auto target = MUST(ResolveTarget(uri));
+    if (target.drivers.empty() ? driver[0] != '\0' : target.drivers[0] != driver) return false;
+    return target.options == options;
+  };
+  CHECK(loads("postgresql://u:p@h:5432/db?sslmode=require", "postgresql", {{"uri", "postgresql://u:p@h:5432/db?sslmode=require"}}));
+  CHECK(loads("PostgreSQL://H/Db", "postgresql", {{"uri", "postgresql://H/Db"}}));
+  CHECK(loads("mssql://h", "mssql", {{"uri", "mssql://h"}}) && loads("sqlserver://h", "mssql", {{"uri", "mssql://h"}}));
+  CHECK(loads("mysql://h/db", "mysql", {{"uri", "mysql://h/db"}}) && loads("mariadb://h/db", "mysql", {{"uri", "mysql://h/db"}}));
+  CHECK(loads("databricks://token:x@h:443/p", "databricks", {{"uri", "databricks://token:x@h:443/p"}}));
+  CHECK(loads("snowflake://x", "", {{"uri", "snowflake://x"}}));  // whatever manifest has that name
+  CHECK(loads("flightsql://h:1", "flightsql", {{"uri", "grpc+tcp://h:1"}}) && loads("flightsql+tls://h:1", "flightsql", {{"uri", "grpc+tls://h:1"}}));
+  CHECK(loads("flightsql://u%40x:p%3Aw@h:1", "flightsql", {{"uri", "grpc+tcp://h:1"}, {"username", "u@x"}, {"password", "p:w"}}));
+  CHECK(loads("sqlite:///a/b.db", "sqlite", {{"uri", "/a/b.db"}}) && loads("sqlite://", "sqlite", {{"uri", ":memory:"}}));
+  CHECK(loads("sqlite:////a/b #1.db?mode=ro", "sqlite", {{"uri", "file:/a/b %231.db?mode=ro"}}) && loads("sqlite://b.db?mode=ro", "sqlite", {{"uri", "file:b.db?mode=ro"}}));
+  CHECK(loads("duckdb://", "duckdb", {{"path", ":memory:"}}) && loads("duckdb:///no/such/a%20b.db?access_mode=read_only", "duckdb", {{"path", "/no/such/a b.db"}, {"access_mode", "read_only"}}));
+  CHECK(MUST(ResolveTarget("duckdb:///no/./such//x.db")).file == "/no/such/x.db" && MUST(ResolveTarget("duckdb://")).file.empty());
+  CHECK(MUST(ResolveTarget("duckdb://no_such.db")).file == (std::filesystem::current_path() / "no_such.db").string());  // the same before the file is made and after
+  CHECK(loads("duckdb://md:sales", "duckdb", {{"path", "md:sales"}}));  // which an extension opens
+  for (const char* memory : {"duckdb://", "duckdb://:memory:", "duckdb://:memory:x", "sqlite://", "sqlite://:memory:", "sqlite://file::memory:?cache=shared", "sqlite://x?mode=memory"}) CHECK(MUST(ResolveTarget(memory)).in_memory);
+  for (const char* kept : {"duckdb:///x", "sqlite:///x", "postgresql://h", "profile://x"}) CHECK(!MUST(ResolveTarget(kept)).in_memory);
+  CHECK(MUST(ResolveTarget("Profile://ware-house_1")).profile == "profile://ware-house_1");
+  for (const char* wrong : {"", "x", "://x", "/lib/evil.so://x", "a b://x", "profile://", "profile://a.b", "profile://../x", "profile://a/b", "duckdb:///x?threads=2"}) CHECK(!ResolveTarget(wrong).ok());
+}
+
+/// Rows that are added to a table are matched with its columns by name, and get their types or are refused.
+void TestFitting() {
+  using mcp::adbc::Dialect;
+  using mcp::adbc::IngestStreamAdapter;
+  const auto column = [](const char* name, std::shared_ptr<arrow::DataType> type, const char* postgres = "") {
+    return arrow::field(name, std::move(type), true, arrow::key_value_metadata({{"POSTGRESQL:type", postgres}}));
+  };
+  const auto rows = arrow::schema({arrow::field("B", arrow::float64()), arrow::field("a", arrow::int32())});
+  const auto fit = [&](const arrow::FieldVector& table, Dialect dialect) -> std::string {
+    auto plan = MUST(IngestStreamAdapter::MakePlan(*rows, {}, dialect, false));
+    const auto fits = IngestStreamAdapter::FitInto(*arrow::schema(table), dialect, &plan);
+    return fits.ok() ? plan.schema->ToString(false) + " from " + std::to_string(plan.columns[0]) + (plan.partial ? ", partial" : "") : fits.message();
+  };
+  const arrow::FieldVector table = {column("a", arrow::int64(), "int8"), column("b", arrow::int64(), "int8")};
+  CHECK(fit(table, Dialect::kDuckDb) == "a: int64\nB: int64 from 1");  // the names in any letter case, and 0.5 is not to become 0
+  CHECK(fit(table, Dialect::kPostgres).starts_with("The table has no column named 'B'. It has: a, b"));
+  CHECK(fit({column("B", arrow::int64(), "int8"), column("a", arrow::int64(), "int8"), column("c", arrow::int64(), "int8")}, Dialect::kPostgres) == "B: int64\na: int64 from 0");
+  CHECK(fit({column("a", arrow::int64()), column("b", arrow::int64()), column("c", arrow::int64())}, Dialect::kMySql) == "a: int64\nB: int64 from 1, partial");
+  CHECK(fit({column("a", arrow::int64()), column("c", arrow::int64())}, Dialect::kOther) == "B: double\na: int32 from 0");  // not known well enough to judge
+
+  using mcp::adbc::detail::TypeForPostgres;
+  const auto given = [](std::shared_ptr<arrow::DataType> from, const char* name, std::shared_ptr<arrow::DataType> to, int modifier = -1) {
+    const auto type = TypeForPostgres(from, name, modifier, *to);
+    return type == nullptr ? std::string("no") : type->ToString();
+  };
+  CHECK(given(arrow::int32(), "int8", arrow::int64()) == "int64" && given(arrow::float64(), "int8", arrow::int64()) == "int64" && given(arrow::timestamp(arrow::TimeUnit::MICRO), "int8", arrow::int64()) == "no");
+  CHECK(given(arrow::float64(), "numeric", arrow::utf8()) == "decimal256(76, 38)" && given(arrow::decimal128(5, 2), "numeric", arrow::utf8()) == "decimal128(5, 2)");
+  CHECK(given(arrow::float64(), "numeric", arrow::utf8(), 655366) == "decimal128(10, 2)" && given(arrow::date32(), "numeric", arrow::utf8()) == "no");
+  CHECK(given(arrow::utf8(), "uuid", arrow::fixed_size_binary(16)) == "extension<arrow.uuid>" && given(arrow::fixed_size_binary(16), "uuid", arrow::fixed_size_binary(16)) == "fixed_size_binary[16]");
+  CHECK(given(arrow::timestamp(arrow::TimeUnit::MICRO, "UTC"), "date", arrow::date32()) == "no" && given(arrow::date64(), "date", arrow::date32()) == "date32[day]");
+  CHECK(given(arrow::timestamp(arrow::TimeUnit::NANO), "timestamp", arrow::timestamp(arrow::TimeUnit::MICRO)) == "timestamp[us]");
+  CHECK(given(arrow::utf8(), "mood", arrow::utf8()) == "string" && given(arrow::float64(), "posint", arrow::int32()) == "int32" && given(arrow::utf8(), "pair", arrow::struct_({})) == "no");
+  CHECK(given(arrow::list(arrow::int64()), "_int4", arrow::list(arrow::int32())) == "list<item: int32>" && given(arrow::list(arrow::boolean()), "_int4", arrow::list(arrow::int32())) == "no");
+  CHECK(given(arrow::int64(), "money", arrow::int64()) == "no" && given(arrow::utf8(), "unnamed<oid:16395>", arrow::binary()) == "string");
+
+  // numeric(p, s) as PostgreSQL keeps it: 655366 is (10, 2), and a negative scale is possible.
+  const auto numeric = [](const char* modifier, Dialect dialect) {
+    const auto type = mcp::adbc::detail::NumericType(*arrow::field("x", arrow::utf8(), true, arrow::key_value_metadata({{"ADBC:postgresql:typname", "numeric"}, {"POSTGRESQL:typmod", modifier}})), dialect);
+    return type == nullptr ? std::string("text") : type->ToString();
+  };
+  CHECK(numeric("655366", Dialect::kDuckDb) == "decimal128(10, 2)" && numeric("133122", Dialect::kDuckDb) == "decimal128(2, -2)");
+  CHECK(numeric("-1", Dialect::kDuckDb) == "text" && numeric("-1", Dialect::kPostgres) == "decimal256(76, 38)" && numeric("655366", Dialect::kSqlite) == "text");
+  CHECK(numeric("3276804", Dialect::kPostgres) == "decimal256(50, 0)" && numeric("3276804", Dialect::kDuckDb) == "text");
+}
+
+/// A value that is converted for a table is the same value there, or the load fails.
+void TestConversions() {
+  using arrow::TimeUnit;
+  const auto day = arrow::timestamp(TimeUnit::MICRO);
+  const auto becomes = [](const std::shared_ptr<arrow::DataType>& from, const char* value, const std::shared_ptr<arrow::DataType>& to) -> std::string {
+    const auto array = Json(from, ("[" + std::string(value) + ", null]").c_str());
+    CHECK(mcp::adbc::detail::Convertible(*from, *to) || to->id() == arrow::Type::EXTENSION || arrow::is_list_like(to->id()));
+    const auto made = mcp::adbc::detail::ConvertTo(array, to, arrow::default_memory_pool());
+    if (!made.ok()) return "no";
+    CHECK((*made)->type()->Equals(*to) && (*made)->ValidateFull().ok() && (*made)->IsNull(1));
+    return MUST((*made)->GetScalar(0))->ToString();
+  };
+  const auto money = arrow::decimal128(10, 2);
+  CHECK(becomes(arrow::float64(), "12.5", money) == "12.50" && becomes(arrow::float64(), "0.1", arrow::decimal256(76, 38)).starts_with("0.1000"));
+  CHECK(becomes(arrow::float64(), "30.555", money) == "no" && becomes(arrow::float64(), "1e20", money) == "no" && becomes(arrow::float32(), "0.1", money) == "0.10");
+  CHECK(becomes(arrow::int64(), "5", money) == "5.00" && becomes(arrow::int64(), "123456789", money) == "no" && becomes(arrow::utf8(), "\"1.2399\"", money) == "no");
+  CHECK(becomes(arrow::decimal128(12, 4), "\"1.2300\"", money) == "1.23" && becomes(arrow::decimal128(12, 4), "\"1.2399\"", money) == "no");
+  CHECK(becomes(arrow::utf8(), "\"30.5\"", arrow::int64()) == "no" && becomes(arrow::utf8(), "\"30\"", arrow::int64()) == "30" && becomes(arrow::float64(), "30.5", arrow::int64()) == "no");
+  CHECK(becomes(arrow::int64(), "1", arrow::boolean()) == "true" && becomes(arrow::int64(), "2", arrow::boolean()) == "no");
+  CHECK(becomes(day, "\"2024-05-01\"", arrow::date32()) == "2024-05-01" && becomes(day, "\"2024-05-01 00:00:01\"", arrow::date32()) == "no");
+  CHECK(becomes(day, "\"2024-05-01 10:00:00.5\"", arrow::timestamp(TimeUnit::SECOND)) == "no" && becomes(day, "\"2024-05-01 10:00:00\"", arrow::timestamp(TimeUnit::SECOND)) == "2024-05-01 10:00:00");
+  CHECK(becomes(arrow::utf8(), "\"08:30:00.25\"", arrow::time64(TimeUnit::MICRO)) == "08:30:00.250000" && becomes(arrow::utf8(), "\"08:30:00.25\"", arrow::time32(TimeUnit::SECOND)) == "no");
+  CHECK(becomes(arrow::utf8(), "\"25:00\"", arrow::time32(TimeUnit::SECOND)) == "no");
+  CHECK(becomes(arrow::list(arrow::float64()), "[0.5, null]", arrow::list(money)) == "list<item: decimal128(10, 2)>[0.50, null]" &&
+        becomes(arrow::list(arrow::float64()), "[0.555]", arrow::list(money)) == "no");
+  const auto uuid = arrow::extension::uuid();
+  for (const char* text : {"\"6BA7B810-9dad-11d1-80b4-00c04fd430c8\"", "\"6ba7b8109dad11d180b400c04fd430c8\""}) {
+    const auto made = MUST(mcp::adbc::detail::ConvertTo(Json(arrow::utf8(), ("[" + std::string(text) + "]").c_str()), uuid, arrow::default_memory_pool()));
+    CHECK(static_cast<const arrow::FixedSizeBinaryArray&>(*static_cast<const arrow::ExtensionArray&>(*made).storage()).GetView(0) == std::string_view("\x6b\xa7\xb8\x10\x9d\xad\x11\xd1\x80\xb4\x00\xc0\x4f\xd4\x30\xc8", 16));
+  }
+  CHECK(becomes(arrow::utf8(), "\"6ba7b810-9dad-11d1-80b4\"", uuid) == "no" && becomes(arrow::utf8(), "\"6ba7b810-9dad-11d1-80b4-00c04fd430cx\"", uuid) == "no");
+
+  // Digits of a second that a column does not keep.
+  const auto fits = [&](const char* value, int digits) { return mcp::adbc::detail::CheckDigits(*Json(day, ("[null, \"" + std::string(value) + "\"]").c_str()), digits).ok(); };
+  CHECK(fits("2024-05-01 23:59:59.9", 1) && !fits("2024-05-01 23:59:59.95", 1) && fits("2024-05-01 23:59:59", 0) && !fits("1969-12-31 23:59:59.5", 0) && fits("2024-05-01 23:59:59.999999", -1));
+}
+
 void TestWhatIsTrusted() {
   using mcp::adbc::FlightLocationAllowed;
   for (const char* here : {"grpc+unix:///run/user/1000/x.sock", "grpc+tcp://127.0.0.1:8815", "grpc://localhost:1", "grpc+tcp://[::1]:9", "grpc+tls://LOCALHOST:443"}) {
@@ -300,6 +457,10 @@ int main() {
   TestLayouts();
   TestPlan();
   TestSharedCursor();
+  TestStatements();
+  TestTargets();
+  TestFitting();
+  TestConversions();
   TestWhatIsTrusted();
   if (g_failures != 0) {
     std::fprintf(stderr, "adbc_ingest: %d check(s) failed\n", g_failures);

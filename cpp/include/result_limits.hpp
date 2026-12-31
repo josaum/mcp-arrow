@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -30,11 +31,14 @@ struct Limits {
 /// What a source returned, before it becomes a handle.
 struct Fetched {
   std::shared_ptr<arrow::Schema> schema;
-  BatchVector batches;
+  BatchVector batches = {};
   int64_t rows = 0;
   int64_t bytes = 0;           // what the batches keep in memory
   bool truncated = false;      // the source had more than the limits let through
   int64_t rows_affected = -1;  // for statements that change data, when the driver says
+  std::string remark = {};     // anything else the caller should know, as sentences
+  std::string lost = {};       // why the rows of a statement that has changed data are not here
+  bool pooled = false;         // the batches were allocated from the pool that has a limit
 };
 
 /// Counts the memory that batches keep alive.
@@ -165,6 +169,7 @@ class Collector {
       const int64_t added = ledger_.Add(**copy);
       if (added <= bytes) {
         Keep(std::move(*copy), added);
+        out_.pooled = true;
         return fit;
       }
       ledger_.Remove(**copy);

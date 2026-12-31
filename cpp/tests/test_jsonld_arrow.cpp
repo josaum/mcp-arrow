@@ -2,6 +2,8 @@
 
 #include "jsonld_arrow.hpp"
 
+#include <arrow/extension/bool8.h>
+#include <arrow/extension/uuid.h>
 #include <arrow/json/from_string.h>
 
 #include <cstdio>
@@ -57,6 +59,148 @@ void TestJsonText() {
   CHECK_EQ(cell.Finish(), "\"9007199254740993\"");
 }
 
+/// Row `i` of an array as JSON, or the error.
+std::string Json(const arrow::Array& array, int64_t i = 0, const JsonValueOptions& options = {}) {
+  FastJsonWriter w;
+  const auto status = WriteJsonValue(array, i, w, options);
+  return status.ok() ? w.Finish() : status.CodeAsString();
+}
+
+/// Every row of an array as JSON.
+std::string AllJson(const arrow::Array& array) {
+  std::string out;
+  for (int64_t i = 0; i < array.length(); ++i) out += (i == 0 ? "" : " ") + Json(array, i);
+  return out;
+}
+
+void TestValues() {
+  using arrow::field;
+  // Decimals are digits, never an exponent.
+  CHECK_EQ(AllJson(*Array(arrow::decimal128(20, 10), R"(["0.0000000001", "-0.0000001500", "0.0000000000", "123.4500000000", null])")),
+           R"("0.0000000001" "-0.0000001500" "0.0000000000" "123.4500000000" null)");
+  CHECK_EQ(detail::PlainDecimal("12", -2), "1200");
+  CHECK_EQ(detail::PlainDecimal("0", -2), "0");
+  CHECK_EQ(detail::PlainDecimal("-999", -2), "-99900");
+  CHECK_EQ(detail::PlainDecimal("5", 1), "0.5");
+  CHECK_EQ(detail::PlainDecimal("-5", 3), "-0.005");
+  CHECK_EQ(detail::PlainDecimal("12345", 5), "0.12345");
+  CHECK_EQ(detail::PlainDecimal("123456", 5), "1.23456");
+  CHECK_EQ(AllJson(*Array(arrow::decimal256(50, 2), R"(["0.01", "-999999999999999999999999999999999999999999999999.99"])")),
+           R"("0.01" "-999999999999999999999999999999999999999999999999.99")");
+  CHECK_EQ(AllJson(*Array(arrow::decimal32(7, 2), R"(["-0.05"])")) + AllJson(*Array(arrow::decimal64(12, 2), R"(["9999999999.99"])")), R"("-0.05""9999999999.99")");
+  // A scale is any number, and is not written out when it is absurd.
+  const auto absurd = Array(arrow::int64(), "[7, 0]")->data()->Copy();
+  absurd->type = arrow::decimal128(5, 2'000'000'000);
+  absurd->length = 1;
+  CHECK(Json(*arrow::MakeArray(absurd)).size() < 60);
+
+  // A length of time carries its unit.
+  CHECK_EQ(AllJson(*Array(arrow::duration(arrow::TimeUnit::SECOND), "[86400, -1, 0]")), R"("PT86400S" "-PT1S" "PT0S")");
+  CHECK_EQ(AllJson(*Array(arrow::duration(arrow::TimeUnit::MILLI), "[1500, -1]")), R"("PT1.500S" "-PT0.001S")");
+  CHECK_EQ(AllJson(*Array(arrow::duration(arrow::TimeUnit::NANO), "[1500000001]")), R"("PT1.500000001S")");
+  CHECK_EQ(AllJson(*Array(arrow::timestamp(arrow::TimeUnit::SECOND), "[0, 4611686018427387904]")), R"("1970-01-01T00:00:00" "<value out of range: 4611686018427387904>")");
+
+  // UUIDs and one-byte booleans are not what they are stored as.
+  const auto uuids = arrow::ExtensionType::WrapArray(arrow::extension::uuid(), Array(arrow::fixed_size_binary(16), R"(["0123456789abcdef", null])"));
+  CHECK_EQ(AllJson(*uuids), R"("30313233-3435-3637-3839-616263646566" null)");
+  CHECK_EQ(AllJson(*arrow::ExtensionType::WrapArray(arrow::extension::bool8(), Array(arrow::int8(), "[1, 0, null, -1]"))), "true false null true");
+
+  // Dictionaries, runs and unions are written as the value they stand for, also inside one another and in slices.
+  const auto words = arrow::dictionary(arrow::int8(), arrow::utf8());
+  CHECK_EQ(AllJson(*arrow::DictionaryArray::FromArrays(words, Array(arrow::int8(), "[1, 0, null, 2]"), Array(arrow::utf8(), R"(["a", "b", null])")).ValueOrDie()),
+           R"("b" "a" null null)");
+  for (const auto& ends : {arrow::int16(), arrow::int32(), arrow::int64()}) {
+    const auto runs = arrow::RunEndEncodedArray::Make(6, Array(ends, "[2, 3, 6]"), Array(arrow::utf8(), R"(["tea", null, "x\"y"])")).ValueOrDie();
+    CHECK_EQ(AllJson(*runs), R"("tea" "tea" null "x\"y" "x\"y" "x\"y")");
+    CHECK_EQ(AllJson(*runs->Slice(1, 3)), R"("tea" null "x\"y")");
+    const auto listed = arrow::ListArray::FromArrays(*Array(arrow::int32(), "[0, 4, 6]"), *runs).ValueOrDie();
+    CHECK_EQ(AllJson(*listed), R"(["tea","tea",null,"x\"y"] ["x\"y","x\"y"])");
+  }
+  const std::vector<std::string> member_names = {"i", "s"};
+  const arrow::ArrayVector members = {Array(arrow::int64(), "[5, null, 7]"), Array(arrow::utf8(), R"(["u", "v", "w"])")};
+  const auto dense = arrow::DenseUnionArray::Make(*Array(arrow::int8(), "[0, 1, 0, 0, 1]"), *Array(arrow::int32(), "[0, 1, 1, 2, 0]"), members, member_names).ValueOrDie();
+  CHECK_EQ(AllJson(*dense), R"(5 "v" null 7 "u")");
+  CHECK_EQ(AllJson(*dense->Slice(1, 3)), R"("v" null 7)");
+  const auto sparse = arrow::SparseUnionArray::Make(*Array(arrow::int8(), "[0, 1, 0]"), members, member_names).ValueOrDie();
+  CHECK_EQ(AllJson(*sparse), R"(5 "v" 7)");
+  CHECK_EQ(AllJson(*sparse->Slice(1)), R"("v" 7)");
+
+  // No member of an object hides another one.
+  const auto twice = arrow::StructArray::Make({Array(arrow::int8(), "[1]"), Array(arrow::int8(), "[2]"), Array(arrow::int8(), "[3]")},
+                                              arrow::FieldVector{field("k", arrow::int8()), field("k", arrow::int8()), field("k_2", arrow::int8())}).ValueOrDie();
+  CHECK_EQ(Json(*twice), R"({"k":1,"k_3":2,"k_2":3})");
+  CHECK_EQ(AllJson(*Array(arrow::map(arrow::utf8(), arrow::int8()), R"([[["a", 1], ["b", 2]], [["a", 1], ["a", 2]], [], null])")),
+           R"({"a":1,"b":2} [{"key":"a","value":1},{"key":"a","value":2}] {} null)");
+  CHECK_EQ(Json(*Array(arrow::map(arrow::int8(), arrow::utf8()), R"([[[1, "a"]]])")), R"([{"key":1,"value":"a"}])");
+  CHECK_EQ(Json(*Array(arrow::map(arrow::utf8_view(), arrow::int8()), R"([[["a", 1]]])")), R"({"a":1})");
+
+  // Nothing Arrow reads is nested too deep to be written, unless a limit is asked for.
+  auto deep = Array(arrow::int8(), "[7]");
+  for (int i = 0; i < 64; ++i) deep = arrow::ListArray::FromArrays(*Array(arrow::int32(), "[0, 1]"), *deep).ValueOrDie();
+  CHECK_EQ(Json(*deep), std::string(64, '[') + "7" + std::string(64, ']'));
+  JsonValueOptions shallow;
+  shallow.max_depth = 2;
+  CHECK_EQ(Json(*deep, 0, shallow), R"([[["..."]]])");
+
+  // Bytes are encoded as far as they are written.
+  JsonValueOptions brief;
+  brief.max_string_bytes = 10;
+  CHECK_EQ(Json(*Array(arrow::binary(), R"(["abcdefghijklmnopqrstuvwxyz"])"), 0, brief), R"("YWJjZGVmZ2...")");
+  CHECK_EQ(Json(*Array(arrow::binary(), R"(["abcdef"])"), 0, brief), R"("YWJjZGVm")");
+}
+
+void TestBudget() {
+  // A list of a trillion nulls takes no memory at all in Arrow. Writing it stops at the limit, not after it.
+  const auto type = arrow::large_list(arrow::null());
+  auto offsets = Array(arrow::int64(), "[0, 1099511627776]");
+  const auto bomb = arrow::MakeArray(arrow::ArrayData::Make(type, 1, {nullptr, offsets->data()->buffers[1]}, {arrow::ArrayData::Make(arrow::null(), int64_t{1} << 40, {nullptr}, int64_t{1} << 40)}));
+  JsonValueOptions bounded;
+  bounded.max_bytes = 1000;
+  FastJsonWriter w;
+  CHECK(WriteJsonValue(*bomb, 0, w, bounded).IsCapacityError() && w.size() < 1100);
+  FastJsonWriter in_row;
+  const auto row = arrow::RecordBatch::Make(arrow::schema({arrow::field("id", arrow::int8()), arrow::field("bomb", type)}), 1, {Array(arrow::int8(), "[1]"), bomb});
+  CHECK(WriteJsonRow(*row, 0, {"id", "bomb"}, in_row, bounded).IsCapacityError() && in_row.size() < 1100);
+  bounded.max_list_items = 16;
+  CHECK_EQ(Json(*bomb, 0, bounded), R"("[1099511627776 items]")");
+  DecodeOptions document;
+  document.max_bytes = 5000;
+  CHECK(DecodeFramedEntities(*row->schema(), {row}, document).status().IsCapacityError());
+
+  // What was in the writer before counts, and exactly the limit is still within it.
+  const auto text = Array(arrow::utf8(), R"(["12345678"])");
+  for (const size_t limit : {size_t{12}, size_t{13}, size_t{14}}) {
+    FastJsonWriter held;
+    held.WriteRaw("abcd");
+    bounded = {};
+    bounded.max_bytes = limit;
+    const auto record = arrow::RecordBatch::Make(arrow::schema({arrow::field("", arrow::utf8())}), 1, {text});
+    CHECK(WriteJsonRow(*record, 0, {""}, held, bounded).ok() == false);
+  }
+  const auto record = arrow::RecordBatch::Make(arrow::schema({arrow::field("t", arrow::utf8())}), 1, {text});
+  bounded.max_bytes = std::string(R"({"t":"12345678"})").size();
+  FastJsonWriter exact;
+  CHECK(WriteJsonRow(*record, 0, {"t"}, exact, bounded).ok());
+  bounded.max_bytes -= 1;
+  FastJsonWriter over;
+  CHECK(WriteJsonRow(*record, 0, {"t"}, over, bounded).IsCapacityError());
+}
+
+void TestNames() {
+  const auto unique = [](std::initializer_list<const char*> names) {
+    arrow::FieldVector fields;
+    for (const char* name : names) fields.push_back(arrow::field(name, arrow::int8()));
+    std::string out;
+    for (const auto& name : UniqueFieldNames(fields)) out += (out.empty() ? "" : ",") + name;
+    return out;
+  };
+  CHECK_EQ(unique({"id", "id", "id"}), "id,id_2,id_3");
+  CHECK_EQ(unique({"id", "id_2", "id"}), "id,id_2,id_3");
+  CHECK_EQ(unique({"id", "id", "id_2"}), "id,id_3,id_2");  // the third column keeps its name, and the second does not get it
+  CHECK_EQ(unique({"id_2", "id", "id", "id_3", "id"}), "id_2,id,id_4,id_3,id_5");
+  CHECK_EQ(unique({"a", "b"}), "a,b");
+}
+
 void TestTemplateExpansion() {
   // The examples of RFC 6570, sections 1.2 and 3.2.
   CHECK_EQ(Expand("{var}", {"value"}), "value");
@@ -79,6 +223,20 @@ void TestTemplateExpansion() {
   CHECK(!Rfc6570Template::Parse("{/path}").ok());
   CHECK(!Rfc6570Template::Parse("{var:3}").ok());
   CHECK(!Rfc6570Template::Parse("{list*}").ok());
+  CHECK(!Rfc6570Template::Parse("").ok());
+  // Names (section 2.3). What is not a letter, a digit or "_" is percent-encoded, and stands for the character.
+  for (const char* wrong : {"{a..b}", "{.a}", "{a.}", "{a b}", "{a-b}", "{a%2}", "{a,}", "{,a}", "{caf\xc3\xa9}"}) CHECK(!Rfc6570Template::Parse(wrong).ok());
+  const auto named = Rfc6570Template::Parse("{first%20name,user%2Did,a.b_1}/{first%20name}").ValueOrDie();
+  CHECK((named.variables() == std::vector<std::string>{"first name", "user-id", "a.b_1"}));
+  // Text beyond ASCII is written one way, wherever in the template it comes from (section 3.1).
+  CHECK_EQ(Expand("https://example.org/caf\xc3\xa9/{v}", {"caf\xc3\xa9"}), "https://example.org/caf%C3%A9/caf%C3%A9");
+  // A template comes from the metadata of a file. Its size is bounded, and so is the time it takes.
+  std::string many;
+  for (int i = 0; i < 100000; ++i) many += "{v" + std::to_string(i) + "}";
+  CHECK(!Rfc6570Template::Parse(many).ok());
+  many = "{v0";
+  for (int i = 1; i < 100000; ++i) many += ",v" + std::to_string(i);
+  CHECK(Rfc6570Template::Parse(many + "}").ValueOrDie().variables().size() == 100000);
   // What stands outside the expressions goes into every IRI as it is, so it must be fit for one.
   for (const char* unfit : {"a b/{x}", "a\tb{x}", "<{x}>", "say \"{x}\"", "100%/{x}", "a%2/{x}", "{x}%", "a\\{x}", "{x}|{y}", "{x}^", "`{x}`"}) {
     CHECK(!Rfc6570Template::Parse(unfit).ok());
@@ -144,6 +302,28 @@ void TestTemplateExtraction() {
   CHECK(pair.ExtractIndexed("geo:52.5,13.4", values, arena));
   CHECK(values[0] == "52.5" && values[1] == "13.4");
   CHECK(!pair.ExtractIndexed("geo:52.5", values, arena));
+
+  // A value may contain the text that comes after it.
+  const auto both_ways = [&](const char* text, std::vector<std::string_view> given) {
+    const auto parsed = Rfc6570Template::Parse(text).ValueOrDie();
+    std::string expanded;
+    parsed.ExpandIndexed(given, expanded);
+    std::vector<std::string_view> found(given.size());
+    return parsed.ExtractIndexed(expanded, found, arena) && found == given;
+  };
+  CHECK(both_ways("https://example.org/files/{name}.json", {"report.json"}));
+  CHECK(both_ways("https://example.org/{id}-v1", {"a-v1"}));
+  CHECK(both_ways("https://example.org{+path}/here", {"/a/here/b"}));
+  CHECK(both_ways("https://example.org/{+path}/{id}", {"a/b/c", "d"}));
+  CHECK(both_ways("{a}/{+b}/{a}", {"x", "y/x/z"}));
+  // Where several answers expand to the same IRI, the first values are the shortest.
+  const auto dashes = Rfc6570Template::Parse("{a}-{b}").ValueOrDie();
+  CHECK(dashes.ExtractIndexed("x-y-z", values, arena) && values[0] == "x" && values[1] == "y-z");
+  // It gives up rather than try everything.
+  std::string wide = "{a}";
+  for (int i = 0; i < 12; ++i) wide += "-{" + std::string(1, static_cast<char>('b' + i)) + "}";
+  std::array<std::string_view, 13> many;
+  CHECK(!Rfc6570Template::Parse(wide + "!").ValueOrDie().ExtractIndexed(std::string(400, '-'), many, arena));
 }
 
 void TestCanonicalJson() {
@@ -156,6 +336,9 @@ void TestCanonicalJson() {
   CHECK_EQ(CanonicalJson(R"({"\u20ac":1,"\r":2,"\ufb33":3,"1":4,"\ud83d\ude00":5,"\u0080":6,"\u00f6":7})").ValueOrDie(),
            "{\"\\r\":2,\"1\":4,\"\xc2\x80\":6,\"\xc3\xb6\":7,\"\xe2\x82\xac\":1,\"\xf0\x9f\x98\x80\":5,\"\xef\xac\xb3\":3}");
   CHECK(!CanonicalJson("{not json").ok());
+  // The parser holds no integer beyond 64 bits. That is said, and not that this is no JSON.
+  CHECK(CanonicalJson("[18446744073709551616]").status().message().find("beyond 64 bits") != std::string::npos);
+  CHECK(VerifyContext(R"({"a": 1e999})").status().message().find("too large for a double") != std::string::npos);
 }
 
 void TestContexts() {
@@ -222,11 +405,20 @@ void TestFramedEntities() {
   bounded.max_bytes = all.size();
   CHECK_EQ(DecodeFramedEntities(*schema, {batch}, bounded, &report).ValueOrDie(), all);
   CHECK(report.rows == 3 && !report.cut_by_size);
+  bounded.max_bytes = all.size() - 1;  // the brackets that close the document count
+  CHECK(DecodeFramedEntities(*schema, {batch}, bounded, &report).ValueOrDie().size() <= bounded.max_bytes && report.rows == 2 && report.cut_by_size);
   bounded.max_bytes = all.size() - 10;
   const std::string fewer = DecodeFramedEntities(*schema, {batch->Slice(0, 2), batch->Slice(2)}, bounded, &report).ValueOrDie();
   CHECK(report.rows == 2 && report.cut_by_size && fewer.ends_with(R"({"@type":"Pet","name":"Tom"}]})") && fewer.size() <= bounded.max_bytes);
+  // When it is the context that leaves no room, that is what is said: with rows and without.
   bounded.max_bytes = 40;
-  CHECK(DecodeFramedEntities(*schema, {batch}, bounded, &report).status().IsCapacityError());
+  for (const auto& rows : {arrow::RecordBatchVector{batch}, arrow::RecordBatchVector{}}) {
+    const auto refused = DecodeFramedEntities(*schema, rows, bounded, &report).status();
+    CHECK(refused.IsCapacityError() && refused.message().find("context") != std::string::npos);
+  }
+  bounded.max_bytes = 80;
+  const auto no_row = DecodeFramedEntities(*schema, {batch}, bounded, &report).status();
+  CHECK(no_row.IsCapacityError() && no_row.message().starts_with("The first row alone does not fit"));
 
   // Names are data at every depth. None of them reads as a keyword, and no two of them become one.
   CHECK(LooksLikeKeyword("@id") && LooksLikeKeyword("_@id") && LooksLikeKeyword("__@") && LooksLikeKeyword("@"));
@@ -242,7 +434,8 @@ void TestFramedEntities() {
        Array(arrow::map(arrow::large_utf8(), arrow::int8()), R"([[["@type", 1], ["__@type", 2]]])")});
   CHECK(names->ValidateFull().ok());
   CHECK_EQ(DecodeFramedEntities(*names).ValueOrDie(),
-           R"({"@context":{"@version":1.1,"@vocab":"urn:mcp:arrow:column:"},"@graph":[{"_@id":"a","__@id":"b",)"
+           R"({"@context":{"@version":1.1,"@vocab":"urn:mcp:arrow:column:","s":{"@type":"@json"},"m":{"@type":"@json"},"big":{"@type":"@json"}},)"
+           R"("@graph":[{"_@id":"a","__@id":"b",)"
            R"("s":{"_@context":"https://x.example/c","__@context":"d","plain":"e"},)"
            R"("m":{"_@graph":[{"_@context":"f","__@context":"g","plain":"h"}],"k":[]},"big":{"_@type":1,"___@type":2}}]})");
   // As plain JSON, where "@" means nothing, a value keeps its names.
@@ -254,6 +447,65 @@ void TestFramedEntities() {
   const auto plain = arrow::RecordBatch::Make(arrow::schema({arrow::field("n", arrow::int32())}), 1, {Array(arrow::int32(), "[7]")});
   CHECK_EQ(DecodeFramedEntities(*plain).ValueOrDie(), R"({"@context":{"@version":1.1,"@vocab":"urn:mcp:arrow:column:"},"@graph":[{"n":7}]})");
 
+  // The context of a table that brings none says what JSON does not: datatypes, and IRIs for names that make none.
+  const auto context_of = [](arrow::FieldVector fields) {
+    std::vector<std::string> keys = UniqueFieldNames(fields);
+    std::string out = ColumnContext(*arrow::schema(std::move(fields)), &keys);
+    const std::string_view head = R"({"@version":1.1,"@vocab":"urn:mcp:arrow:column:")";
+    CHECK(out.starts_with(head));
+    out = out.substr(head.size(), out.size() - head.size() - 1);
+    for (const auto& key : keys) out += " " + key;
+    return out;
+  };
+  const auto xsd = [](const char* name) { return R"({"@type":"http://www.w3.org/2001/XMLSchema#)" + std::string(name) + "\"}"; };
+  CHECK_EQ(context_of({arrow::field("a", arrow::int32()), arrow::field("b", arrow::utf8()), arrow::field("c", arrow::boolean())}), " a b c");
+  CHECK_EQ(context_of({arrow::field("a", arrow::int64())}), ",\"a\":" + xsd("integer") + " a");
+  CHECK_EQ(context_of({arrow::field("a", arrow::float32())}), ",\"a\":" + xsd("double") + " a");
+  CHECK_EQ(context_of({arrow::field("a", arrow::decimal128(5, 2))}), ",\"a\":" + xsd("decimal") + " a");
+  CHECK_EQ(context_of({arrow::field("a", arrow::date32())}), ",\"a\":" + xsd("date") + " a");
+  CHECK_EQ(context_of({arrow::field("a", arrow::timestamp(arrow::TimeUnit::MICRO, "UTC"))}), ",\"a\":" + xsd("dateTime") + " a");
+  CHECK_EQ(context_of({arrow::field("a", arrow::dictionary(arrow::int8(), arrow::time32(arrow::TimeUnit::SECOND)))}), ",\"a\":" + xsd("time") + " a");
+  CHECK_EQ(context_of({arrow::field("a", arrow::run_end_encoded(arrow::int32(), arrow::binary()))}), ",\"a\":" + xsd("base64Binary") + " a");
+  CHECK_EQ(context_of({arrow::field("a", arrow::extension::uuid())}), " a");
+  CHECK_EQ(context_of({arrow::field("a", arrow::list(arrow::int8())), arrow::field("b", arrow::large_list_view(arrow::int8()))}), R"(,"a":{"@type":"@json"},"b":{"@type":"@json"} a b)");
+  CHECK_EQ(context_of({arrow::field("first name", arrow::utf8()), arrow::field("100%", arrow::utf8())}),
+           R"(,"first name":{"@id":"urn:mcp:arrow:column:first%20name"},"100%":{"@id":"urn:mcp:arrow:column:100%25"} first name 100%)");
+  CHECK_EQ(context_of({arrow::field("a b", arrow::int64())}), R"(,"a b":{"@id":"urn:mcp:arrow:column:a%20b","@type":"http://www.w3.org/2001/XMLSchema#integer"} a b)");
+  // With a ":" a name would read as an IRI, and gets another key; so does what looks like that key.
+  CHECK_EQ(context_of({arrow::field("dc:title", arrow::utf8()), arrow::field("dc%3Atitle", arrow::utf8()), arrow::field("a/b", arrow::utf8()), arrow::field("a / b", arrow::utf8())}),
+           " dc%3Atitle dc%253Atitle a/b a%20/%20b");
+  CHECK_EQ(context_of({arrow::field("urn", arrow::int64()), arrow::field("", arrow::int64())}), " urn ");  // no term can have these names
+
+  // A column's own text goes into an IRI: a UUID, JSON text with its quotes, a number. What has none names nothing.
+  const auto subject_of = [](const std::shared_ptr<arrow::Array>& column, const char* text = "urn:x:{v}") {
+    const auto one = arrow::RecordBatch::Make(arrow::schema({arrow::field("v", column->type())}, arrow::key_value_metadata({"jsonld:subject_template"}, {text})), 1, {column});
+    const auto written = DecodeFramedEntities(*one);
+    if (!written.ok()) return written.status().message();
+    const size_t at = written->find(R"("@graph":[{"@id":")");
+    return at == std::string::npos ? std::string("none") : written->substr(at + 18, written->find('"', at + 18) - at - 18);
+  };
+  CHECK_EQ(subject_of(arrow::ExtensionType::WrapArray(arrow::extension::uuid(), Array(arrow::fixed_size_binary(16), R"(["0123456789abcdef"])"))),
+           "urn:x:30313233-3435-3637-3839-616263646566");
+  CHECK_EQ(subject_of(Array(arrow::utf8(), R"(["a\"b\\c"])")), "urn:x:a%22b%5Cc");
+  CHECK_EQ(subject_of(Array(arrow::utf8_view(), R"(["short"])")), "urn:x:short");
+  CHECK_EQ(subject_of(Array(arrow::int64(), "[9007199254740993]")), "urn:x:9007199254740993");
+  CHECK_EQ(subject_of(Array(arrow::float64(), "[NaN]")), "none");
+  CHECK_EQ(subject_of(Array(arrow::float64(), "[Inf]")), "none");
+  CHECK_EQ(subject_of(Array(arrow::utf8(), "[null]")), "none");
+  CHECK_EQ(subject_of(arrow::DictionaryArray::FromArrays(arrow::dictionary(arrow::int8(), arrow::utf8()), Array(arrow::int8(), "[0]"), Array(arrow::utf8(), "[null]")).ValueOrDie()), "none");
+  CHECK(subject_of(Array(arrow::list(arrow::int8()), "[[1]]")).find("has no text for an IRI") != std::string::npos);
+  CHECK(subject_of(Array(arrow::struct_({arrow::field("a", arrow::int8())}), R"([{"a": 1}])")).find("has no text for an IRI") != std::string::npos);
+
+  // References: one for each item of a list, whatever is null left out.
+  const auto refer = arrow::key_value_metadata({"jsonld:iri_template"}, {"https://example.org/user/{id}"});
+  const auto friends = arrow::RecordBatch::Make(
+      arrow::schema({arrow::field("friends", arrow::list(arrow::utf8()))->WithMetadata(refer), arrow::field("boss", arrow::int64())->WithMetadata(refer)}), 3,
+      {Array(arrow::list(arrow::utf8()), R"([["grace", "linus"], [], null])"), Array(arrow::int64(), "[7, null, 8]")});
+  CHECK_EQ(DecodeFramedEntities(*friends).ValueOrDie(),
+           R"({"@context":{"@version":1.1,"@vocab":"urn:mcp:arrow:column:"},"@graph":[)"
+           R"({"friends":[{"@id":"https://example.org/user/grace"},{"@id":"https://example.org/user/linus"}],"boss":{"@id":"https://example.org/user/7"}},)"
+           R"({"friends":[]},{"boss":{"@id":"https://example.org/user/8"}}]})");
+
   // A context that was changed after it was pinned, a remote one, and a template over a missing column.
   const auto with = [&](std::vector<std::string> keys, std::vector<std::string> values) {
     return batch->ReplaceSchemaMetadata(arrow::key_value_metadata(std::move(keys), std::move(values)));
@@ -261,6 +513,7 @@ void TestFramedEntities() {
   CHECK(!DecodeFramedEntities(*with({"jsonld:context", "jsonld:context_sha256"}, {R"({"@vocab":"https://evil.example/"})", context.sha256})).ok());
   CHECK(!DecodeFramedEntities(*with({"jsonld:context"}, {R"("https://evil.example/c.jsonld")"})).ok());
   CHECK(!DecodeFramedEntities(*with({"jsonld:subject_template"}, {"https://example.org/{nope}"})).ok());
+  CHECK(!DecodeFramedEntities(*with({"jsonld:type"}, {"@json"})).ok());
 }
 
 void TestRdfQuads() {
@@ -327,7 +580,17 @@ void TestRdfQuads() {
   CHECK(!DecodeRdfQuads(*hole, &quads).ok());
   CHECK(!DecodeJsonLd(*arrow::schema({}, arrow::key_value_metadata({"jsonld:layout"}, {"triples"})), {}).ok());
 
-  // A term that is no IRI is refused where it would be read as a keyword. As a literal it is text like any other.
+  // A column that is there twice is not the same as one that is missing.
+  const auto text_field = [](const char* name) { return arrow::field(name, arrow::utf8()); };
+  for (const char* repeated : {"subject", "graph"}) {
+    const auto one = Array(arrow::utf8(), R"(["urn:x"])");
+    const auto two = arrow::RecordBatch::Make(arrow::schema({text_field("subject"), text_field("predicate"), text_field("object"), text_field("graph"), text_field(repeated)}), 1, {one, one, one, one, one});
+    const auto refused = DecodeRdfQuads(*two, &quads);
+    CHECK(!refused.ok() && refused.message().find("2 columns named") != std::string::npos);
+  }
+
+  // Every term is what RDF has in its place: readers drop a statement with anything else, or refuse the document.
+  // As a literal it is text like any other.
   const auto terms = [&](const char* subject, const char* predicate, const char* object, const char* datatype, const char* graph) {
     const auto text = [](const char* value) { return Array(arrow::utf8(), value == nullptr ? std::string("[null]") : "[\"" + std::string(value) + "\"]"); };
     return arrow::RecordBatch::Make(arrow::schema({arrow::field("subject", arrow::utf8()), arrow::field("predicate", arrow::utf8()), arrow::field("object", arrow::utf8()),
@@ -341,7 +604,16 @@ void TestRdfQuads() {
   CHECK(!DecodeRdfQuads(*terms("urn:s", "urn:p", "@graph", nullptr, nullptr), &quads).ok());
   CHECK(!DecodeRdfQuads(*terms("urn:s", "urn:p", "o", "@json", nullptr), &quads).ok());
   CHECK(!DecodeRdfQuads(*terms("urn:s", "urn:p", "urn:o", nullptr, "@default"), &quads).ok());
+  for (const char* no_iri : {"name", "_:p", "", "https://example.org/a b", "https://example.org/<x>", "1a:b", ":x", "//example.org/x"}) {
+    CHECK(!DecodeRdfQuads(*terms("urn:s", no_iri, "urn:o", nullptr, nullptr), &quads).ok());
+  }
+  CHECK(!DecodeRdfQuads(*terms("", "urn:p", "urn:o", nullptr, nullptr), &quads).ok());
+  CHECK(!DecodeRdfQuads(*terms("urn:s", "urn:p", "Ada", nullptr, nullptr), &quads).ok());
+  CHECK(!DecodeRdfQuads(*terms("_:", "urn:p", "urn:o", nullptr, nullptr), &quads).ok());
   CHECK(quads.size() == 1);
+  CHECK(DecodeRdfQuads(*terms("_:b0", "http://example.org/caf\xc3\xa9", "_:b1", nullptr, "_:g"), &quads).ok());
+  CHECK(DecodeRdfQuads(*terms("urn:s", "mailto:x", "any text at all", "", ""), &quads).ok());
+  CHECK(quads.size() == 3);
 
   // A document is as long as it is written. A control character is one byte in the table and six in
   // JSON; a subject that many statements share is written once.
@@ -404,6 +676,9 @@ void TestRdfQuads() {
 
 int main() {
   TestJsonText();
+  TestValues();
+  TestBudget();
+  TestNames();
   TestTemplateExpansion();
   TestTemplateExtraction();
   TestCanonicalJson();

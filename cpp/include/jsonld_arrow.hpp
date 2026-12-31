@@ -11,7 +11,7 @@
 //     jsonld:subject_template  framed_entities. A template over column names, such as
 //                              "https://example.org/customer/{id}". It gives each row its @id.
 //     jsonld:context           framed_entities. The @context, as JSON text. Without one, columns become
-//                              properties under kDefaultVocab.
+//                              properties under kDefaultVocab: see ColumnContext.
 //     jsonld:context_sha256    The SHA-256 of that context in canonical form (see CanonicalJson). When it
 //                              is there, a context that does not match is refused.
 //     jsonld:type              framed_entities. The @type of every row.
@@ -19,7 +19,8 @@
 //   and on a field:
 //
 //     jsonld:iri_template      A template with one variable. The column holds what the variable stands
-//                              for ("pet-nutrition"), and reads as a reference to the expanded IRI.
+//                              for ("pet-nutrition"), and reads as a reference to the expanded IRI. In a
+//                              list column, each item does.
 //
 // The metadata travels with the Arrow schema, in files and over every transport, so any consumer of the
 // table can make the same nodes.
@@ -32,6 +33,7 @@
 
 #include <arrow/api.h>
 #include <arrow/util/base64.h>
+#include <arrow/util/decimal.h>
 #include <arrow/util/float16.h>
 #include <openssl/evp.h>
 
@@ -48,6 +50,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -206,11 +209,16 @@ struct JsonValueOptions {
   size_t max_string_bytes = std::numeric_limits<size_t>::max();
   /// Longer lists are written as the string "[N items]".
   int64_t max_list_items = std::numeric_limits<int64_t>::max();
-  /// Values nested deeper than this are written as the string "...".
-  int max_depth = 32;
+  /// Values nested deeper than this are written as the string "...". Without a limit of one's own that never
+  /// happens: Arrow reads nothing, from a file or a stream, that is nested deeper than 64.
+  int max_depth = 128;
   /// Write the names of struct fields and the keys of maps so that none can be read as a JSON-LD keyword:
   /// see LooksLikeKeyword. For values that become part of a JSON-LD document.
   bool escape_keywords = false;
+  /// The most the writer may hold, counting what it held before. A value that goes past it is a CapacityError,
+  /// raised while the value is written and not after: how much a cell takes in Arrow says little about how
+  /// much it takes as JSON. A list of a billion nulls takes nothing at all.
+  size_t max_bytes = std::numeric_limits<size_t>::max();
 };
 
 /// True for a name that a JSON-LD document must not use for data: "@" and what follows, after any number
@@ -222,7 +230,129 @@ inline bool LooksLikeKeyword(std::string_view name) {
   return at != std::string_view::npos && name[at] == '@';
 }
 
+/// Names for fields that are safe as the keys of one JSON object: a repeated name gets a number ("id",
+/// "id_2"), as SQL joins often select the same name twice. No field gets a name that another one has.
+inline std::vector<std::string> UniqueFieldNames(const arrow::FieldVector& fields) {
+  std::unordered_set<std::string> taken;
+  for (const auto& field : fields) taken.insert(field->name());
+  std::unordered_map<std::string, int> uses;
+  std::vector<std::string> names;
+  names.reserve(fields.size());
+  for (const auto& field : fields) {
+    std::string name = field->name();
+    if (int& n = uses[name]; ++n > 1) {
+      while (!taken.insert(name = field->name() + "_" + std::to_string(n)).second) ++n;
+    }
+    names.push_back(std::move(name));
+  }
+  return names;
+}
+
 namespace detail {
+
+/// True while the text is within `budget` and stays there with `next` more bytes.
+inline bool HasRoom(const FastJsonWriter& w, size_t budget, size_t next) { return w.size() <= budget && next <= budget - w.size(); }
+
+inline arrow::Status NoRoom(size_t budget) { return arrow::Status::CapacityError("This takes more than ", budget, " bytes as JSON"); }
+
+inline bool IsText(const arrow::DataType& type) {
+  if (type.id() == arrow::Type::DICTIONARY) return IsText(*static_cast<const arrow::DictionaryType&>(type).value_type());
+  return type.id() == arrow::Type::STRING || type.id() == arrow::Type::LARGE_STRING || type.id() == arrow::Type::STRING_VIEW;
+}
+
+/// The text of a cell of a text column (IsText), without a copy. The cell must not be null.
+inline std::string_view TextView(const arrow::Array& array, int64_t i) {
+  switch (array.type_id()) {
+    case arrow::Type::STRING: return static_cast<const arrow::StringArray&>(array).GetView(i);
+    case arrow::Type::LARGE_STRING: return static_cast<const arrow::LargeStringArray&>(array).GetView(i);
+    case arrow::Type::STRING_VIEW: return static_cast<const arrow::StringViewArray&>(array).GetView(i);
+    case arrow::Type::DICTIONARY: {
+      const auto& encoded = static_cast<const arrow::DictionaryArray&>(array);
+      return TextView(*encoded.dictionary(), encoded.GetValueIndex(i));
+    }
+    default: return {};
+  }
+}
+
+/// The extension types that JSON has a better form for than for what they are stored as.
+enum class OwnForm { kNone, kUuid, kBool8 };
+
+inline OwnForm OwnFormOf(const arrow::DataType& type) {
+  if (type.id() != arrow::Type::EXTENSION) return OwnForm::kNone;
+  const auto& extension = static_cast<const arrow::ExtensionType&>(type);
+  const std::string name = extension.extension_name();
+  if (name == "arrow.uuid" && extension.storage_type()->id() == arrow::Type::FIXED_SIZE_BINARY && extension.storage_type()->byte_width() == 16) return OwnForm::kUuid;
+  if (name == "arrow.bool8" && extension.storage_type()->id() == arrow::Type::INT8) return OwnForm::kBool8;
+  return OwnForm::kNone;
+}
+
+/// Where in the values of a run-end encoded array row `i` is.
+inline int64_t RunOf(const arrow::RunEndEncodedArray& runs, int64_t i) {
+  const arrow::Array& ends = *runs.run_ends();
+  const auto find = [&](const auto* first) -> int64_t { return std::upper_bound(first, first + ends.length(), runs.offset() + i) - first; };
+  switch (ends.type_id()) {
+    case arrow::Type::INT16: return find(static_cast<const arrow::Int16Array&>(ends).raw_values());
+    case arrow::Type::INT32: return find(static_cast<const arrow::Int32Array&>(ends).raw_values());
+    default: return find(static_cast<const arrow::Int64Array&>(ends).raw_values());
+  }
+}
+
+/// The cell that holds a cell's value. Dictionary indices, run ends, unions and extension types only say
+/// where to look, and there may be several of them on the way.
+struct Cell {
+  const arrow::Array* array = nullptr;  // null when the value is
+  int64_t row = 0;
+  std::shared_ptr<const arrow::Array> owner = nullptr;  // keeps the child of a union, which nothing else has to
+};
+
+inline Cell Resolve(const arrow::Array& start, int64_t row) {
+  using arrow::Type;
+  Cell cell{&start, row};
+  while (cell.array->IsValid(cell.row)) {
+    switch (cell.array->type_id()) {
+      case Type::NA: return {};
+      case Type::DICTIONARY: {
+        const auto& encoded = static_cast<const arrow::DictionaryArray&>(*cell.array);
+        cell.row = encoded.GetValueIndex(cell.row);
+        cell.array = encoded.dictionary().get();
+        break;
+      }
+      case Type::RUN_END_ENCODED: {
+        const auto& runs = static_cast<const arrow::RunEndEncodedArray&>(*cell.array);
+        cell.row = RunOf(runs, cell.row);
+        cell.array = runs.values().get();
+        break;
+      }
+      case Type::SPARSE_UNION:
+      case Type::DENSE_UNION: {
+        const auto& choice = static_cast<const arrow::UnionArray&>(*cell.array);
+        auto member = choice.field(choice.child_id(cell.row));
+        if (choice.type_id() == Type::DENSE_UNION) cell.row = static_cast<const arrow::DenseUnionArray&>(choice).value_offset(cell.row);
+        cell.array = member.get();
+        cell.owner = std::move(member);
+        break;
+      }
+      case Type::EXTENSION:
+        if (OwnFormOf(*cell.array->type()) != OwnForm::kNone) return cell;
+        cell.array = static_cast<const arrow::ExtensionArray&>(*cell.array).storage().get();
+        break;
+      default: return cell;
+    }
+  }
+  return {};
+}
+
+/// The items of a list of any kind, or null when the array holds no lists.
+inline std::shared_ptr<arrow::Array> ListItems(const arrow::Array& array, int64_t i) {
+  switch (array.type_id()) {
+    case arrow::Type::LIST: return static_cast<const arrow::ListArray&>(array).value_slice(i);
+    case arrow::Type::LARGE_LIST: return static_cast<const arrow::LargeListArray&>(array).value_slice(i);
+    case arrow::Type::FIXED_SIZE_LIST: return static_cast<const arrow::FixedSizeListArray&>(array).value_slice(i);
+    case arrow::Type::LIST_VIEW: return static_cast<const arrow::ListViewArray&>(array).value_slice(i);
+    case arrow::Type::LARGE_LIST_VIEW: return static_cast<const arrow::LargeListViewArray&>(array).value_slice(i);
+    default: return nullptr;
+  }
+}
 
 /// `"name":` for a struct field or a map key.
 inline void WriteMemberName(std::string_view name, FastJsonWriter& w, const JsonValueOptions& options) {
@@ -235,13 +365,29 @@ inline void WriteMemberName(std::string_view name, FastJsonWriter& w, const Json
   }
 }
 
-inline void WriteText(std::string_view text, FastJsonWriter& w, const JsonValueOptions& options) {
-  if (text.size() <= options.max_string_bytes) return w.WriteJsonString(text);
-  size_t cut = options.max_string_bytes;
-  while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;  // back to a character start
+/// The start of a text, at most `bytes` long and without a part of a character at its end.
+inline std::string_view StartOf(std::string_view text, size_t bytes) {
+  if (text.size() <= bytes) return text;
+  while (bytes > 0 && (static_cast<unsigned char>(text[bytes]) & 0xC0) == 0x80) --bytes;
+  return text.substr(0, bytes);
+}
+
+inline arrow::Status WriteText(std::string_view text, FastJsonWriter& w, const JsonValueOptions& options) {
+  if (!HasRoom(w, options.max_bytes, std::min(text.size(), options.max_string_bytes))) return NoRoom(options.max_bytes);
+  if (text.size() <= options.max_string_bytes) {
+    w.WriteJsonString(text);
+    return arrow::Status::OK();
+  }
   w.WriteByte('"');
-  w.AppendEscaped(text.substr(0, cut));
+  w.AppendEscaped(StartOf(text, options.max_string_bytes));
   w.WriteRaw("...\"");
+  return arrow::Status::OK();
+}
+
+/// Bytes as base64: four characters for every three. No more of them are encoded than will be written.
+inline arrow::Status WriteBytes(std::string_view bytes, FastJsonWriter& w, const JsonValueOptions& options) {
+  const size_t wanted = std::min(options.max_string_bytes, options.max_bytes) / 4 * 3 + 6;
+  return WriteText(arrow::util::base64_encode(bytes.substr(0, wanted)), w, options);
 }
 
 template <typename ArrayType>
@@ -259,16 +405,66 @@ void WriteInteger(const arrow::Array& array, int64_t i, FastJsonWriter& w) {
   }
 }
 
+/// The digits of a decimal without an exponent ("0.0000001", "1200"), given those of its unscaled value.
+/// `scale` is within kPlainScale of zero.
+inline constexpr int32_t kPlainScale = 100;
+inline std::string PlainDecimal(std::string digits, int32_t scale) {
+  const size_t sign = digits.starts_with('-') ? 1 : 0;
+  if (scale <= 0) return digits.size() == sign + 1 && digits[sign] == '0' ? digits : digits.append(static_cast<size_t>(-scale), '0');
+  const size_t fraction = static_cast<size_t>(scale);
+  if (digits.size() - sign <= fraction) digits.insert(sign, fraction + 1 - (digits.size() - sign), '0');
+  return digits.insert(digits.size() - fraction, 1, '.');
+}
+
+template <typename Decimal>
+std::string DecimalText(const arrow::Array& array, int64_t i) {
+  const auto& decimals = static_cast<const arrow::FixedSizeBinaryArray&>(array);
+  const Decimal value(decimals.GetValue(i));
+  const int32_t scale = static_cast<const arrow::DecimalType&>(*array.type()).scale();
+  // A scale is any number: written out, one of a billion would be a billion zeros.
+  return scale >= -kPlainScale && scale <= kPlainScale ? PlainDecimal(value.ToIntegerString(), scale) : value.ToString(scale);
+}
+
+/// A length of time as ISO 8601 writes it, in seconds: "PT86400S", "-PT0.001500S". The number alone would
+/// leave out its unit.
+inline std::string DurationText(int64_t value, arrow::TimeUnit::type unit) {
+  const int digits = unit == arrow::TimeUnit::SECOND ? 0 : unit == arrow::TimeUnit::MILLI ? 3 : unit == arrow::TimeUnit::MICRO ? 6 : 9;
+  std::string text = PlainDecimal(std::to_string(value), digits);
+  text.insert(text.starts_with('-') ? 1 : 0, "PT");
+  return text + "S";
+}
+
+/// 16 bytes as "6ba7b810-9dad-11d1-80b4-00c04fd430c8".
+inline std::string UuidText(std::string_view bytes) {
+  std::string text = HexLower(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()));
+  for (const size_t at : {20, 16, 12, 8}) text.insert(at, 1, '-');
+  return text;
+}
+
+inline bool HasRepeatedName(const arrow::StructType& type) {
+  return std::any_of(type.fields().begin(), type.fields().end(), [&](const auto& field) { return type.GetFieldIndex(field->name()) < 0; });
+}
+
+inline bool HasRepeatedKey(const arrow::Array& keys) {
+  std::unordered_set<std::string_view> seen;
+  for (int64_t k = 0; k < keys.length(); ++k) {
+    if (!seen.insert(TextView(keys, k)).second) return true;
+  }
+  return false;
+}
+
 }  // namespace detail
 
 /// Row `i` of `array` as one JSON value.
 ///
 /// Numbers, booleans and text stay what they are. Integers beyond 2^53 become strings, as do decimals,
-/// dates and times, so no reader loses digits. Bytes become base64. Lists, structs and maps keep their shape.
-inline arrow::Status WriteJsonValue(const arrow::Array& array, int64_t i, FastJsonWriter& w,
-                                    const JsonValueOptions& options = {}, int depth = 0) {
+/// dates and times, so no reader loses digits. Bytes become base64, UUIDs their usual text. Lists, structs
+/// and maps keep their shape. Dictionaries, runs and unions are written as the value they stand for.
+inline arrow::Status WriteJsonValue(const arrow::Array& array, int64_t i, FastJsonWriter& w, const JsonValueOptions& options = {}, int depth = 0) {
   using arrow::Type;
-  if (array.IsNull(i)) {
+  if (!detail::HasRoom(w, options.max_bytes, 0)) return detail::NoRoom(options.max_bytes);
+  const detail::Cell cell = detail::Resolve(array, i);
+  if (cell.array == nullptr) {
     w.WriteNull();
     return arrow::Status::OK();
   }
@@ -276,7 +472,9 @@ inline arrow::Status WriteJsonValue(const arrow::Array& array, int64_t i, FastJs
     w.WriteRaw("\"...\"");
     return arrow::Status::OK();
   }
-  const auto write_list = [&](const std::shared_ptr<arrow::Array>& items) -> arrow::Status {
+  const arrow::Array& value = *cell.array;
+  const int64_t at = cell.row;
+  if (const auto items = detail::ListItems(value, at)) {
     if (items->length() > options.max_list_items) {
       w.WriteJsonString("[" + std::to_string(items->length()) + " items]");
       return arrow::Status::OK();
@@ -288,65 +486,53 @@ inline arrow::Status WriteJsonValue(const arrow::Array& array, int64_t i, FastJs
     }
     w.WriteByte(']');
     return arrow::Status::OK();
-  };
-  switch (array.type_id()) {
-    case Type::NA: w.WriteNull(); break;
-    case Type::BOOL: w.WriteBool(static_cast<const arrow::BooleanArray&>(array).Value(i)); break;
-    case Type::INT8: detail::WriteInteger<arrow::Int8Array>(array, i, w); break;
-    case Type::INT16: detail::WriteInteger<arrow::Int16Array>(array, i, w); break;
-    case Type::INT32: detail::WriteInteger<arrow::Int32Array>(array, i, w); break;
-    case Type::INT64: detail::WriteInteger<arrow::Int64Array>(array, i, w); break;
-    case Type::UINT8: detail::WriteInteger<arrow::UInt8Array>(array, i, w); break;
-    case Type::UINT16: detail::WriteInteger<arrow::UInt16Array>(array, i, w); break;
-    case Type::UINT32: detail::WriteInteger<arrow::UInt32Array>(array, i, w); break;
-    case Type::UINT64: detail::WriteInteger<arrow::UInt64Array>(array, i, w); break;
+  }
+  switch (value.type_id()) {
+    case Type::BOOL: w.WriteBool(static_cast<const arrow::BooleanArray&>(value).Value(at)); break;
+    case Type::INT8: detail::WriteInteger<arrow::Int8Array>(value, at, w); break;
+    case Type::INT16: detail::WriteInteger<arrow::Int16Array>(value, at, w); break;
+    case Type::INT32: detail::WriteInteger<arrow::Int32Array>(value, at, w); break;
+    case Type::INT64: detail::WriteInteger<arrow::Int64Array>(value, at, w); break;
+    case Type::UINT8: detail::WriteInteger<arrow::UInt8Array>(value, at, w); break;
+    case Type::UINT16: detail::WriteInteger<arrow::UInt16Array>(value, at, w); break;
+    case Type::UINT32: detail::WriteInteger<arrow::UInt32Array>(value, at, w); break;
+    case Type::UINT64: detail::WriteInteger<arrow::UInt64Array>(value, at, w); break;
     case Type::HALF_FLOAT:
-      w.WriteDouble(arrow::util::Float16::FromBits(static_cast<const arrow::HalfFloatArray&>(array).Value(i)).ToDouble());
+      w.WriteDouble(arrow::util::Float16::FromBits(static_cast<const arrow::HalfFloatArray&>(value).Value(at)).ToDouble());
       break;
-    case Type::FLOAT: w.WriteDouble(static_cast<const arrow::FloatArray&>(array).Value(i)); break;
-    case Type::DOUBLE: w.WriteDouble(static_cast<const arrow::DoubleArray&>(array).Value(i)); break;
+    case Type::FLOAT: w.WriteDouble(static_cast<const arrow::FloatArray&>(value).Value(at)); break;
+    case Type::DOUBLE: w.WriteDouble(static_cast<const arrow::DoubleArray&>(value).Value(at)); break;
+    case Type::DECIMAL32: w.WriteJsonString(detail::DecimalText<arrow::Decimal32>(value, at)); break;
+    case Type::DECIMAL64: w.WriteJsonString(detail::DecimalText<arrow::Decimal64>(value, at)); break;
+    case Type::DECIMAL128: w.WriteJsonString(detail::DecimalText<arrow::Decimal128>(value, at)); break;
+    case Type::DECIMAL256: w.WriteJsonString(detail::DecimalText<arrow::Decimal256>(value, at)); break;
+    case Type::DURATION:
+      w.WriteJsonString(detail::DurationText(static_cast<const arrow::DurationArray&>(value).Value(at), static_cast<const arrow::DurationType&>(*value.type()).unit()));
+      break;
     case Type::STRING:
-      detail::WriteText(static_cast<const arrow::StringArray&>(array).GetView(i), w, options);
-      break;
     case Type::LARGE_STRING:
-      detail::WriteText(static_cast<const arrow::LargeStringArray&>(array).GetView(i), w, options);
-      break;
-    case Type::STRING_VIEW:
-      detail::WriteText(static_cast<const arrow::StringViewArray&>(array).GetView(i), w, options);
-      break;
-    case Type::BINARY:
-      detail::WriteText(arrow::util::base64_encode(static_cast<const arrow::BinaryArray&>(array).GetView(i)), w, options);
-      break;
-    case Type::LARGE_BINARY:
-      detail::WriteText(arrow::util::base64_encode(static_cast<const arrow::LargeBinaryArray&>(array).GetView(i)), w, options);
-      break;
-    case Type::BINARY_VIEW:
-      detail::WriteText(arrow::util::base64_encode(static_cast<const arrow::BinaryViewArray&>(array).GetView(i)), w, options);
-      break;
-    case Type::FIXED_SIZE_BINARY:
-      detail::WriteText(arrow::util::base64_encode(static_cast<const arrow::FixedSizeBinaryArray&>(array).GetView(i)), w, options);
-      break;
-    case Type::LIST: return write_list(static_cast<const arrow::ListArray&>(array).value_slice(i));
-    case Type::LARGE_LIST: return write_list(static_cast<const arrow::LargeListArray&>(array).value_slice(i));
-    case Type::FIXED_SIZE_LIST: return write_list(static_cast<const arrow::FixedSizeListArray&>(array).value_slice(i));
-    case Type::LIST_VIEW: return write_list(static_cast<const arrow::ListViewArray&>(array).value_slice(i));
-    case Type::LARGE_LIST_VIEW: return write_list(static_cast<const arrow::LargeListViewArray&>(array).value_slice(i));
+    case Type::STRING_VIEW: return detail::WriteText(detail::TextView(value, at), w, options);
+    case Type::BINARY: return detail::WriteBytes(static_cast<const arrow::BinaryArray&>(value).GetView(at), w, options);
+    case Type::LARGE_BINARY: return detail::WriteBytes(static_cast<const arrow::LargeBinaryArray&>(value).GetView(at), w, options);
+    case Type::BINARY_VIEW: return detail::WriteBytes(static_cast<const arrow::BinaryViewArray&>(value).GetView(at), w, options);
+    case Type::FIXED_SIZE_BINARY: return detail::WriteBytes(static_cast<const arrow::FixedSizeBinaryArray&>(value).GetView(at), w, options);
     case Type::MAP: {
-      // An object when the keys are text; otherwise a list of {"key", "value"} pairs.
-      const auto entries = std::static_pointer_cast<arrow::StructArray>(static_cast<const arrow::MapArray&>(array).value_slice(i));
+      // An object when the keys are text and each is there once; otherwise a list of {"key", "value"} pairs.
+      const auto entries = std::static_pointer_cast<arrow::StructArray>(static_cast<const arrow::MapArray&>(value).value_slice(at));
       const auto keys = entries->field(0), values = entries->field(1);
-      const bool text_keys = arrow::is_base_binary_like(keys->type_id()) && arrow::is_string(keys->type_id());
       if (entries->length() > options.max_list_items) {
         w.WriteJsonString("{" + std::to_string(entries->length()) + " entries}");
         break;
       }
-      w.WriteByte(text_keys ? '{' : '[');
+      if (!detail::HasRoom(w, options.max_bytes, static_cast<size_t>(entries->length()))) return detail::NoRoom(options.max_bytes);
+      const bool object = detail::IsText(*keys->type()) && keys->ComputeLogicalNullCount() == 0 && !detail::HasRepeatedKey(*keys);
+      w.WriteByte(object ? '{' : '[');
       for (int64_t k = 0; k < entries->length(); ++k) {
         if (k > 0) w.WriteByte(',');
-        if (text_keys) {
-          detail::WriteMemberName(keys->type_id() == Type::STRING ? static_cast<const arrow::StringArray&>(*keys).GetView(k)
-                                                                  : static_cast<const arrow::LargeStringArray&>(*keys).GetView(k),
-                                  w, options);
+        if (object) {
+          const std::string_view key = detail::TextView(*keys, k);
+          if (!detail::HasRoom(w, options.max_bytes, key.size())) return detail::NoRoom(options.max_bytes);
+          detail::WriteMemberName(key, w, options);
           ARROW_RETURN_NOT_OK(WriteJsonValue(*values, k, w, options, depth + 1));
         } else {
           w.WriteRaw("{\"key\":");
@@ -356,74 +542,56 @@ inline arrow::Status WriteJsonValue(const arrow::Array& array, int64_t i, FastJs
           w.WriteByte('}');
         }
       }
-      w.WriteByte(text_keys ? '}' : ']');
+      w.WriteByte(object ? '}' : ']');
       break;
     }
     case Type::STRUCT: {
-      const auto& record = static_cast<const arrow::StructArray&>(array);
+      const auto& record = static_cast<const arrow::StructArray&>(value);
+      const auto& type = *record.struct_type();
+      const std::vector<std::string> renamed = detail::HasRepeatedName(type) ? UniqueFieldNames(type.fields()) : std::vector<std::string>();
       w.WriteByte('{');
       for (int f = 0; f < record.num_fields(); ++f) {
         if (f > 0) w.WriteByte(',');
-        detail::WriteMemberName(record.struct_type()->field(f)->name(), w, options);
-        ARROW_RETURN_NOT_OK(WriteJsonValue(*record.field(f), i, w, options, depth + 1));
+        detail::WriteMemberName(renamed.empty() ? type.field(f)->name() : renamed[static_cast<size_t>(f)], w, options);
+        ARROW_RETURN_NOT_OK(WriteJsonValue(*record.field(f), at, w, options, depth + 1));
       }
       w.WriteByte('}');
       break;
     }
-    case Type::DICTIONARY: {
-      const auto& coded = static_cast<const arrow::DictionaryArray&>(array);
-      return WriteJsonValue(*coded.dictionary(), coded.GetValueIndex(i), w, options, depth);
+    case Type::EXTENSION: {
+      const arrow::Array& storage = *static_cast<const arrow::ExtensionArray&>(value).storage();
+      if (detail::OwnFormOf(*value.type()) == detail::OwnForm::kUuid) {
+        w.WriteJsonString(detail::UuidText(static_cast<const arrow::FixedSizeBinaryArray&>(storage).GetView(at)));
+      } else {
+        w.WriteBool(static_cast<const arrow::Int8Array&>(storage).Value(at) != 0);
+      }
+      break;
     }
-    case Type::EXTENSION:
-      return WriteJsonValue(*static_cast<const arrow::ExtensionArray&>(array).storage(), i, w, options, depth);
     default: {
-      // Decimals, dates, times, timestamps, durations, intervals, unions and run-end encoded values:
-      // Arrow's own text for the value, which keeps every digit.
-      ARROW_ASSIGN_OR_RAISE(auto scalar, array.GetScalar(i));
+      // Dates, times, timestamps and intervals: Arrow's own text for the value, which keeps every digit.
+      ARROW_ASSIGN_OR_RAISE(auto scalar, value.GetScalar(at));
       std::string text = scalar->ToString();
-      if (array.type_id() == Type::TIMESTAMP) {
+      if (value.type_id() == Type::TIMESTAMP && !text.starts_with('<')) {  // "<value out of range: ...>" stays what it is
         if (const auto space = text.find(' '); space != std::string::npos) text[space] = 'T';  // ISO 8601
       }
-      detail::WriteText(text, w, options);
+      return detail::WriteText(text, w, options);
     }
   }
   return arrow::Status::OK();
-}
-
-/// Names for a schema's columns that are safe as the keys of one JSON object: a repeated name gets a
-/// number ("id", "id_2"), as SQL joins often select the same name twice.
-inline std::vector<std::string> UniqueFieldNames(const arrow::Schema& schema) {
-  std::vector<std::string> names;
-  std::unordered_map<std::string, int> seen;
-  for (const auto& field : schema.fields()) {
-    std::string name = field->name();
-    for (int n = ++seen[name]; n > 1;) {
-      std::string next = field->name() + "_" + std::to_string(n);
-      if (seen.find(next) == seen.end()) {
-        name = std::move(next);
-        ++seen[name];
-        break;
-      }
-      ++n;
-    }
-    names.push_back(std::move(name));
-  }
-  return names;
 }
 
 /// Row `row` of `batch` as a JSON object. `names` comes from UniqueFieldNames.
-inline arrow::Status WriteJsonRow(const arrow::RecordBatch& batch, int64_t row, const std::vector<std::string>& names,
-                                  FastJsonWriter& w, const JsonValueOptions& options = {}) {
+inline arrow::Status WriteJsonRow(const arrow::RecordBatch& batch, int64_t row, const std::vector<std::string>& names, FastJsonWriter& w,
+                                  const JsonValueOptions& options = {}) {
   w.WriteByte('{');
   for (int c = 0; c < batch.num_columns(); ++c) {
     if (c > 0) w.WriteByte(',');
-    w.WriteKey(names[c]);
+    w.WriteKey(names[static_cast<size_t>(c)]);
     ARROW_RETURN_NOT_OK(WriteJsonValue(*batch.column(c), row, w, options));
   }
   w.WriteByte('}');
-  return arrow::Status::OK();
+  return detail::HasRoom(w, options.max_bytes, 0) ? arrow::Status::OK() : detail::NoRoom(options.max_bytes);
 }
-
 
 // ---------------------------------------------------------------------------------------- JSON-LD
 
@@ -438,6 +606,7 @@ inline constexpr std::string_view kMetaIriTemplate = "jsonld:iri_template";
 /// Where column names become properties when a table names no context of its own.
 inline constexpr std::string_view kDefaultVocab = "urn:mcp:arrow:column:";
 inline constexpr std::string_view kRdfType = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+inline constexpr std::string_view kXsd = "http://www.w3.org/2001/XMLSchema#";
 inline constexpr std::string_view kXsdString = "http://www.w3.org/2001/XMLSchema#string";
 
 namespace detail {
@@ -482,33 +651,42 @@ inline std::optional<std::string> FindMetadata(const std::shared_ptr<const arrow
   return index < 0 ? std::nullopt : std::optional<std::string>(metadata->value(index));
 }
 
-inline bool IsText(const arrow::DataType& type) {
-  if (type.id() == arrow::Type::DICTIONARY) return IsText(*static_cast<const arrow::DictionaryType&>(type).value_type());
-  return type.id() == arrow::Type::STRING || type.id() == arrow::Type::LARGE_STRING || type.id() == arrow::Type::STRING_VIEW;
-}
-
-/// The text of a cell of a text column (IsText), without a copy. The cell must not be null.
-inline std::string_view TextView(const arrow::Array& array, int64_t i) {
-  switch (array.type_id()) {
-    case arrow::Type::STRING: return static_cast<const arrow::StringArray&>(array).GetView(i);
-    case arrow::Type::LARGE_STRING: return static_cast<const arrow::LargeStringArray&>(array).GetView(i);
-    case arrow::Type::STRING_VIEW: return static_cast<const arrow::StringViewArray&>(array).GetView(i);
-    case arrow::Type::DICTIONARY: {
-      const auto& encoded = static_cast<const arrow::DictionaryArray&>(array);
-      return TextView(*encoded.dictionary(), encoded.GetValueIndex(i));
-    }
-    default: return {};
+/// True for a column whose cells have a text to put in an IRI. Lists, structs, maps and unions have none.
+inline bool HasIriText(const arrow::DataType& type) {
+  using arrow::Type;
+  switch (type.id()) {
+    case Type::DICTIONARY: return HasIriText(*static_cast<const arrow::DictionaryType&>(type).value_type());
+    case Type::RUN_END_ENCODED: return HasIriText(*static_cast<const arrow::RunEndEncodedType&>(type).value_type());
+    case Type::EXTENSION: return HasIriText(*static_cast<const arrow::ExtensionType&>(type).storage_type());
+    default: return !arrow::is_nested(type.id());
   }
 }
 
-/// What a cell contributes to an IRI: text as it is, and everything else as JSON writes it, without
-/// quotes. `scratch` holds the result when it is not a view of the column.
-inline arrow::Result<std::string_view> CellText(const arrow::Array& column, int64_t row, std::string& scratch) {
-  if (IsText(*column.type())) return TextView(column, row);
+/// The type of a list's items, whatever kind of list it is, or null for a type that is no list.
+inline std::shared_ptr<arrow::DataType> ListItemType(const arrow::DataType& type) {
+  switch (type.id()) {
+    case arrow::Type::LIST:
+    case arrow::Type::LARGE_LIST:
+    case arrow::Type::FIXED_SIZE_LIST:
+    case arrow::Type::LIST_VIEW:
+    case arrow::Type::LARGE_LIST_VIEW: return static_cast<const arrow::BaseListType&>(type).value_type();
+    default: return nullptr;
+  }
+}
+
+/// What a cell contributes to an IRI: text as it is, and everything else as JSON writes it, without the
+/// quotes. Nothing when the cell has no value, or one that JSON has no text for (NaN, infinity).
+/// `scratch` holds the text when it is not a view of the column.
+inline arrow::Result<std::optional<std::string_view>> CellText(const arrow::Array& column, int64_t row, std::string& scratch) {
+  const Cell cell = Resolve(column, row);
+  if (cell.array == nullptr) return std::nullopt;
+  if (IsText(*cell.array->type())) return TextView(*cell.array, cell.row);  // of a buffer, which the column keeps
   FastJsonWriter w(32);
-  ARROW_RETURN_NOT_OK(WriteJsonValue(column, row, w));
+  ARROW_RETURN_NOT_OK(WriteJsonValue(*cell.array, cell.row, w));
   scratch = w.Finish();
   std::string_view text = scratch;
+  if (text == "null") return std::nullopt;
+  // Numbers, dates, UUIDs, base64: none of these has a character that JSON escapes.
   if (text.size() >= 2 && text.front() == '"' && text.back() == '"') text = text.substr(1, text.size() - 2);
   return text;
 }
@@ -545,12 +723,20 @@ class BumpArena {
 /// An RFC 6570 URI template, levels 1 and 2: {var}, {+var} and {#var}, each with one or more
 /// comma-separated names. That is what naming things needs; the other operators are refused.
 ///
+/// A name is letters, digits, "_" and single dots between them. Any other character is percent-encoded:
+/// {first%20name} stands for the value of "first name", which is also how variables() gives it.
+///
 /// A template works both ways. Expanding turns values into an IRI. Extracting turns an IRI back into
 /// the values, so that a column can hold "pet-nutrition" in place of the whole address.
 class Rfc6570Template {
  public:
+  /// Expressions and the texts between them. Templates come from the metadata of files.
+  static constexpr size_t kMaxParts = 1000;
+
   static arrow::Result<Rfc6570Template> Parse(std::string_view text) {
+    if (text.empty()) return arrow::Status::Invalid("URI template: it is empty");
     Rfc6570Template parsed;
+    std::unordered_map<std::string, uint32_t> known;
     size_t i = 0;
     while (i < text.size()) {
       const size_t open = text.find('{', i);
@@ -566,7 +752,16 @@ class Rfc6570Template {
                                           " (at position ", i + at, "); percent-encode it");
           }
         }
-        parsed.parts_.push_back({std::string(literal), {}, '\0'});
+        // Characters beyond ASCII are written the way a value's are (section 3.1): one letter, one spelling.
+        std::string encoded;
+        for (const char c : literal) {
+          if (static_cast<unsigned char>(c) < 0x80) {
+            encoded.push_back(c);
+          } else {
+            AppendEscape(static_cast<unsigned char>(c), encoded);
+          }
+        }
+        parsed.parts_.push_back({std::move(encoded), {}, '\0'});
       }
       if (open == std::string_view::npos) break;
       const size_t close = text.find('}', open);
@@ -582,21 +777,15 @@ class Rfc6570Template {
       Part part{{}, {}, op};
       while (true) {
         const size_t comma = body.find(',');
-        const std::string_view name = body.substr(0, comma);
-        if (name.empty()) return arrow::Status::Invalid("URI template: an expression names no variable");
-        for (const char c : name) {
-          const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.';
-          if (!ok) {
-            return arrow::Status::Invalid("URI template: '", std::string(name), "' is not a plain name (modifiers such as ':3' and '*' are not supported)");
-          }
-        }
-        auto known = std::find(parsed.variables_.begin(), parsed.variables_.end(), name);
-        if (known == parsed.variables_.end()) known = parsed.variables_.insert(known, std::string(name));
-        part.variables.push_back(static_cast<uint32_t>(known - parsed.variables_.begin()));
+        ARROW_ASSIGN_OR_RAISE(std::string name, ParseName(body.substr(0, comma)));
+        const auto [variable, is_new] = known.try_emplace(std::move(name), static_cast<uint32_t>(parsed.variables_.size()));
+        if (is_new) parsed.variables_.push_back(variable->first);
+        part.variables.push_back(variable->second);
         if (comma == std::string_view::npos) break;
         body.remove_prefix(comma + 1);
       }
       parsed.parts_.push_back(std::move(part));
+      if (parsed.parts_.size() > kMaxParts) return arrow::Status::Invalid("URI template: it has more than ", kMaxParts, " parts");
       i = close + 1;
     }
     return parsed;
@@ -623,57 +812,27 @@ class Rfc6570Template {
   /// For a template with one variable.
   void ExpandSingle(std::string_view value, std::string& out) const { ExpandIndexed(std::span<const std::string_view>(&value, 1), out); }
 
-  /// The values that expand to exactly `iri`, in values[i] for variables()[i]. False when there are
-  /// none: the IRI does not have the template's shape, or it would not come back byte for byte (it has
-  /// characters an expansion would escape, or escapes an expansion would not write).
+  /// Values that expand to exactly `iri`, in values[i] for variables()[i]. False when there are none: the
+  /// IRI does not have the template's shape, or it would not come back byte for byte (it has characters an
+  /// expansion would escape, or escapes an expansion would not write).
+  ///
+  /// A value may contain the text that follows it in the template: "{name}.json" finds "report.json" in
+  /// "report.json.json". Where that leaves several answers ("{a}-{b}" and "x-y-z"), this gives the one with
+  /// the shortest values first, and the values of {+a,b} part at the first comma. Two expressions side by
+  /// side leave nothing but guesses, and never match; a template and an IRI that would take more than
+  /// kMaxTries attempts do not either.
   ///
   /// A value is a view of `iri` when it holds no percent-escape, and is decoded into `arena` otherwise.
-  /// A template with two expressions side by side has no single answer, and never matches.
+  /// Under {+var} and {#var} escapes stay in the value: they can have been in it before.
   bool ExtractIndexed(std::string_view iri, std::span<std::string_view> values, BumpArena& arena) const {
-    if (values.size() < variables_.size()) return false;
-    uint64_t seen = 0;  // a variable used twice has to stand for the same value both times
-    if (variables_.size() > 64) return false;
-    size_t at = 0;
-    for (size_t p = 0; p < parts_.size(); ++p) {
-      const Part& part = parts_[p];
-      if (part.variables.empty()) {
-        if (!iri.substr(at).starts_with(part.literal)) return false;
-        at += part.literal.size();
-        continue;
-      }
-      if (part.op == '#') {
-        if (at >= iri.size() || iri[at] != '#') return false;
-        ++at;
-      }
-      size_t end = iri.size();
-      if (p + 1 < parts_.size()) {
-        if (!parts_[p + 1].variables.empty()) return false;
-        end = iri.find(parts_[p + 1].literal, at);
-        if (end == std::string_view::npos) return false;
-      }
-      std::string_view run = iri.substr(at, end - at);
-      for (size_t k = 0; k < part.variables.size(); ++k) {
-        std::string_view piece = run;
-        if (k + 1 < part.variables.size()) {
-          const size_t comma = run.find(',');
-          if (comma == std::string_view::npos) return false;
-          piece = run.substr(0, comma);
-          run.remove_prefix(comma + 1);
-        }
-        std::string_view value;
-        if (!Decode(piece, part.op != '\0', arena, &value)) return false;
-        const uint32_t variable = part.variables[k];
-        if ((seen >> variable) & 1) {
-          if (values[variable] != value) return false;
-        } else {
-          values[variable] = value;
-          seen |= uint64_t{1} << variable;
-        }
-      }
-      at = end;
+    if (values.size() < variables_.size() || variables_.size() > 64) return false;
+    for (size_t p = 1; p < parts_.size(); ++p) {
+      if (!parts_[p - 1].variables.empty() && !parts_[p].variables.empty()) return false;
     }
-    return at == iri.size();
+    int tries = kMaxTries;
+    return Match(0, iri, 0, values, arena, tries);
   }
+  static constexpr int kMaxTries = 10'000;
 
   /// For a template with one variable.
   std::optional<std::string_view> ExtractSingle(std::string_view iri, BumpArena& arena) const {
@@ -694,6 +853,78 @@ class Rfc6570Template {
            detail::kHexValue[static_cast<unsigned char>(text[i + 2])] >= 0;
   }
 
+  static void AppendEscape(unsigned char c, std::string& out) {
+    out.push_back('%');
+    out.push_back(detail::kUpperHex[c >> 4]);
+    out.push_back(detail::kUpperHex[c & 15]);
+  }
+
+  /// RFC 6570 section 2.3, with the percent-escapes of the name decoded.
+  static arrow::Result<std::string> ParseName(std::string_view text) {
+    if (text.empty()) return arrow::Status::Invalid("URI template: an expression names no variable");
+    std::string name;
+    for (size_t i = 0; i < text.size(); ++i) {
+      const char c = text[i];
+      if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+        name.push_back(c);
+      } else if (c == '.' && i > 0 && i + 1 < text.size() && text[i - 1] != '.') {
+        name.push_back(c);
+      } else if (IsEscape(text, i)) {
+        name.push_back(static_cast<char>(detail::kHexValue[static_cast<unsigned char>(text[i + 1])] * 16 + detail::kHexValue[static_cast<unsigned char>(text[i + 2])]));
+        i += 2;
+      } else if (c == ':' || c == '*') {
+        return arrow::Status::Invalid("URI template: '", std::string(text), "' has a modifier (':3', '*'), and those are not supported");
+      } else {
+        return arrow::Status::Invalid("URI template: '", std::string(text), "' is not a variable name. Percent-encode what is not a letter, a digit or '_': {first%20name}");
+      }
+    }
+    return name;
+  }
+
+  /// Matches the parts from `p` on against `rest`. `seen` has a bit for every variable that has its value:
+  /// one that is used twice has to stand for the same value both times.
+  bool Match(size_t p, std::string_view rest, uint64_t seen, std::span<std::string_view> values, BumpArena& arena, int& tries) const {
+    if (p == parts_.size()) return rest.empty();
+    const Part& part = parts_[p];
+    if (part.variables.empty()) return rest.starts_with(part.literal) && Match(p + 1, rest.substr(part.literal.size()), seen, values, arena, tries);
+    if (part.op == '#') {
+      if (!rest.starts_with('#')) return false;
+      rest.remove_prefix(1);
+    }
+    if (p + 1 == parts_.size()) return Take(part, rest, seen, values, arena);
+    const std::string& literal = parts_[p + 1].literal;
+    size_t end = p + 2 < parts_.size() ? rest.find(literal) : rest.ends_with(literal) ? rest.size() - literal.size() : std::string_view::npos;
+    for (; end != std::string_view::npos; end = rest.find(literal, end + 1)) {
+      if (--tries < 0) return false;
+      uint64_t now = seen;
+      if (Take(part, rest.substr(0, end), now, values, arena) && Match(p + 2, rest.substr(end + literal.size()), now, values, arena, tries)) return true;
+    }
+    return false;
+  }
+
+  /// Reads the values of one expression from the text it expanded to.
+  static bool Take(const Part& part, std::string_view run, uint64_t& seen, std::span<std::string_view> values, BumpArena& arena) {
+    for (size_t k = 0; k < part.variables.size(); ++k) {
+      std::string_view piece = run;
+      if (k + 1 < part.variables.size()) {
+        const size_t comma = run.find(',');
+        if (comma == std::string_view::npos) return false;
+        piece = run.substr(0, comma);
+        run.remove_prefix(comma + 1);
+      }
+      std::string_view value;
+      if (!Decode(piece, part.op != '\0', arena, &value)) return false;
+      const uint32_t variable = part.variables[k];
+      if ((seen >> variable) & 1) {
+        if (values[variable] != value) return false;
+      } else {
+        values[variable] = value;
+        seen |= uint64_t{1} << variable;
+      }
+    }
+    return true;
+  }
+
   /// RFC 6570 section 3.2.1: everything but unreserved characters is percent-encoded; the '+' and '#'
   /// operators also let reserved characters and existing percent-escapes through.
   static void AppendEncoded(std::string_view value, bool allow_reserved, std::string& out) {
@@ -703,16 +934,14 @@ class Rfc6570Template {
       if (kind == detail::kUnreserved || (allow_reserved && (kind == detail::kReserved || IsEscape(value, i)))) {
         out.push_back(static_cast<char>(c));
       } else {
-        out.push_back('%');
-        out.push_back(detail::kUpperHex[c >> 4]);
-        out.push_back(detail::kUpperHex[c & 15]);
+        AppendEscape(c, out);
       }
     }
   }
 
   /// The value whose encoding is exactly `piece`, if there is one.
   static bool Decode(std::string_view piece, bool allow_reserved, BumpArena& arena, std::string_view* value) {
-    if (allow_reserved) {  // nothing was escaped by the expansion, so nothing is unescaped here
+    if (allow_reserved) {  // an escape may have been in the value already, so every one of them stays
       for (size_t i = 0; i < piece.size(); ++i) {
         if (detail::kUriClass[static_cast<unsigned char>(piece[i])] != 0) continue;
         if (!IsEscape(piece, i)) return false;
@@ -878,13 +1107,24 @@ inline void CollectContextReferences(simdjson::dom::element node, std::vector<st
 
 }  // namespace detail
 
+namespace detail {
+
+inline arrow::Status ParseJson(simdjson::dom::parser& parser, const simdjson::padded_string& text, std::string_view what, simdjson::dom::element* document) {
+  const auto error = parser.parse(text).get(*document);
+  if (error == simdjson::SUCCESS) return arrow::Status::OK();
+  if (error == simdjson::NUMBER_ERROR) return arrow::Status::Invalid(what, " holds a number that cannot be read here: an integer beyond 64 bits, or one too large for a double");
+  return arrow::Status::Invalid(what, " is not valid JSON");
+}
+
+}  // namespace detail
+
 /// `json` in the canonical form of RFC 8785 (JCS): no white space, members sorted by key, numbers and
 /// strings written one way. Two contexts that mean the same JSON have the same canonical form.
 inline arrow::Result<std::string> CanonicalJson(std::string_view json) {
   simdjson::dom::parser parser;
   simdjson::dom::element document;
   const simdjson::padded_string padded(json);
-  if (parser.parse(padded).get(document) != simdjson::SUCCESS) return arrow::Status::Invalid("Not valid JSON");
+  ARROW_RETURN_NOT_OK(detail::ParseJson(parser, padded, "The text", &document));
   FastJsonWriter w(json.size());
   detail::WriteCanonical(document, w);
   return w.Finish();
@@ -914,7 +1154,7 @@ inline arrow::Result<VerifiedContext> VerifyContext(std::string_view context_jso
   simdjson::dom::parser parser;
   simdjson::dom::element document;
   const simdjson::padded_string padded(context_json);
-  if (parser.parse(padded).get(document) != simdjson::SUCCESS) return arrow::Status::Invalid("The JSON-LD context is not valid JSON");
+  ARROW_RETURN_NOT_OK(detail::ParseJson(parser, padded, "The JSON-LD context", &document));
   if (document.type() != element_type::OBJECT && document.type() != element_type::ARRAY && document.type() != element_type::STRING) {
     return arrow::Status::Invalid("A JSON-LD context is an object, a list or a string");
   }
@@ -959,7 +1199,7 @@ struct DecodeOptions {
   /// Rows to write, from the start of the table.
   int64_t max_rows = 50;
   ContextPolicy context_policy = {};
-  /// About how long the document may get. Whole rows are written while they fit; one that alone is longer is an error.
+  /// The most bytes the document may have. Whole rows are written while they fit; one that alone does not is an error.
   size_t max_bytes = std::numeric_limits<size_t>::max();
 };
 
@@ -969,11 +1209,118 @@ struct DecodeReport {
   bool cut_by_size = false;  // it stopped at max_bytes, before max_rows
 };
 
+namespace detail {
+
+/// `name` as the end of an IRI under kDefaultVocab: percent-encoded, but for what an IRI may hold as it is.
+/// No two names give the same.
+inline std::string IriSuffix(std::string_view name) {
+  std::string out;
+  for (const char c : name) {
+    const auto byte = static_cast<unsigned char>(c);
+    if (byte >= 0x80 || (kUriClass[byte] != 0 && std::string_view(":?#[]").find(c) == std::string_view::npos)) {
+      out.push_back(c);
+    } else {
+      out.push_back('%');
+      out.push_back(kUpperHex[byte >> 4]);
+      out.push_back(kUpperHex[byte & 15]);
+    }
+  }
+  return out;
+}
+
+/// What a JSON-LD reader has to be told about the values of a column, because their JSON does not say it:
+/// the datatype of what JSON writes as text, or writes the same for several types. Empty when there is
+/// nothing to say.
+inline std::string JsonLdType(const arrow::DataType& type) {
+  using arrow::Type;
+  const auto xsd = [](std::string_view name) { return std::string(kXsd).append(name); };
+  if (OwnFormOf(type) != OwnForm::kNone) return {};
+  if (ListItemType(type) != nullptr) return "@json";
+  switch (type.id()) {
+    case Type::INT64:
+    case Type::UINT64: return xsd("integer");  // text beyond 2^53
+    case Type::HALF_FLOAT:
+    case Type::FLOAT:
+    case Type::DOUBLE: return xsd("double");  // 3.0 is written 3
+    case Type::DECIMAL32:
+    case Type::DECIMAL64:
+    case Type::DECIMAL128:
+    case Type::DECIMAL256: return std::abs(static_cast<int64_t>(static_cast<const arrow::DecimalType&>(type).scale())) <= kPlainScale ? xsd("decimal") : std::string();
+    case Type::DATE32:
+    case Type::DATE64: return xsd("date");
+    case Type::TIME32:
+    case Type::TIME64: return xsd("time");
+    case Type::TIMESTAMP: return xsd("dateTime");
+    case Type::DURATION: return xsd("duration");
+    case Type::BINARY:
+    case Type::LARGE_BINARY:
+    case Type::BINARY_VIEW:
+    case Type::FIXED_SIZE_BINARY: return xsd("base64Binary");
+    case Type::STRUCT:
+    case Type::MAP: return "@json";
+    case Type::DICTIONARY: return JsonLdType(*static_cast<const arrow::DictionaryType&>(type).value_type());
+    case Type::RUN_END_ENCODED: return JsonLdType(*static_cast<const arrow::RunEndEncodedType&>(type).value_type());
+    case Type::EXTENSION: return JsonLdType(*static_cast<const arrow::ExtensionType&>(type).storage_type());
+    default: return {};
+  }
+}
+
+}  // namespace detail
+
+/// The context of a table that brings none, and the keys its columns get.
+///
+/// Every column is a property under kDefaultVocab, named by its own name. What JSON cannot say is said
+/// here. A name with characters no IRI has ("first name") is mapped to one that is percent-encoded; readers
+/// drop a property whose IRI is not valid. A column whose datatype would be lost has it: large integers,
+/// decimals and dates are text in JSON. Lists, structs and maps are JSON literals (@json), as an array in
+/// JSON-LD is a set: it would lose its order, its nulls, and values that are there twice.
+///
+/// Only a name with a ":" cannot stay the key, as JSON-LD reads "dc:title" as an IRI. It is percent-encoded
+/// ("dc%3Atitle"), and so is one that looks like the outcome of that, so that no two become one.
+inline std::string ColumnContext(const arrow::Schema& schema, std::vector<std::string>* keys) {
+  FastJsonWriter w;
+  w.WriteRaw("{\"@version\":1.1,\"@vocab\":");
+  w.WriteJsonString(kDefaultVocab);
+  for (int c = 0; c < schema.num_fields(); ++c) {
+    std::string& key = (*keys)[static_cast<size_t>(c)];
+    std::string suffix = detail::IriSuffix(key);
+    bool escaped = false;  // the name holds something like "%3A"
+    for (size_t i = 0; i + 2 < key.size() && !escaped; ++i) {
+      escaped = key[i] == '%' && detail::kHexValue[static_cast<unsigned char>(key[i + 1])] >= 0 && detail::kHexValue[static_cast<unsigned char>(key[i + 2])] >= 0;
+    }
+    // A term with "/" in it has to mean what it reads as, so it cannot be mapped to another IRI either.
+    if (escaped || key.find(':') != std::string::npos || (suffix != key && key.find('/') != std::string::npos)) key = suffix;
+    const std::string type = schema.field(c)->HasMetadata() && schema.field(c)->metadata()->Contains(std::string(kMetaIriTemplate)) ? std::string()
+                                                                                                                                     : detail::JsonLdType(*schema.field(c)->type());
+    // "@vocab" and the name say it all, or there can be no term: not without a name, and not for one that is the
+    // scheme of the IRIs around it. JSON-LD allows that one, but it sends some readers (rdflib) in circles.
+    if ((suffix == key && type.empty()) || key.empty() || key == kDefaultVocab.substr(0, kDefaultVocab.find(':'))) continue;
+    w.WriteByte(',');
+    w.WriteKey(key);
+    w.WriteByte('{');
+    if (suffix != key) {
+      w.WriteRaw("\"@id\":");
+      w.WriteJsonString(std::string(kDefaultVocab) + suffix);
+      if (!type.empty()) w.WriteByte(',');
+    }
+    if (!type.empty()) {
+      w.WriteRaw("\"@type\":");
+      w.WriteJsonString(type);
+    }
+    w.WriteByte('}');
+  }
+  w.WriteByte('}');
+  return w.Finish();
+}
+
 /// The first rows of a table as one JSON-LD 1.1 document: {"@context": ..., "@graph": [one node per row]}.
 ///
 /// A row's @id comes from the subject template in the schema metadata. Without a template, or where a
-/// column the template uses is null, the row is a blank node. Null cells are left out, since JSON-LD has
-/// no null. A column with jsonld:iri_template reads as a reference: {"@id": "..."}.
+/// column the template uses has no value, the row is a blank node. Null cells are left out, since JSON-LD
+/// has no null. A column with jsonld:iri_template reads as a reference: {"@id": "..."}.
+///
+/// A table with a context of its own is written for that context: its columns keep their names, structs
+/// are nodes, and it says itself what its lists are. A table without one gets ColumnContext.
 ///
 /// Only the schema metadata speaks JSON-LD. The name of a column, of a struct field or of a map key is
 /// data, at any depth, and one that looks like a keyword is written with a leading '_': see LooksLikeKeyword.
@@ -982,6 +1329,7 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
                                                        const DecodeOptions& options = {}, DecodeReport* report = nullptr) {
   ARROW_ASSIGN_OR_RAISE(const auto context, VerifyAndExtractContext(schema.metadata(), options.context_policy));
   const auto type = detail::FindMetadata(schema.metadata(), kMetaType);
+  if (type && LooksLikeKeyword(*type)) return arrow::Status::Invalid("jsonld:type is '", *type, "', and that is no type");
 
   std::optional<Rfc6570Template> subject;
   std::vector<int> subject_columns;
@@ -990,21 +1338,13 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
     for (const auto& name : subject->variables()) {
       const int index = schema.GetFieldIndex(name);
       if (index < 0) return arrow::Status::Invalid("Subject template: there is no single column named '", name, "'");
+      if (!detail::HasIriText(*schema.field(index)->type())) {
+        return arrow::Status::Invalid("Subject template: column '", name, "' is ", schema.field(index)->type()->ToString(), ", which has no text for an IRI");
+      }
       subject_columns.push_back(index);
     }
   }
-
-  // Per column: the `"name":` that starts each of its values, written once, and its IRI template if it has one.
-  std::vector<std::string> headers;
   std::vector<std::optional<Rfc6570Template>> references(static_cast<size_t>(schema.num_fields()));
-  JsonValueOptions nested;
-  nested.escape_keywords = true;
-  for (auto& name : UniqueFieldNames(schema)) {
-    if (LooksLikeKeyword(name)) name.insert(name.begin(), '_');  // after the names were told apart: this keeps them apart
-    FastJsonWriter header(name.size() + 4);
-    header.WriteKey(name);
-    headers.push_back(header.Finish());
-  }
   for (int c = 0; c < schema.num_fields(); ++c) {
     const auto text = detail::FindMetadata(schema.field(c)->metadata(), kMetaIriTemplate);
     if (!text) continue;
@@ -1012,84 +1352,128 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
     if (parsed.variables().size() != 1) {
       return arrow::Status::Invalid("The jsonld:iri_template of column '", schema.field(c)->name(), "' must use exactly one variable");
     }
+    std::shared_ptr<arrow::DataType> named = schema.field(c)->type();
+    if (auto items = detail::ListItemType(*named)) named = std::move(items);
+    if (!detail::HasIriText(*named)) {
+      return arrow::Status::Invalid("The jsonld:iri_template of column '", schema.field(c)->name(), "' has nothing to work on: ", named->ToString(), " has no text for an IRI");
+    }
     references[static_cast<size_t>(c)] = std::move(parsed);
   }
 
+  std::vector<std::string> keys = UniqueFieldNames(schema.fields());
+  for (auto& key : keys) {
+    if (LooksLikeKeyword(key)) key.insert(key.begin(), '_');  // after the names were told apart: this keeps them apart
+  }
   FastJsonWriter w(4096);
   w.WriteRaw("{\"@context\":");
-  if (context) {
-    w.WriteRaw(context->json);
-  } else {
-    w.WriteRaw("{\"@version\":1.1,\"@vocab\":");
-    w.WriteJsonString(kDefaultVocab);
-    w.WriteByte('}');
-  }
+  w.WriteRaw(context ? context->json : ColumnContext(schema, &keys));
   w.WriteRaw(",\"@graph\":[");
-  std::string iri;
-  std::vector<std::string> scratch(subject_columns.size());
+  constexpr std::string_view kEnd = "]}";
+  const size_t head = w.size();
+  if (!detail::HasRoom(w, options.max_bytes, kEnd.size())) {
+    return arrow::Status::CapacityError("The JSON-LD context of the table takes ", head, " bytes by itself, and a document may have ", options.max_bytes, " here");
+  }
+  std::vector<std::string> headers;  // the `"name":` that starts each value of a column, written once
+  for (const auto& key : keys) {
+    FastJsonWriter header(key.size() + 4);
+    header.WriteKey(key);
+    headers.push_back(header.Finish());
+  }
+
+  JsonValueOptions cells;
+  cells.escape_keywords = true;
+  cells.max_bytes = options.max_bytes - kEnd.size();
+  std::string iri, scratch;
+  std::vector<std::string> scratches(subject_columns.size());
   std::vector<std::string_view> values(subject_columns.size());
+  // A reference to what the cell names, or null when it names nothing.
+  const auto write_reference = [&](const arrow::Array& array, int64_t row, const Rfc6570Template& reference) -> arrow::Status {
+    ARROW_ASSIGN_OR_RAISE(const auto text, detail::CellText(array, row, scratch));
+    if (!text) {
+      w.WriteNull();
+      return arrow::Status::OK();
+    }
+    if (!detail::HasRoom(w, cells.max_bytes, text->size())) return detail::NoRoom(cells.max_bytes);
+    iri.clear();
+    reference.ExpandSingle(*text, iri);
+    w.WriteRaw("{\"@id\":");
+    w.WriteJsonString(iri);
+    w.WriteByte('}');
+    return arrow::Status::OK();
+  };
+  const auto write_row = [&](const arrow::RecordBatch& batch, int64_t row) -> arrow::Status {
+    bool first = true;
+    const auto next = [&] {
+      if (!std::exchange(first, false)) w.WriteByte(',');
+    };
+    w.WriteByte('{');
+    if (subject) {
+      bool named = true;
+      size_t length = 0;
+      for (size_t v = 0; v < subject_columns.size() && named; ++v) {
+        ARROW_ASSIGN_OR_RAISE(const auto text, detail::CellText(*batch.column(subject_columns[v]), row, scratches[v]));
+        named = text.has_value();
+        if (named) length += (values[v] = *text).size();
+      }
+      if (named) {
+        if (!detail::HasRoom(w, cells.max_bytes, length)) return detail::NoRoom(cells.max_bytes);
+        iri.clear();
+        subject->ExpandIndexed(values, iri);
+        next();
+        w.WriteRaw("\"@id\":");
+        w.WriteJsonString(iri);
+      }
+    }
+    if (type) {
+      next();
+      w.WriteRaw("\"@type\":");
+      w.WriteJsonString(*type);
+    }
+    for (int c = 0; c < batch.num_columns(); ++c) {
+      const auto cell = detail::Resolve(*batch.column(c), row);
+      if (cell.array == nullptr) continue;
+      next();
+      w.WriteRaw(headers[static_cast<size_t>(c)]);
+      const auto& reference = references[static_cast<size_t>(c)];
+      if (!reference) {
+        ARROW_RETURN_NOT_OK(WriteJsonValue(*cell.array, cell.row, w, cells));
+      } else if (const auto items = detail::ListItems(*cell.array, cell.row)) {
+        w.WriteByte('[');
+        for (int64_t k = 0; k < items->length(); ++k) {
+          if (k > 0) w.WriteByte(',');
+          if (!detail::HasRoom(w, cells.max_bytes, 0)) return detail::NoRoom(cells.max_bytes);
+          ARROW_RETURN_NOT_OK(write_reference(*items, k, *reference));
+        }
+        w.WriteByte(']');
+      } else {
+        ARROW_RETURN_NOT_OK(write_reference(*cell.array, cell.row, *reference));
+      }
+    }
+    w.WriteByte('}');
+    return detail::HasRoom(w, cells.max_bytes, 0) ? arrow::Status::OK() : detail::NoRoom(cells.max_bytes);
+  };
+
   int64_t written = 0;
   bool full = false;
   for (const auto& batch : batches) {
-    for (int64_t row = 0; row < batch->num_rows() && written < options.max_rows; ++row, ++written) {
+    for (int64_t row = 0; row < batch->num_rows() && written < options.max_rows && !full; ++row) {
       const size_t before = w.size();
       if (written > 0) w.WriteByte(',');
-      w.WriteByte('{');
-      bool first = true;
-      const auto next = [&] {
-        if (!std::exchange(first, false)) w.WriteByte(',');
-      };
-      if (subject) {
-        bool named = true;
-        for (size_t v = 0; v < subject_columns.size() && named; ++v) {
-          const auto& column = *batch->column(subject_columns[v]);
-          named = column.IsValid(row);
-          if (named) ARROW_ASSIGN_OR_RAISE(values[v], detail::CellText(column, row, scratch[v]));
-        }
-        if (named) {
-          iri.clear();
-          subject->ExpandIndexed(values, iri);
-          next();
-          w.WriteRaw("\"@id\":");
-          w.WriteJsonString(iri);
-        }
+      const arrow::Status status = write_row(*batch, row);
+      if (status.ok()) {
+        ++written;
+        continue;
       }
-      if (type) {
-        next();
-        w.WriteRaw("\"@type\":");
-        w.WriteJsonString(*type);
+      if (!status.IsCapacityError()) return status;
+      if (written == 0) {
+        return arrow::Status::CapacityError("The first row alone does not fit: a document may have ", options.max_bytes, " bytes here, and the context takes ", head, " of them");
       }
-      for (int c = 0; c < batch->num_columns(); ++c) {
-        const auto& column = *batch->column(c);
-        if (column.IsNull(row)) continue;
-        next();
-        w.WriteRaw(headers[static_cast<size_t>(c)]);
-        if (const auto& reference = references[static_cast<size_t>(c)]) {
-          std::string cell;
-          ARROW_ASSIGN_OR_RAISE(const auto value, detail::CellText(column, row, cell));
-          iri.clear();
-          reference->ExpandSingle(value, iri);
-          w.WriteRaw("{\"@id\":");
-          w.WriteJsonString(iri);
-          w.WriteByte('}');
-        } else {
-          ARROW_RETURN_NOT_OK(WriteJsonValue(column, row, w, nested));
-        }
-      }
-      w.WriteByte('}');
-      if (w.size() > options.max_bytes) {  // this row does not fit: it is left out whole
-        if (written == 0) {
-          return arrow::Status::CapacityError("The first row alone is ", w.size() - before, " bytes of JSON-LD, more than the ", options.max_bytes,
-                                              " a document may be here");
-        }
-        w.Truncate(before);
-        full = true;
-        break;
-      }
+      w.Truncate(before);  // this row does not fit, and is left out whole
+      full = true;
     }
     if (full || written >= options.max_rows) break;
   }
-  w.WriteRaw("]}");
+  w.WriteRaw(kEnd);
   if (report != nullptr) *report = {written, full};
   return w.Finish();
 }
@@ -1101,6 +1485,25 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::RecordBatch&
 }
 
 // ---------------------------------------------------------------------------------------- RDF quads
+
+namespace detail {
+
+/// No white space, no control character, and none of <>"{}|\^`: what an IRI in N-Quads cannot hold.
+inline bool HasOnlyIriCharacters(std::string_view text) {
+  return std::none_of(text.begin(), text.end(), [](char c) { return static_cast<unsigned char>(c) <= 0x20 || c == 0x7F || std::string_view("<>\"{}|\\^`").find(c) != std::string_view::npos; });
+}
+
+inline bool IsAbsoluteIri(std::string_view text) {
+  const auto letter = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); };
+  const size_t colon = text.find(':');
+  return colon != std::string_view::npos && colon > 0 && letter(text[0]) &&
+         std::all_of(text.begin(), text.begin() + static_cast<ptrdiff_t>(colon), [&](char c) { return letter(c) || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'; }) &&
+         HasOnlyIriCharacters(text);
+}
+
+inline bool IsBlankNodeLabel(std::string_view text) { return text.size() > 2 && text.starts_with("_:") && HasOnlyIriCharacters(text); }
+
+}  // namespace detail
 
 /// One RDF statement, as views of the columns it came from.
 struct RdfQuadView {
@@ -1119,16 +1522,22 @@ struct RdfQuadView {
 /// may have `object_datatype`, `object_language` and `graph`. An object is a literal when its row has a
 /// datatype or a language, and names a resource when it has neither. A null graph is the default graph.
 ///
+/// Every term is checked to be what RDF has in its place: an IRI with its scheme, or for a subject, an
+/// object or a graph a blank node label. JSON-LD readers drop a statement with anything else, and some
+/// terms ("@type" as a predicate) make them refuse the whole document.
+///
 /// Nothing is copied: each view points into the batch, which has to stay alive while the views are used.
 /// With dictionary-encoded columns every IRI is stored once, and a view is that one copy.
 inline arrow::Status DecodeRdfQuads(const arrow::RecordBatch& batch, std::vector<RdfQuadView>* out,
                                     int64_t max_quads = std::numeric_limits<int64_t>::max()) {
   const auto column = [&](const char* name, bool required) -> arrow::Result<const arrow::Array*> {
-    const auto found = batch.GetColumnByName(name);
-    if (!found) {
+    const auto places = batch.schema()->GetAllFieldIndices(name);
+    if (places.size() > 1) return arrow::Status::Invalid("The rdf_quads table has ", places.size(), " columns named '", name, "'");
+    if (places.empty()) {
       if (required) return arrow::Status::Invalid("An rdf_quads table needs a column named '", name, "'");
       return nullptr;
     }
+    const auto found = batch.column(places[0]);
     if (!detail::IsText(*found->type())) return arrow::Status::Invalid("The rdf_quads column '", name, "' must be text, plain or dictionary-encoded");
     return found.get();
   };
@@ -1138,31 +1547,34 @@ inline arrow::Status DecodeRdfQuads(const arrow::RecordBatch& batch, std::vector
   ARROW_ASSIGN_OR_RAISE(const auto datatype, column("object_datatype", false));
   ARROW_ASSIGN_OR_RAISE(const auto language, column("object_language", false));
   ARROW_ASSIGN_OR_RAISE(const auto graph, column("graph", false));
+  // The text of a cell, if there is one: a null can also be in the dictionary of a column.
+  const auto text = [](const arrow::Array* terms, int64_t row, std::string_view* term) {
+    if (terms == nullptr) return false;
+    const detail::Cell cell = detail::Resolve(*terms, row);
+    if (cell.array != nullptr) *term = detail::TextView(*cell.array, cell.row);
+    return cell.array != nullptr;
+  };
   for (int64_t row = 0; row < batch.num_rows() && static_cast<int64_t>(out->size()) < max_quads; ++row) {
-    if (subject->IsNull(row) || predicate->IsNull(row) || object->IsNull(row)) {
+    RdfQuadView quad;
+    if (!text(subject, row, &quad.subject) || !text(predicate, row, &quad.predicate) || !text(object, row, &quad.object)) {
       return arrow::Status::Invalid("Row ", row, " of the rdf_quads table has no subject, predicate or object");
     }
-    RdfQuadView quad;
-    quad.subject = detail::TextView(*subject, row);
-    quad.predicate = detail::TextView(*predicate, row);
-    quad.object = detail::TextView(*object, row);
-    if (datatype != nullptr && datatype->IsValid(row)) {
-      quad.datatype = detail::TextView(*datatype, row);
+    if (text(datatype, row, &quad.datatype)) {
       quad.object_is_literal = true;
       if (quad.datatype == kXsdString) quad.datatype = {};
     }
-    if (language != nullptr && language->IsValid(row)) {
-      quad.language = detail::TextView(*language, row);
-      quad.object_is_literal = true;
-    }
-    if (graph != nullptr && graph->IsValid(row)) quad.graph = detail::TextView(*graph, row);
-    // An IRI or a blank node label never starts with "@". As a key or a type of the document, a term that
-    // does would be read as a JSON-LD keyword.
-    for (const std::string_view term : {quad.subject, quad.predicate, quad.datatype, quad.graph, quad.object_is_literal ? std::string_view() : quad.object}) {
-      if (!term.empty() && term.front() == '@') {
-        return arrow::Status::Invalid("Row ", row, " of the rdf_quads table has '", term.substr(0, 64), "' where an IRI belongs");
-      }
-    }
+    if (text(language, row, &quad.language)) quad.object_is_literal = true;
+    (void)text(graph, row, &quad.graph);
+    const auto check = [&](std::string_view term, const char* what, bool or_label) {
+      if (detail::IsAbsoluteIri(term) || (or_label && detail::IsBlankNodeLabel(term))) return arrow::Status::OK();
+      return arrow::Status::Invalid("Row ", row, " of the rdf_quads table has '", term.substr(0, 64), "' as its ", what, ", where ",
+                                    or_label ? "an absolute IRI or a blank node label (_:b0)" : "an absolute IRI", " belongs");
+    };
+    ARROW_RETURN_NOT_OK(check(quad.subject, "subject", true));
+    ARROW_RETURN_NOT_OK(check(quad.predicate, "predicate", false));
+    if (!quad.object_is_literal) ARROW_RETURN_NOT_OK(check(quad.object, "object", true));
+    if (!quad.datatype.empty()) ARROW_RETURN_NOT_OK(check(quad.datatype, "object_datatype", false));
+    if (!quad.graph.empty()) ARROW_RETURN_NOT_OK(check(quad.graph, "graph", true));
     out->push_back(quad);
   }
   return arrow::Status::OK();
@@ -1193,10 +1605,6 @@ inline void WriteQuadObject(const RdfQuadView& quad, FastJsonWriter& w) {
   }
   w.WriteByte('}');
 }
-
-/// True while the document is within `budget` and stays there with `next` more bytes: the least a term of
-/// that length takes when written.
-inline bool HasRoom(const FastJsonWriter& w, size_t budget, size_t next) { return w.size() <= budget && next <= budget - w.size(); }
 
 /// The nodes of one graph. In the default graph, a node that names a graph also carries that graph.
 /// False if it stopped because the document got longer than `budget`.

@@ -112,7 +112,7 @@ The extension id is `io.github.josaum/arrow`. A client states what it can receiv
   "compression": ["zstd", "lz4_frame", "none"], "inlineThresholdBytes": 32768, "hostId": "9f82c1a0b3d4e5f6" }
 ```
 
-The server picks, per result, the first transport on its own list that the client accepts. Results under `inlineThresholdBytes` (the larger of the two sides' values) go inline. `hostId` is a hash of the machine's name, boot and user; when the two sides differ, the server uses only `flight-grpc`, or sends rows if it has no such endpoint.
+The server picks, per result, the first transport on its own list that the client accepts. Results under `inlineThresholdBytes` (the larger of the two sides' values) go inline. A server may send their envelope as well, for any transport that the client accepts, so that the handle can be passed to another server; a client that cannot fetch them still has the rows. `hostId` is a hash of the machine's name, boot and user; when the two sides differ, the server uses only `flight-grpc`, or sends rows if it has no such endpoint.
 
 ### Transports
 
@@ -198,5 +198,5 @@ Where this differs from the design notes it started from:
 - **Release is a request**, not a notification, so the client learns what was freed. Both MCP SDKs' extension APIs carry requests.
 - **Error code.** `-32040` is in the range MCP reserves for itself, so an expired handle is `-32602` with a reason.
 - **Digest.** SHA-256 only.
-- **Alignment.** Buffers are 8-byte aligned, which is what Arrow's file writer provides. Its 64-byte option aligns message bodies, not each buffer.
+- **Alignment.** Buffers are 8-byte aligned, which is what Arrow's file writer provides. Its 64-byte option pads the head of each message, and aligns neither the bodies nor the buffers in them.
 - **No `resource_link`** in results: clients would try to read it as an MCP resource.

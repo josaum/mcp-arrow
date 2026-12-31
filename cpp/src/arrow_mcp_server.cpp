@@ -20,13 +20,15 @@
 #include <arrow/api.h>
 #include <arrow/array/array_dict.h>
 #include <arrow/c/bridge.h>
+#include <arrow/compute/api.h>
 #include <arrow/compute/initialize.h>
 #include <arrow/dataset/api.h>
 #include <arrow/filesystem/api.h>
 #include <arrow/flight/api.h>
 #include <arrow/io/api.h>
 #include <arrow/ipc/api.h>
-#include <arrow/util/byte_size.h>
+#include <arrow/util/async_generator.h>
+#include <arrow/util/cancel.h>
 #include <arrow/util/config.h>
 #include <arrow/util/thread_pool.h>
 #include <arrow/util/uri.h>
@@ -37,10 +39,14 @@
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
 
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -53,7 +59,9 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
+#include <climits>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -61,6 +69,10 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
+#include <list>
+#include <future>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -105,21 +117,36 @@ constexpr std::string_view kExtendLeaseMethod = "io.github.josaum/arrow/extendLe
 constexpr std::string_view kInputsMeta = "io.github.josaum/arrow-inputs";
 constexpr std::string_view kEnvelopeVersion = "1.0.0";
 /// The longest JSON-LD document export_handle_jsonld returns. An export is for reading; the table is behind the handle.
-constexpr size_t kExportBytes = 256 * 1024;
+constexpr size_t kExportBytes = 256'000;
+/// The most that the rows of a small result may take in a message, where there is another way to pass them,
+/// and the most they may take at all.
+constexpr int64_t kInlineRowsBytes = 1 << 20, kMessageRowsBytes = 16 << 20;
 constexpr std::string_view kShmMemfd = "shm-memfd";
 constexpr std::string_view kFlightUds = "flight-uds";
 constexpr std::string_view kFlightGrpc = "flight-grpc";
+/// How the address of Flight on a Unix socket starts.
+constexpr std::string_view kUnixScheme = "grpc+unix:";
 // MCP.
 constexpr std::string_view kModernVersion = "2026-07-28";
 constexpr std::array<std::string_view, 4> kHandshakeVersions = {"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"};
+/// The one version of MCP that has JSON-RPC batches, and asks every server to accept them.
+constexpr std::string_view kBatchVersion = "2025-03-26";
 constexpr std::string_view kProtocolVersionKey = "io.modelcontextprotocol/protocolVersion";
 constexpr std::string_view kClientCapabilitiesKey = "io.modelcontextprotocol/clientCapabilities";
 constexpr std::string_view kServerInfoKey = "io.modelcontextprotocol/serverInfo";
 constexpr int kParseError = -32700, kInvalidRequest = -32600, kMethodNotFound = -32601, kInvalidParams = -32602;
 constexpr int kUnsupportedProtocolVersion = -32022;
 
-/// Where the plain terms of a result's structuredContent are defined, when it is read as JSON-LD.
-constexpr std::string_view kResultVocab = "https://github.com/josaum/mcp-arrow/blob/main/docs/data-plane.md#";
+/// The JSON-LD context of a result's structuredContent. Its plain terms are defined where the data plane is
+/// described. The columns keep their order. The rows are data and nothing else: they are a JSON literal, so
+/// that no column of theirs is read as a term, or as a keyword such as "@context". What a table was derived
+/// from and where it is are references, not texts, so that the answers of several calls make one graph.
+constexpr std::string_view kResultContext =
+    R"({"@version":1.1,"@vocab":"https://github.com/josaum/mcp-arrow/blob/main/docs/data-plane.md#","dcat":"http://www.w3.org/ns/dcat#",)"
+    R"("prov":"http://www.w3.org/ns/prov#","dcterms":"http://purl.org/dc/terms/","columns":{"@container":"@list"},"rows":{"@type":"@json"},)"
+    R"("prov:wasDerivedFrom":{"@type":"@id"},"prov:hadPrimarySource":{"@type":"@id"},"prov:atLocation":{"@type":"@id"},)"
+    R"("prov:generatedAtTime":{"@type":"http://www.w3.org/2001/XMLSchema#dateTime"},"prov:startedAtTime":{"@type":"http://www.w3.org/2001/XMLSchema#dateTime"},)"
+    R"("prov:endedAtTime":{"@type":"http://www.w3.org/2001/XMLSchema#dateTime"},"dcterms:valid":{"@type":"http://www.w3.org/2001/XMLSchema#dateTime"}})";
 
 struct Config {
   std::string flight_uri = "grpc+tcp://127.0.0.1:0";
@@ -127,15 +154,20 @@ struct Config {
   /// Whether a handle id is itself a Flight ticket, and results say where to redeem it.
   bool handle_tickets = true;
   int64_t lease_seconds = 180;
+  /// How long running calls and clients fetching rows may go on after the input has ended.
+  int64_t drain_seconds = 30;
   int64_t inline_threshold = 32 * 1024;
   int64_t max_result_bytes = int64_t{1} << 30;
   int64_t max_held_bytes = int64_t{4} << 30;
-  /// When not empty, the only sources tools may open. An entry ending in '/' or ':' allows everything under it.
+  /// When not empty, the only sources tools may open. An entry ending in '/' allows everything under it, and one
+  /// that is a scheme everything of its kind. See Server::CheckSource.
   std::vector<std::string> allow;
   /// Hosts besides this machine that another server's Flight ticket may send this one to. "*" is any host.
   std::vector<std::string> flight_hosts;
   /// Addresses of JSON-LD contexts that a table's own context may refer to.
   std::vector<std::string> contexts;
+  /// How long the server that holds a handle may send nothing before this one gives up on it.
+  int64_t input_timeout_seconds = 60;
 };
 
 // ============================================================================================ small things
@@ -211,47 +243,132 @@ std::string HumanBytes(int64_t size) {
   return std::format("{:.1f} GB", value / 1000);
 }
 
-bool IsSecretName(std::string_view name) {
-  static constexpr std::array<std::string_view, 16> kNames = {
-      "password", "pwd", "pass", "token", "access_token", "auth_token", "secret", "client_secret", "secret_key",
-      "secret_access_key", "access_key", "account_key", "api_key", "apikey", "sas_token", "sig"};
-  const std::string lower = Lower(name);
-  return std::find(kNames.begin(), kNames.end(), lower) != kNames.end();
+/// Whether a parameter of a database or storage URI only says what to look at in the source, or how to go
+/// about it. Any other may lead to another server, for all this program can tell.
+bool StaysInSource(std::string_view name) {
+  return mcp::adbc::OneOf(Lower(name), {"region", "database", "catalog", "schema", "warehouse", "access_mode", "mode", "cache", "application_name", "connect_timeout", "timeout", "charset"});
 }
 
-/// The passwords and tokens a URI carries: the part of user:password@ after the colon, and the values
-/// of query parameters whose names say they are secret.
-std::vector<std::string> SecretsIn(std::string_view uri) {
-  std::vector<std::string> secrets;
-  const size_t scheme_end = uri.find("://");
-  if (scheme_end == std::string_view::npos) return secrets;
-  const size_t start = scheme_end + 3;
-  const size_t authority_end = std::min(uri.find_first_of("/?#", start), uri.size());
-  const std::string_view authority = uri.substr(start, authority_end - start);
-  if (const size_t at = authority.rfind('@'); at != std::string_view::npos) {
-    const std::string_view user = authority.substr(0, at);
-    if (const size_t colon = user.find(':'); colon != std::string_view::npos && colon + 1 < user.size()) {
-      secrets.emplace_back(user.substr(colon + 1));
-    }
-  }
-  if (const size_t query = uri.find('?', authority_end); query != std::string_view::npos) {
-    std::string_view rest = uri.substr(query + 1, std::min(uri.find('#', query), uri.size()) - query - 1);
-    while (!rest.empty()) {
-      const size_t amp = std::min(rest.find('&'), rest.size());
-      const std::string_view pair = rest.substr(0, amp);
-      if (const size_t eq = pair.find('='); eq != std::string_view::npos && eq + 1 < pair.size() && IsSecretName(pair.substr(0, eq))) {
-        secrets.emplace_back(pair.substr(eq + 1));
-      }
-      rest.remove_prefix(std::min(amp + 1, rest.size()));
-    }
-  }
-  return secrets;
+/// Whether the value of a parameter may be shown. The ones left out may be secrets: nobody has a list of the
+/// names those go by.
+bool CanBeShown(std::string_view name) {
+  return StaysInSource(name) || mcp::adbc::OneOf(Lower(name), {"host", "hostaddr", "port", "dbname", "user", "scheme", "endpoint_override", "blob_storage_authority",
+                                                               "dfs_storage_authority", "enable_tls", "credential_kind", "sslmode", "tls", "encrypt"});
 }
 
-/// `text` with every secret of `uri` replaced by "***". Used on anything that is shown to a model.
+/// The password in scheme://user:password@host. Empty when there is none.
+std::string_view PasswordIn(std::string_view uri) {
+  const std::string scheme = SchemeOf(uri);
+  if (scheme.empty()) return {};
+  uri.remove_prefix(scheme.size() + 3);
+  const std::string_view authority = uri.substr(0, uri.find_first_of("/?#"));
+  const size_t colon = authority.find(':');
+  size_t at = authority.rfind('@');
+  // A "/", "@" or "?" in a password has to be percent-encoded. Where it is not, the password goes on after it all
+  // the same. The paths of files and buckets are left alone: they may have an "@" of their own.
+  if (colon != std::string_view::npos && !mcp::adbc::OneOf(scheme, {"s3", "abfs", "abfss", "azure", "gs", "gcs", "file", "duckdb", "sqlite"})) {
+    const bool port = authority.find_first_not_of("0123456789", colon + 1) == std::string_view::npos;
+    if (at != std::string_view::npos) at = uri.substr(0, uri.find('?')).rfind('@');
+    if (at == std::string_view::npos && !port) at = uri.rfind('@');
+  }
+  return at == std::string_view::npos || colon > at ? std::string_view() : uri.substr(colon + 1, at - colon - 1);
+}
+
+/// The parameters of a URI, as written: what follows its first "?" from `from` on. Some drivers know no "#", so it ends
+/// nothing here.
+std::vector<std::pair<std::string_view, std::string_view>> ParametersOf(std::string_view uri, size_t from = 0) {
+  std::vector<std::pair<std::string_view, std::string_view>> found;
+  const size_t question = SchemeOf(uri).empty() ? std::string_view::npos : uri.find('?', from);
+  if (question == std::string_view::npos) return found;
+  uri.remove_prefix(question + 1);
+  while (!uri.empty()) {
+    const std::string_view pair = uri.substr(0, uri.find('&'));
+    const size_t equals = std::min(pair.find('='), pair.size());
+    if (!pair.empty()) found.emplace_back(pair.substr(0, equals), pair.substr(std::min(equals + 1, pair.size())));
+    uri.remove_prefix(std::min(pair.size() + 1, uri.size()));
+  }
+  return found;
+}
+
+/// Where the password of a URI ends. One that is not percent-encoded may have a "?", which starts no parameters.
+size_t EndOfPassword(std::string_view uri) {
+  const std::string_view password = PasswordIn(uri);
+  return password.empty() ? 0 : static_cast<size_t>(password.data() - uri.data()) + password.size();
+}
+
+/// The path of a source that is a file or a directory on this machine. Nothing for any other source.
+std::optional<std::string> LocalPath(std::string_view uri) {
+  const std::string scheme = SchemeOf(uri);
+  if (scheme.empty()) return std::string(uri);
+  if (!mcp::adbc::OneOf(scheme, {"file", "duckdb", "sqlite"})) return std::nullopt;
+  uri.remove_prefix(scheme.size() + 3);
+  return mcp::adbc::PercentDecoded(uri.substr(0, uri.find('?')));
+}
+
+/// Whether `path` is in the directory `root` once every link on the way is followed.
+bool Inside(const std::string& root, const std::string& path) {
+  const auto top = mcp::adbc::WholePath(root), place = mcp::adbc::WholePath(path);
+  if (!top || !place) return false;
+  const auto way = std::filesystem::path(*place).lexically_relative(*top);
+  return !way.empty() && *way.begin() != "..";
+}
+
+/// `uri` as it may be shown: "***" for its password, and for the value of every parameter that may be a secret.
+std::string Shown(std::string_view uri) {
+  std::string out;
+  const auto hide = [&](std::string_view secret) {  // which is a part of `uri`
+    if (secret.empty()) return;
+    const size_t at = static_cast<size_t>(secret.data() - uri.data());
+    out.append(uri.substr(0, at)).append("***");
+    uri.remove_prefix(at + secret.size());
+  };
+  const auto parameters = ParametersOf(uri, EndOfPassword(uri));
+  hide(PasswordIn(uri));
+  for (const auto& [name, value] : parameters) {
+    if (!CanBeShown(name)) hide(value);
+  }
+  return out.append(uri);
+}
+
+/// Where `word` next stands in `text` by itself, and not as a part of a longer word.
+size_t FindWord(std::string_view text, std::string_view word, size_t from = 0) {
+  const auto part = [&](size_t at) { return at < text.size() && (std::isalnum(static_cast<unsigned char>(text[at])) != 0 || text[at] == '_'); };
+  size_t at = text.find(word, from);
+  while (at != std::string_view::npos && ((at > 0 && part(at - 1)) || part(at + word.size()))) at = text.find(word, at + 1);
+  return at;
+}
+
+/// `text` without the secrets of `uri`. Used on anything about a source that is shown to a model.
 std::string Redact(std::string text, std::string_view uri) {
-  for (const auto& secret : SecretsIn(uri)) {
-    for (size_t at = text.find(secret); at != std::string::npos; at = text.find(secret, at + 3)) text.replace(at, secret.size(), "***");
+  if (SchemeOf(uri) == "profile" && text.find("SQLSTATE") == std::string::npos) {
+    // Some drivers connect only when a statement runs, and then quote the address that a profile is to keep to itself.
+    for (const char* sign : {"dial tcp", "connection error", "transport:", "lookup ", "no such host", "connection refused"}) {
+      if (text.find(sign) == std::string::npos) continue;
+      std::fprintf(stderr, "arrow_mcp_server: %s: %s\n", std::string(uri).c_str(), text.c_str());
+      return std::format("Could not reach the database that {} names. Why is in the error output of this server, and not here, because it may quote the address and the password", uri);
+    }
+  }
+  const std::string shown = Shown(uri);
+  for (size_t at = uri.empty() ? std::string::npos : text.find(uri); at != std::string::npos; at = text.find(uri, at + shown.size())) text.replace(at, uri.size(), shown);
+  const auto hide = [&](std::string_view written) {
+    for (const std::string& secret : {std::string(written), mcp::adbc::PercentDecoded(written)}) {
+      // In postgres:postgres@host the user and the database can be read, and are no secret. To cut the word out
+      // wherever it stands would hide those, and tell what the password is.
+      if (secret.empty() || FindWord(shown, secret) != std::string::npos) continue;
+      const bool long_enough = secret.size() >= 8;  // to be nothing else wherever it stands
+      const auto next = [&](size_t from) { return long_enough ? text.find(secret, from) : FindWord(text, secret, from); };
+      for (size_t at = next(0); at != std::string::npos; at = next(at + 3)) text.replace(at, secret.size(), "***");
+    }
+  };
+  hide(PasswordIn(uri));
+  for (const auto& [name, value] : ParametersOf(uri, EndOfPassword(uri))) {
+    if (!CanBeShown(name) && value.size() > 2) hide(value);  // a shorter one is part of many words, and no secret
+  }
+  // Of a password that is not percent-encoded a driver quotes the pieces that it took for a port or a host.
+  for (std::string_view rest = PasswordIn(uri); !rest.empty();) {
+    const std::string_view piece = rest.substr(0, rest.find_first_of("/@?#"));
+    if (piece.size() > 2) hide(piece);
+    rest.remove_prefix(std::min(piece.size() + 1, rest.size()));
   }
   return text;
 }
@@ -263,10 +380,16 @@ std::string Redact(std::string text, std::string_view uri) {
 /// it needs. The pool is never destroyed: the buffers it hands out live as long as the tables that use them.
 class BudgetPool final : public arrow::MemoryPool {
  public:
-  static BudgetPool* Instance(int64_t limit = 0) {
+  static BudgetPool* Instance() {
     static auto* pool = new BudgetPool(arrow::default_memory_pool());
-    if (limit > 0) pool->limit_ = limit;
     return pool;
+  }
+
+  /// Called once, before anything is allocated. `make_room` is asked when a request does not fit, with the bytes
+  /// that are missing. It returns true if it has freed that much.
+  void Limit(int64_t limit, std::function<bool(int64_t)> make_room) {
+    limit_ = limit;
+    make_room_ = std::move(make_room);
   }
 
   Status Allocate(int64_t size, int64_t alignment, uint8_t** out) override {
@@ -299,9 +422,17 @@ class BudgetPool final : public arrow::MemoryPool {
   explicit BudgetPool(arrow::MemoryPool* inner) : inner_(inner) {}
 
   bool Reserve(int64_t size) {
-    if (used_.fetch_add(size) + size <= limit_.load()) return true;
-    used_ -= size;
-    return false;
+    // What does not fit is never counted, not even for a moment: other threads would be refused because of it.
+    int64_t used = used_.load();
+    while (true) {
+      const int64_t missing = size - (limit_.load() - used);
+      if (missing > 0) {
+        if (make_room_ == nullptr || !make_room_(missing)) return false;
+        used = used_.load();
+      } else if (used_.compare_exchange_weak(used, used + size)) {
+        return true;
+      }
+    }
   }
 
   Status Refuse(int64_t size) const {
@@ -312,6 +443,7 @@ class BudgetPool final : public arrow::MemoryPool {
   arrow::MemoryPool* inner_;
   std::atomic<int64_t> used_{0};
   std::atomic<int64_t> limit_{std::numeric_limits<int64_t>::max()};
+  std::function<bool(int64_t)> make_room_;
 };
 
 // ============================================================================================ handles
@@ -322,7 +454,9 @@ struct Handle {
   std::shared_ptr<arrow::Schema> schema;
   BatchVector batches;
   int64_t rows = 0;
+  bool truncated = false;  // the source had more rows than these
   int64_t bytes = 0;  // what this handle keeps in memory
+  bool pooled = false;  // and that memory came from BudgetPool
   // Sealed shared memory, when the calling client could map it. `batches` then point into it.
   int memfd = -1;
   std::string token;  // 16 random bytes; whoever sends them to the claim socket gets the descriptor
@@ -341,10 +475,13 @@ bool HasDictionary(const arrow::DataType& type) {
   return std::any_of(type.fields().begin(), type.fields().end(), [](const auto& field) { return HasDictionary(*field->type()); });
 }
 
+/// Writes a table as an Arrow IPC file, and returns its size.
+///
+/// Its buffers are at multiples of 8 bytes, which the format requires, and not at multiples of 64, which it
+/// recommends. Arrow's IpcWriteOptions::alignment does not change that: it pads the head of each message, while
+/// the first message starts 8 bytes into the file, and the buffers of a body are padded to 8.
 Result<int64_t> WriteIpcFile(const std::shared_ptr<arrow::Schema>& schema, const BatchVector& batches, arrow::io::OutputStream* sink) {
-  auto options = arrow::ipc::IpcWriteOptions::Defaults();
-  options.alignment = 64;  // the columnar format asks for 8 and prefers 64
-  ARROW_ASSIGN_OR_RAISE(auto writer, arrow::ipc::MakeFileWriter(sink, schema, options));
+  ARROW_ASSIGN_OR_RAISE(auto writer, arrow::ipc::MakeFileWriter(sink, schema));
   for (const auto& batch : batches) ARROW_RETURN_NOT_OK(writer->WriteRecordBatch(*batch));
   ARROW_RETURN_NOT_OK(writer->Close());
   return sink->Tell();
@@ -411,6 +548,7 @@ Status ShareSealed(Handle& handle) {
   handle.schema = reader->schema();
   handle.batches = std::move(shared);
   handle.bytes = size;
+  handle.pooled = false;
   handle.memfd = std::exchange(closer.fd, -1);
   return Status::OK();
 }
@@ -423,8 +561,10 @@ class HandleStore {
     Clock::time_point issued, expires;
   };
 
-  HandleStore(std::chrono::milliseconds ttl, int64_t max_held_bytes)
-      : ttl_(ttl), max_held_bytes_(max_held_bytes), reaper_([this](std::stop_token stop) { Reap(stop); }) {}
+  /// Every handle in shared memory keeps a descriptor, and everything else in this process needs some too:
+  /// `max_descriptors` is how many the handles may have.
+  HandleStore(std::chrono::milliseconds ttl, int64_t max_held_bytes, int64_t max_descriptors)
+      : ttl_(ttl), max_held_bytes_(max_held_bytes), max_descriptors_(max_descriptors), reaper_([this](std::stop_token stop) { Reap(stop); }) {}
 
   ~HandleStore() {
     reaper_.request_stop();
@@ -438,6 +578,9 @@ class HandleStore {
     std::vector<std::shared_ptr<Handle>> dropped;  // freed after the lock is released
     std::unique_lock lock(mutex_);
     while (!entries_.empty() && held_bytes_ + handle->bytes > max_held_bytes_) dropped.push_back(Drop(entries_.begin()));
+    while (handle->memfd >= 0 && !tokens_.empty() && static_cast<int64_t>(tokens_.size()) >= max_descriptors_) {
+      dropped.push_back(Drop(std::find_if(entries_.begin(), entries_.end(), [](const auto& entry) { return entry.second.handle->memfd >= 0; })));
+    }
     const Lease lease{Clock::now(), Clock::now() + ttl_};
     held_bytes_ += handle->bytes;
     if (!handle->token.empty()) tokens_[handle->token] = handle->id;
@@ -446,6 +589,32 @@ class HandleStore {
     changed_ = true;
     wake_.notify_all();
     return lease;
+  }
+
+  /// Whether handles in shared memory have all the descriptors that they may have.
+  bool Crowded() {
+    const std::lock_guard lock(mutex_);
+    return static_cast<int64_t>(tokens_.size()) >= max_descriptors_;
+  }
+
+  /// Frees the oldest handles whose memory counts in BudgetPool, until that is `size` bytes. If all of them are not
+  /// enough, or nearly all are in use, it frees none and returns false.
+  bool MakeRoom(int64_t size) {
+    std::vector<std::shared_ptr<Handle>> dropped;
+    std::unique_lock lock(mutex_);
+    const auto idle = [](const Entry& entry) { return entry.handle->pooled && entry.handle.use_count() == 1; };
+    int64_t found = 0;
+    for (const auto& [id, entry] : entries_) found += idle(entry) ? entry.handle->bytes : 0;
+    if (found < size) return false;
+    for (auto it = entries_.begin(); it != entries_.end() && size > 0;) {
+      const auto next = std::next(it);
+      if (idle(it->second)) {
+        size -= it->second.handle->bytes;
+        dropped.push_back(Drop(it));
+      }
+      it = next;
+    }
+    return true;
   }
 
   std::shared_ptr<const Handle> Find(std::string_view id, Clock::time_point* expires = nullptr) {
@@ -539,7 +708,7 @@ class HandleStore {
   }
 
   const std::chrono::milliseconds ttl_;
-  const int64_t max_held_bytes_;
+  const int64_t max_held_bytes_, max_descriptors_;
   std::mutex mutex_;
   std::condition_variable_any wake_;
   Entries entries_;
@@ -580,7 +749,7 @@ class ClaimSocket {
     if (listen_fd_ < 0 || wake_fd_ < 0) return Status::IOError("socket: ", std::strerror(errno));
     // The directory is ours alone (mode 0700), so nobody else can reach the socket at any point.
     if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 || ::chmod(path_.c_str(), 0600) != 0 ||
-        ::listen(listen_fd_, 64) != 0) {
+        ::listen(listen_fd_, SOMAXCONN) != 0) {
       return Status::IOError("Could not listen on ", path_, ": ", std::strerror(errno));
     }
     worker_ = std::jthread([this](std::stop_token stop) { Serve(stop); });
@@ -588,6 +757,8 @@ class ClaimSocket {
   }
 
  private:
+  static constexpr size_t kMostPeers = 64;  // that are waited for at one time
+
   struct Peer {
     int fd;
     std::string token;
@@ -596,15 +767,18 @@ class ClaimSocket {
 
   void Serve(std::stop_token stop) {
     std::vector<Peer> peers;
+    bool exhausted = false;  // there was no descriptor for a connection that waits
     while (!stop.stop_requested()) {
-      std::vector<pollfd> watched = {{listen_fd_, POLLIN, 0}, {wake_fd_, POLLIN, 0}};
-      auto soonest = Steady::time_point::max();
+      // Who comes while there are many, or while there are no descriptors, waits in the socket's own queue.
+      const bool open = peers.size() < kMostPeers && !std::exchange(exhausted, false);
+      std::vector<pollfd> watched = {{open ? listen_fd_ : -1, POLLIN, 0}, {wake_fd_, POLLIN, 0}};
+      auto soonest = open || peers.size() >= kMostPeers ? Steady::time_point::max() : Steady::now() + std::chrono::milliseconds(100);
       for (const auto& peer : peers) {
         watched.push_back({peer.fd, POLLIN, 0});
         soonest = std::min(soonest, peer.deadline);
       }
       int wait_ms = -1;
-      if (!peers.empty()) {
+      if (soonest != Steady::time_point::max()) {
         wait_ms = static_cast<int>(std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(soonest - Steady::now()).count()) + 1);
       }
       if (::poll(watched.data(), watched.size(), wait_ms) < 0 && errno != EINTR) break;
@@ -636,14 +810,13 @@ class ClaimSocket {
       peers = std::move(waiting);
 
       if ((watched[0].revents & POLLIN) != 0) {
-        while (true) {
+        while (peers.size() < kMostPeers) {
           const int fd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
-          if (fd < 0) break;
-          if (peers.size() >= 64) {
-            ::close(fd);  // more than anyone needs at once
-          } else {
-            peers.push_back({fd, {}, Steady::now() + std::chrono::seconds(5)});
+          if (fd < 0) {
+            exhausted = errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM;
+            break;
           }
+          peers.push_back({fd, {}, Steady::now() + std::chrono::seconds(5)});
         }
       }
     }
@@ -737,9 +910,15 @@ class HandleFlightService final : public arrow::flight::FlightServerBase {
     if (!handle) return Status::KeyError("This ticket's handle has expired or was released");
     // The reader shares the batches, so a stream that has started outlives a release.
     ARROW_ASSIGN_OR_RAISE(auto reader, arrow::RecordBatchReader::Make(handle->batches, handle->schema));
-    *stream = std::make_unique<arrow::flight::RecordBatchStream>(std::move(reader));
+    // The stream lets go of its reader when it ends, in whichever way it does.
+    ++sending_;
+    const std::shared_ptr<arrow::RecordBatchReader> counted(reader.get(), [this, reader](arrow::RecordBatchReader*) { --sending_; });
+    *stream = std::make_unique<arrow::flight::RecordBatchStream>(counted);
     return Status::OK();
   }
+
+  /// How many streams of rows are on their way to clients.
+  [[nodiscard]] int sending() const { return sending_.load(); }
 
   /// For plain Flight clients that were given a handle id: the schema, the size, and one endpoint with
   /// no locations, which the specification reads as "on this server".
@@ -760,83 +939,389 @@ class HandleFlightService final : public arrow::flight::FlightServerBase {
   std::shared_ptr<HandleStore> store_;
   std::shared_ptr<const TicketSigner> signer_;
   bool handle_tickets_;
+  std::atomic<int> sending_{0};
 };
 
 // ============================================================================================ results
 
-/// Checks what a source returned and makes it fit every transport. Nothing reaches a handle without this.
-Status Admit(Fetched& fetched) {
-  for (const auto& batch : fetched.batches) {
-    if (!batch->schema()->Equals(*fetched.schema, false)) return Status::Invalid("The source changed its columns between batches");
-    // Offsets that point outside their buffer would make this process, and every client, read memory
-    // that is not part of the table. Readers and drivers do not check for that; this does.
-    if (const Status valid = batch->ValidateFull(); !valid.ok()) {
-      return Status::Invalid("The source returned data that is not valid Arrow (", valid.message(),
-                             "). If a text column holds bytes that are not UTF-8, read it as binary instead.");
+/// Refuses a batch that is not what it says it is. Offsets that point outside their buffer would make this
+/// process, and every client, read memory that is not part of the table, and neither Arrow's readers nor
+/// drivers check for that. Every batch comes through here before it is measured, cut or converted: all of
+/// that follows its offsets.
+Status CheckBatch(const arrow::RecordBatch& batch) {
+  const Status valid = batch.ValidateFull();
+  if (valid.ok()) return valid;
+  return Status::Invalid("The source returned data that is not valid Arrow (", valid.message(), ")",
+                         valid.message().find("UTF8") == std::string::npos ? "" : ". A text column that holds other bytes than UTF-8 can be read as binary instead");
+}
+
+/// A schema with its columns in layouts that every Arrow library reads. JavaScript's, for one, knows neither
+/// run ends nor list views.
+std::shared_ptr<arrow::Schema> Portable(const arrow::Schema& schema) {
+  arrow::FieldVector fields = schema.fields();
+  for (auto& field : fields) field = field->WithType(mcp::adbc::NormalizedType(field->type(), mcp::adbc::Layouts::kPortable));
+  return arrow::schema(std::move(fields), schema.metadata());
+}
+
+/// A batch that a source returned, checked, and with its columns as `schema` has them, which is Portable.
+Result<std::shared_ptr<arrow::RecordBatch>> Accept(const std::shared_ptr<arrow::RecordBatch>& batch, const std::shared_ptr<arrow::Schema>& schema) {
+  ARROW_RETURN_NOT_OK(CheckBatch(*batch));
+  if (batch->schema()->Equals(*schema, false)) return batch;
+  arrow::ArrayVector columns;
+  for (const auto& column : batch->columns()) {
+    ARROW_ASSIGN_OR_RAISE(auto portable, mcp::adbc::Normalize(column, BudgetPool::Instance(), mcp::adbc::Layouts::kPortable));
+    columns.push_back(std::move(portable));
+  }
+  auto accepted = arrow::RecordBatch::Make(schema, batch->num_rows(), std::move(columns));
+  ARROW_RETURN_NOT_OK(accepted->Validate());  // that the columns are of the types the schema says
+  return accepted;
+}
+
+/// Whether two arrays of one type use the same dictionaries, at every depth.
+bool SameDictionaries(const arrow::ArrayData& a, const arrow::ArrayData& b) {
+  if (a.dictionary != b.dictionary) {
+    const auto exact = arrow::EqualOptions::Defaults().nans_equal(true).signed_zeros_equal(false);
+    if (a.dictionary == nullptr || b.dictionary == nullptr || !arrow::MakeArray(a.dictionary)->Equals(*arrow::MakeArray(b.dictionary), exact)) return false;
+  }
+  return std::equal(a.child_data.begin(), a.child_data.end(), b.child_data.begin(), b.child_data.end(),
+                    [](const auto& x, const auto& y) { return SameDictionaries(*x, *y); });
+}
+
+/// `data` with the dictionaries of `other` in place of its own, which hold the same values.
+std::shared_ptr<arrow::ArrayData> WithDictionariesOf(const arrow::ArrayData& data, const arrow::ArrayData& other) {
+  auto copy = data.Copy();
+  if (copy->dictionary != nullptr) copy->dictionary = other.dictionary;
+  for (size_t i = 0; i < copy->child_data.size(); ++i) copy->child_data[i] = WithDictionariesOf(*copy->child_data[i], *other.child_data[i]);
+  return copy;
+}
+
+bool HasHalfFloatDictionary(const arrow::DataType& type) {
+  if (type.id() == arrow::Type::DICTIONARY) return static_cast<const arrow::DictionaryType&>(type).value_type()->id() == arrow::Type::HALF_FLOAT;
+  return std::any_of(type.fields().begin(), type.fields().end(), [](const auto& field) { return HasHalfFloatDictionary(*field->type()); });
+}
+
+/// The parts of one dictionary column with one dictionary for all of them, as an Arrow IPC file needs it.
+///
+/// Arrow merges dictionaries, but not all of them: not when the merged one has more values than the indices
+/// can count, nor with a null or a list among the values, and half floats come out as other numbers (Arrow
+/// 27.0.0). Wider indices solve the first. In the other cases the column becomes a plain one.
+Result<arrow::ArrayVector> OneDictionary(arrow::ArrayVector parts) {
+  const auto first = parts[0]->data();
+  if (std::all_of(parts.begin(), parts.end(), [&](const auto& part) { return SameDictionaries(*part->data(), *first); })) {
+    for (auto& part : parts) part = arrow::MakeArray(WithDictionariesOf(*part->data(), *first));
+    return parts;
+  }
+  auto* pool = BudgetPool::Instance();
+  if (!HasHalfFloatDictionary(*parts[0]->type())) {
+    auto merged = arrow::DictionaryUnifier::UnifyChunkedArray(std::make_shared<arrow::ChunkedArray>(parts), pool);
+    if (!merged.ok() && parts[0]->type_id() == arrow::Type::DICTIONARY) {
+      const auto& type = static_cast<const arrow::DictionaryType&>(*parts[0]->type());
+      if (type.index_type()->byte_width() < 4) {
+        const auto wide = arrow::dictionary(arrow::int32(), type.value_type(), type.ordered());
+        arrow::compute::ExecContext context(pool);
+        arrow::ArrayVector widened;
+        for (const auto& part : parts) {
+          const auto& coded = static_cast<const arrow::DictionaryArray&>(*part);
+          ARROW_ASSIGN_OR_RAISE(const auto indices, arrow::compute::Cast(*coded.indices(), arrow::int32(), arrow::compute::CastOptions::Safe(), &context));
+          widened.push_back(std::make_shared<arrow::DictionaryArray>(wide, indices, coded.dictionary()));
+        }
+        merged = arrow::DictionaryUnifier::UnifyChunkedArray(std::make_shared<arrow::ChunkedArray>(std::move(widened)), pool);
+      }
     }
+    if (merged.ok()) return (*merged)->chunks();
+    if (merged.status().IsOutOfMemory()) return merged.status();
   }
-  // An Arrow IPC file holds one dictionary per column, so batches that each bring their own must share one.
-  if (fetched.batches.size() > 1 && std::any_of(fetched.schema->fields().begin(), fetched.schema->fields().end(), [](const auto& field) {
-        return HasDictionary(*field->type());
-      })) {
-    ARROW_ASSIGN_OR_RAISE(auto table, arrow::Table::FromRecordBatches(fetched.schema, fetched.batches));
-    ARROW_ASSIGN_OR_RAISE(auto unified, arrow::DictionaryUnifier::UnifyTable(*table));
-    ARROW_ASSIGN_OR_RAISE(fetched.batches, arrow::TableBatchReader(*unified).ToRecordBatches());
+  for (auto& part : parts) ARROW_ASSIGN_OR_RAISE(part, mcp::adbc::Normalize(part, pool));
+  return parts;
+}
+
+/// Makes one table of the batches a source returned. A column is nullable if it is in any of them.
+Status Admit(Fetched& fetched) {
+  arrow::FieldVector common = fetched.schema->fields();
+  for (const auto& batch : fetched.batches) {
+    const arrow::FieldVector& own = batch->schema()->fields();
+    bool same = own.size() == common.size();
+    for (size_t i = 0; i < common.size() && same; ++i) {
+      same = own[i]->name() == common[i]->name() && own[i]->type()->Equals(*common[i]->type());
+      if (own[i]->nullable() && !common[i]->nullable()) common[i] = common[i]->WithNullable(true);
+    }
+    if (!same) return Status::Invalid("The source changed its columns between batches");
   }
+  fetched.schema = arrow::schema(std::move(common), fetched.schema->metadata());
+  for (auto& batch : fetched.batches) {
+    if (!batch->schema()->Equals(*fetched.schema, false)) batch = arrow::RecordBatch::Make(fetched.schema, batch->num_rows(), batch->columns());
+  }
+  if (fetched.batches.size() < 2) return Status::OK();
+  arrow::FieldVector fields = fetched.schema->fields();
+  bool changed = false;
+  for (int c = 0; c < fetched.schema->num_fields(); ++c) {
+    auto& field = fields[static_cast<size_t>(c)];
+    if (!HasDictionary(*field->type())) continue;
+    arrow::ArrayVector parts;
+    for (const auto& batch : fetched.batches) parts.push_back(batch->column(c));
+    ARROW_ASSIGN_OR_RAISE(parts, OneDictionary(std::move(parts)));
+    field = field->WithType(parts[0]->type());
+    for (size_t b = 0; b < parts.size(); ++b) ARROW_ASSIGN_OR_RAISE(fetched.batches[b], fetched.batches[b]->SetColumn(c, field, parts[b]));
+    changed = true;
+  }
+  if (!changed) return Status::OK();
+  fetched.schema = arrow::schema(std::move(fields), fetched.schema->metadata());
+  fetched.pooled = true;
+  mcp::results::BufferLedger ledger;
+  fetched.bytes = 0;
+  for (const auto& batch : fetched.batches) fetched.bytes += ledger.Add(*batch);
   return Status::OK();
 }
 
 // ============================================================================================ ADBC
 
+/// What to do with the rows of a result that are not wanted any more.
+enum class Rest {
+  kCancel,  // the statement only asks: stop it. Some drivers read to the end when a stream is let go
+  kRead,    // the statement changes data: a database undoes a statement whose rows are not all taken
+};
+
+/// What there is of a statement that has changed data and whose rows cannot be read. To say that it failed would
+/// have it run a second time.
+Fetched WithoutRows(const Status& why) { return {.schema = arrow::schema({}), .lost = why.message()}; }
+
+/// Whether SQLite's driver has met a value that is not of the type it took the column for.
+bool ChangedType(const Status& status) { return status.message().find("Type mismatch in column") != std::string::npos; }
+
 /// Reads a result stream to its end, or to the limits. The batches outlive the stream: the C stream
-/// interface gives each its own lifetime.
-Result<Fetched> Drain(ArrowArrayStream* stream, Limits limits) {
+/// interface gives each its own lifetime. `row_bytes` is set to what a row takes, once one has been read.
+Result<Fetched> Drain(ArrowArrayStream* stream, Limits limits, Rest rest, mcp::adbc::Statement& statement, int64_t* row_bytes) {
   ARROW_ASSIGN_OR_RAISE(auto reader, arrow::ImportRecordBatchReader(stream));
+  const auto schema = Portable(*reader->schema());
   Collector collector(limits, BudgetPool::Instance());
+  const auto finish = [&] {
+    Fetched fetched = collector.Finish(schema);
+    fetched.pooled = fetched.pooled || !schema->Equals(*reader->schema(), false);
+    return fetched;
+  };
   while (true) {
     ARROW_ASSIGN_OR_RAISE(auto batch, reader->Next());
-    if (!batch || !collector.Add(std::move(batch))) break;
+    if (!batch) break;
+    auto accepted = Accept(batch, schema);
+    if (accepted.ok() && batch->num_rows() > 0) *row_bytes = std::max<int64_t>(1, mcp::results::BufferLedger().Add(**accepted) / batch->num_rows());
+    if (!accepted.ok() && rest == Rest::kRead) {
+      while (batch) ARROW_ASSIGN_OR_RAISE(batch, reader->Next());
+      ARROW_RETURN_NOT_OK(reader->Close());
+      return WithoutRows(accepted.status());
+    }
+    ARROW_RETURN_NOT_OK(accepted.status());
+    if (collector.Add(std::move(*accepted))) continue;
+    if (rest == Rest::kCancel) {
+      statement.Cancel();
+      (void)reader->Close();  // which may say that the statement was cancelled
+      return finish();
+    }
+    while (batch) {
+      auto next = reader->Next();
+      if (!next.ok() && ChangedType(next.status())) return finish();  // of rows that nobody wants
+      ARROW_ASSIGN_OR_RAISE(batch, std::move(next));
+    }
+    break;
   }
-  auto schema = reader->schema();
   ARROW_RETURN_NOT_OK(reader->Close());
-  return collector.Finish(std::move(schema));
+  return finish();
 }
 
-/// Reads one partition of a result, on a connection of its own, for as long as its rows are wanted.
-/// Runs on a worker thread.
-Status ReadPartition(const std::shared_ptr<mcp::adbc::Database>& database, const uint8_t* descriptor, size_t length, size_t index, OrderedParts& parts,
-                     std::shared_ptr<arrow::Schema>* schema) {
-  ARROW_ASSIGN_OR_RAISE(const auto connection, mcp::adbc::Connection::Open(database));
+/// Reads one partition of a result, for as long as its rows are wanted. Runs on a worker thread. True if the
+/// connection can go on to another partition: one that was told to stop may not be good for that. `unreadable` is
+/// set when the statement changes data, and has run, and its rows cannot be taken.
+Result<bool> ReadPartition(mcp::adbc::Connection& connection, const uint8_t* descriptor, size_t length, size_t index, Rest rest, OrderedParts& parts,
+                           std::shared_ptr<arrow::Schema>* schema, Status* unreadable, const std::stop_token& over) {
   mcp::adbc::Problem problem;
   ArrowArrayStream stream{};
-  ARROW_RETURN_NOT_OK(problem.ToStatus(AdbcConnectionReadPartition(connection->get(), descriptor, length, &stream, problem.slot()), "Could not read a partition"));
+  const mcp::adbc::ArrowArrayStreamGuard guard(&stream);
+  if (over.stop_requested()) return Status::Cancelled("The rows are not wanted any more");
+  ARROW_RETURN_NOT_OK(problem.ToStatus(AdbcConnectionReadPartition(connection.get(), descriptor, length, &stream, problem.slot()), "Could not read a partition"));
   ARROW_ASSIGN_OR_RAISE(auto reader, arrow::ImportRecordBatchReader(&stream));
-  *schema = reader->schema();
+  *schema = Portable(*reader->schema());
   while (true) {
     ARROW_ASSIGN_OR_RAISE(auto batch, reader->Next());
-    if (!batch || !parts.Add(index, std::move(batch))) break;
+    if (!batch) break;
+    if (over.stop_requested()) return Status::Cancelled("The rows are not wanted any more");
+    auto accepted = Accept(batch, *schema);
+    if (!accepted.ok()) *unreadable = accepted.status();
+    if (!accepted.ok() && rest == Rest::kCancel) return accepted.status();
+    if (accepted.ok() && parts.Add(index, std::move(*accepted))) continue;
+    if (rest == Rest::kCancel) {
+      connection.Cancel();
+      (void)reader->Close();
+      return false;
+    }
+    while (batch) ARROW_ASSIGN_OR_RAISE(batch, reader->Next());
+    break;
   }
-  return reader->Close();  // the stream is finished before the connection goes
+  ARROW_RETURN_NOT_OK(reader->Close());  // the stream is finished before the connection goes on to the next
+  return true;
 }
 
-/// Runs SQL through whichever ADBC driver the URI names.
+/// Reads the partitions of a result side by side, on several connections.
+Result<Fetched> ReadPartitions(const std::shared_ptr<mcp::adbc::Database>& database, const AdbcPartitions& partitions, std::shared_ptr<arrow::Schema> schema, Limits limits,
+                               Rest rest, const std::stop_token& stop) {
+  // The partitions share what one result may hold: see OrderedParts.
+  const size_t count = partitions.num_partitions;
+  OrderedParts parts(count, limits);
+  std::vector<std::shared_ptr<arrow::Schema>> schemas(count);
+  std::atomic<size_t> next{0};
+  std::stop_source over;  // the call was cancelled, or one partition failed and nobody needs the others
+  const std::stop_callback cancelled(stop, [&over] { over.request_stop(); });
+  std::mutex failure_mutex;
+  Status failure, unreadable;
+  const auto work = [&] {
+    std::unique_ptr<mcp::adbc::Connection> connection;
+    for (size_t i = next.fetch_add(1); i < count && !over.stop_requested(); i = next.fetch_add(1)) {
+      if (rest == Rest::kCancel && !parts.Wanted(i)) continue;
+      Status rows;
+      const Status outcome = [&]() -> Status {
+        if (connection == nullptr) ARROW_ASSIGN_OR_RAISE(connection, mcp::adbc::Connection::Open(database));
+        bool reusable = false;
+        {
+          const std::stop_callback on_stop(over.get_token(), [&connection] { connection->Cancel(); });
+          ARROW_ASSIGN_OR_RAISE(reusable, ReadPartition(*connection, partitions.partitions[i], partitions.partition_lengths[i], i, rest, parts, &schemas[i], &rows,
+                                                         over.get_token()));
+        }
+        if (!reusable) connection.reset();
+        return Status::OK();
+      }();
+      {
+        const std::lock_guard lock(failure_mutex);
+        if (unreadable.ok()) unreadable = rows;
+        if (outcome.ok()) continue;
+        if (!over.stop_requested()) failure = outcome;  // the first one: the others fail because of it
+      }
+      over.request_stop();
+    }
+  };
+  {
+    const size_t threads = std::min<size_t>({count, std::max(2U, std::thread::hardware_concurrency()), 16});
+    std::vector<std::jthread> workers;
+    try {
+      for (size_t i = 1; i < threads; ++i) workers.emplace_back(work);
+    } catch (const std::system_error&) {  // there are no more threads: those there are read all of it
+    }
+    work();
+  }  // every worker has finished here, so the database outlives all of them
+
+  if (stop.stop_requested()) return Status::Cancelled("The call was cancelled");
+  if (!failure.ok() && rest == Rest::kRead) {  // some of these servers run a statement when they are asked for it, others when its rows are fetched
+    return failure.WithMessage(failure.message(), ". Whether the statement has changed anything is not known");
+  }
+  ARROW_RETURN_NOT_OK(failure);
+  if (!unreadable.ok()) return WithoutRows(unreadable);
+  // The streams say what the rows are. What was said before they came may differ in details, and counts when there are none.
+  const auto read = std::find_if(schemas.begin(), schemas.end(), [](const auto& each) { return each != nullptr; });
+  Fetched fetched = parts.Finish(read != schemas.end() ? *read : schema ? Portable(*schema) : arrow::schema({}), BudgetPool::Instance());
+  fetched.pooled = true;  // or a part of it: some of the columns may have been converted
+  return fetched;
+}
+
+/// What a reader has to know about the columns of a PostgreSQL result, whose driver hands some types out as it gets them.
+std::string PostgresRemarks(const arrow::Schema& schema) {
+  std::string money, raw;
+  const auto list = [](std::string& names, const std::string& name) { names += (names.empty() ? "" : ", ") + name; };
+  for (const auto& field : schema.fields()) {
+    std::string type = mcp::adbc::detail::FieldMetadata(*field, "POSTGRESQL:type");
+    if (type.starts_with('_')) type.erase(0, 1);  // an array of it
+    if (type == "money") list(money, field->name());
+    if (mcp::adbc::IsOpaqueBytes(*field->type())) list(raw, std::format("{} ({})", field->name(), type));
+  }
+  std::string out;
+  if (!money.empty()) out += std::format(" Money is counted in the smallest unit of its currency, so 1234 is 12.34: {}. Cast it to numeric in the SQL to get the amount.", money);
+  if (!raw.empty()) out += std::format(" The driver knows these types only as the bytes that PostgreSQL sends: {}. Cast them to text in the SQL.", raw);
+  return out;
+}
+
+/// What to say when a question was stopped that calls functions which may change data: the database then undid that.
+std::string UndoneRemark(const std::shared_ptr<mcp::adbc::Database>& database, mcp::adbc::Dialect dialect, const std::string& sql) {
+  std::string names;
+  for (const std::string& name : mcp::adbc::CalledFunctions(sql)) names += (names.empty() ? "'" : ", '") + name + "'";
+  if (names.empty() || (dialect != mcp::adbc::Dialect::kPostgres && dialect != mcp::adbc::Dialect::kMySql)) return {};
+  const auto connection = mcp::adbc::Connection::Open(database);  // the one that was stopped may still be busy with that
+  if (!connection.ok()) return {};
+  const std::string found = (*connection)->TextOf(dialect == mcp::adbc::Dialect::kPostgres
+      ? "select string_agg(distinct proname, ', ') from pg_catalog.pg_proc where provolatile = 'v' and pronamespace <> 'pg_catalog'::regnamespace and lower(proname) in (" + names + ")"
+      : "select cast(group_concat(distinct routine_name separator ', ') as char) from information_schema.routines where routine_type = 'FUNCTION' and is_deterministic = 'NO' and "
+        "lower(routine_name) in (" + names + ")");
+  if (found.empty()) return {};
+  return std::format(" The statement was stopped there. If a function in it changes data ({}), that was undone. With a larger maxRows it runs to its end.", found);
+}
+
+/// SQLite's driver takes the type of a column from the rows of the first batch. When a text follows real numbers there, it
+/// writes those numbers with "%e": 1234567.89 becomes the text 1.234568e+06. Says which columns that has happened to.
+Status CheckRounding(mcp::adbc::Connection& connection, const std::string& sql, bool can_ask, Fetched& fetched) {
+  const auto looks_rounded = [](std::string_view text) {
+    if (text.starts_with('-')) text.remove_prefix(1);
+    const auto digit = [&](size_t i) { return text[i] >= '0' && text[i] <= '9'; };
+    return text.size() >= 12 && text.size() <= 13 && digit(0) && text[1] == '.' && std::all_of(text.begin() + 2, text.begin() + 8, [](char c) { return c >= '0' && c <= '9'; }) &&
+           text[8] == 'e' && (text[9] == '+' || text[9] == '-');
+  };
+  for (int c = 0; c < fetched.schema->num_fields(); ++c) {
+    if (fetched.schema->field(c)->type()->id() != arrow::Type::STRING) continue;
+    bool rounded = false, other = false;
+    for (const auto& batch : fetched.batches) {
+      const auto& texts = static_cast<const arrow::StringArray&>(*batch->column(c));
+      for (int64_t i = 0; i < texts.length() && !(rounded && other); ++i) {
+        if (texts.IsValid(i)) (looks_rounded(texts.GetView(i)) ? rounded : other) = true;
+      }
+    }
+    if (!rounded || !other) continue;  // only texts, or none
+    std::string name = "\"";
+    for (const char letter : fetched.schema->field(c)->name()) name += letter == '"' ? std::string("\"\"") : std::string(1, letter);
+    name += '"';
+    const std::string found = !can_ask ? std::string() : connection.TextOf(std::format("select coalesce((select 'number' from ({}\n) where typeof({}) = 'real' limit 1), 'text')", mcp::adbc::WithoutEnd(sql), name));
+    if (found == "text") continue;
+    if (found == "number") {
+      return Status::Invalid("Column ", name, " has numbers and texts, and SQLite's driver rounds the numbers to 7 digits then. CAST(", name, " AS TEXT) in the SQL gives them whole");
+    }
+    fetched.remark += std::format(" Column {} has texts, and numbers among them may have been rounded to 7 digits by SQLite's driver.", name);
+  }
+  return Status::OK();
+}
+
+/// Runs SQL through the ADBC driver of `target`.
 ///
 /// A driver that can split its result (Flight SQL, and the warehouses built on it) has its partitions read
-/// side by side, each on its own connection. Every other driver streams the result once.
-Result<Fetched> ExecuteSql(std::string_view uri, const std::string& sql, Limits limits) {
-  ARROW_ASSIGN_OR_RAISE(const auto target, mcp::adbc::ResolveTarget(uri));
-  ARROW_ASSIGN_OR_RAISE(const auto database, mcp::adbc::Database::Open(target));
+/// side by side. Every other driver streams the result once.
+Result<Fetched> ExecuteSql(mcp::adbc::Target target, const std::string& sql, Limits limits, const std::stop_token& stop) {
+  using mcp::adbc::Dialect;
+  target.attaches = mcp::adbc::Mentions(sql, "attach");
+  ARROW_ASSIGN_OR_RAISE(const auto database, mcp::adbc::Database::Open(target, stop));
   ARROW_ASSIGN_OR_RAISE(const auto connection, mcp::adbc::Connection::Open(database));
-  ARROW_ASSIGN_OR_RAISE(const auto statement, mcp::adbc::Statement::Make(*connection));
-  mcp::adbc::Problem problem;
-  ARROW_RETURN_NOT_OK(problem.ToStatus(AdbcStatementSetSqlQuery(statement->get(), sql.c_str(), problem.slot()), "Could not prepare the statement"));
+  const Dialect dialect = connection->dialect();
+  const bool changes = mcp::adbc::MayChangeData(sql), sqlite = dialect == Dialect::kSqlite;
+  const Rest rest = changes ? Rest::kRead : Rest::kCancel;
+  if (sqlite && mcp::adbc::HasSeveralStatements(sql)) {
+    return Status::Invalid("One statement per call: SQLite runs the first and leaves out the others without a word");
+  }
+  const std::string first = mcp::adbc::SqlWords(sql).Next();
+  // PostgreSQL's driver reads results with COPY (...), which PostgreSQL has for these statements only.
+  const bool copies = dialect == Dialect::kPostgres && mcp::adbc::OneOf(first, {"select", "with", "values", "table", "insert", "update", "delete", "merge"});
+  const std::string text = copies ? std::string(mcp::adbc::WithoutEnd(sql)) + "\n" : sql;  // the bracket has to come after a comment at the end
 
-  ArrowSchema c_schema{};
-  AdbcPartitions partitions{};
-  int64_t rows_affected = -1;
-  const AdbcStatusCode partitioned = AdbcStatementExecutePartitions(statement->get(), &c_schema, &partitions, &rows_affected, problem.slot());
-  if (partitioned == ADBC_STATUS_OK) {
-    // The statement has run. Whatever happens next, it must not be run a second time.
+  // SQLite has no types for its columns. The driver takes them from the rows of the first batch, and gives up when a
+  // later one does not fit. A question can be asked again with a first batch as large as the result may be. A change
+  // cannot, and SQLite has made all of it before the first row comes back. The driver keeps a batch in memory that
+  // nobody else counts, so it has no more rows than are wanted.
+  constexpr int64_t kFirst = 1024, kLargest = 65536;
+  const int64_t wanted = std::min(limits.max_rows, kLargest) + 1;
+  int64_t batch_rows = changes ? std::clamp<int64_t>(wanted, kFirst, 8 * kFirst) : std::min(wanted, kFirst), row_bytes = 1;
+  Status mismatch;
+  for (const bool again : {false, true}) {
+    ARROW_ASSIGN_OR_RAISE(const auto statement, mcp::adbc::Statement::Make(*connection));
+    const std::stop_callback on_stop(stop, [&statement] { statement->Cancel(); });
+    ARROW_RETURN_NOT_OK(statement->SetQuery(text));
+    if (dialect == Dialect::kPostgres && !copies) ARROW_RETURN_NOT_OK(statement->SetOption("adbc.postgresql.use_copy", "false"));
+    if (sqlite) ARROW_RETURN_NOT_OK(statement->SetOption("adbc.sqlite.query.batch_rows", std::to_string(batch_rows)));
+    if (stop.stop_requested()) return Status::Cancelled("The call was cancelled");  // before there was anything to stop
+
+    // What a driver makes is released here on every path. One that fails may have made something already.
+    mcp::adbc::Problem problem;
+    ArrowSchema c_schema{};
+    AdbcPartitions partitions{};
     struct Release {
       ArrowSchema* schema;
       AdbcPartitions* partitions;
@@ -845,43 +1330,50 @@ Result<Fetched> ExecuteSql(std::string_view uri, const std::string& sql, Limits 
         if (partitions->release != nullptr) partitions->release(partitions);
       }
     } release{&c_schema, &partitions};
-    std::shared_ptr<arrow::Schema> schema;
-    if (c_schema.release != nullptr) ARROW_ASSIGN_OR_RAISE(schema, arrow::ImportSchema(&c_schema));
-
-    // The partitions share what one result may hold: see OrderedParts.
-    const size_t count = partitions.num_partitions;
-    OrderedParts parts(count, limits);
-    std::vector<Status> outcomes(count);
-    std::vector<std::shared_ptr<arrow::Schema>> schemas(count);
-    std::atomic<size_t> next{0};
-    std::atomic<bool> failed{false};
-    const auto work = [&] {
-      for (size_t i = next.fetch_add(1); i < count && !failed.load(); i = next.fetch_add(1)) {
-        if (!parts.Wanted(i)) continue;
-        outcomes[i] = ReadPartition(database, partitions.partitions[i], partitions.partition_lengths[i], i, parts, &schemas[i]);
-        if (!outcomes[i].ok()) failed.store(true);
+    int64_t rows_affected = -1;
+    const AdbcStatusCode partitioned = AdbcStatementExecutePartitions(statement->get(), &c_schema, &partitions, &rows_affected, problem.slot());
+    if (partitioned == ADBC_STATUS_OK) {
+      // The statement may have run. Whatever happens next, it must not be run a second time.
+      std::shared_ptr<arrow::Schema> schema;
+      if (c_schema.release != nullptr) ARROW_ASSIGN_OR_RAISE(schema, arrow::ImportSchema(&c_schema));
+      auto fetched = ReadPartitions(database, partitions, std::move(schema), limits, rest, stop);
+      if (fetched.ok() && changes) {  // it has run: that its rows make no table does not undo it
+        if (const Status admitted = Admit(*fetched); !admitted.ok()) fetched = WithoutRows(admitted);
       }
-    };
-    {
-      const size_t threads = std::min<size_t>({count, std::max(2U, std::thread::hardware_concurrency()), 16});
-      std::vector<std::jthread> workers;
-      for (size_t i = 1; i < threads; ++i) workers.emplace_back(work);
-      work();
-    }  // every worker has finished here, so the database outlives all of them
+      if (fetched.ok() && fetched->schema->num_fields() == 0) fetched->rows_affected = rows_affected;  // of a result with columns, this is its size
+      return fetched;
+    }
+    if (partitioned != ADBC_STATUS_NOT_IMPLEMENTED) return problem.ToStatus(partitioned, "The query failed");
 
-    for (const Status& outcome : outcomes) ARROW_RETURN_NOT_OK(outcome);
-    for (size_t i = 0; i < count && !schema; ++i) schema = schemas[i];
-    Fetched fetched = parts.Finish(schema ? schema : arrow::schema({}), BudgetPool::Instance());
-    fetched.rows_affected = rows_affected;
+    ArrowArrayStream stream{};
+    const mcp::adbc::ArrowArrayStreamGuard guard(&stream);
+    ARROW_RETURN_NOT_OK(problem.ToStatus(AdbcStatementExecuteQuery(statement->get(), &stream, &rows_affected, problem.slot()), "The query failed"));
+    auto fetched = stream.release == nullptr ? Fetched{.schema = arrow::schema({})} : Drain(&stream, limits, rest, *statement, &row_bytes);  // a comment has no stream
+    if (!fetched.ok() && sqlite && ChangedType(fetched.status())) {
+      mismatch = fetched.status();
+      if (changes) {
+        fetched = WithoutRows(mismatch);
+      } else {
+        // Whole numbers and nulls stay what they are when a text follows them. Real numbers would be rounded: see CheckRounding.
+        if (again || mismatch.message().find("expected INT64") == std::string::npos) break;
+        batch_rows = std::min(wanted, limits.max_bytes / row_bytes + 1);
+        continue;
+      }
+    }
+    if (!fetched.ok()) return fetched;
+    fetched->rows_affected = rows_affected;
+    if (sqlite && fetched->rows == 0 && fetched->schema->num_fields() > 0) {
+      fetched->remark = " SQLite has no types for its columns, and without rows they all read as int64.";
+    }
+    if (sqlite) ARROW_RETURN_NOT_OK(CheckRounding(*connection, sql, !changes, *fetched));
+    if (dialect == Dialect::kPostgres) fetched->remark += PostgresRemarks(*fetched->schema);
+    if (fetched->truncated && !changes) fetched->remark += UndoneRemark(database, dialect, sql);
+    if (dialect == Dialect::kMySql && first == "call" && fetched->schema->num_fields() > 0) {
+      fetched->remark += " If the procedure returned more than one result, this is the first of them: the driver drops the others.";
+    }
     return fetched;
   }
-  if (partitioned != ADBC_STATUS_NOT_IMPLEMENTED) return problem.ToStatus(partitioned, "The query failed");
-
-  ArrowArrayStream stream{};
-  ARROW_RETURN_NOT_OK(problem.ToStatus(AdbcStatementExecuteQuery(statement->get(), &stream, &rows_affected, problem.slot()), "The query failed"));
-  ARROW_ASSIGN_OR_RAISE(Fetched fetched, Drain(&stream, limits));
-  fetched.rows_affected = rows_affected;
-  return fetched;
+  return mismatch.WithMessage(mismatch.message(), ". SQLite columns hold values of any type, and this one changes after its first rows. A CAST in the SQL settles it");
 }
 
 // ============================================================================================ object storage
@@ -902,24 +1394,178 @@ void LoadFilesystemFor(std::string_view scheme) {
   if (scheme == "gs" || scheme == "gcs") std::call_once(gcs, load, "gcs");
 }
 
+/// Whether Arrow's scanner can pick rows out of a column of this type. It cannot (27.0.0) where text or bytes are
+/// views, or rows are stored as runs, so a scan with a filter reads such a column as its NormalizedType.
+bool Selectable(const arrow::DataType& type) {
+  switch (type.id()) {
+    case arrow::Type::STRING_VIEW:
+    case arrow::Type::BINARY_VIEW:
+    case arrow::Type::RUN_END_ENCODED: return false;
+    case arrow::Type::DICTIONARY: return Selectable(*static_cast<const arrow::DictionaryType&>(type).value_type());
+    default: return std::all_of(type.fields().begin(), type.fields().end(), [](const auto& field) { return Selectable(*field->type()); });
+  }
+}
+
+/// Arrow's reader of IPC files, with CheckBatch before anything else. Such a file is taken at its word: its
+/// buffers become the table's as they are. And the scanner converts a file whose columns have other types than
+/// those of the dataset, before this program sees a batch. Columns that are not Selectable are converted here,
+/// because the scanner cannot do that for all of them.
+class CheckedIpcFormat final : public arrow::dataset::IpcFileFormat {
+ public:
+  Result<arrow::RecordBatchGenerator> ScanBatchesAsync(const std::shared_ptr<arrow::dataset::ScanOptions>& options,
+                                                       const std::shared_ptr<arrow::dataset::FileFragment>& file) const override {
+    ARROW_ASSIGN_OR_RAISE(auto batches, IpcFileFormat::ScanBatchesAsync(options, file));
+    return arrow::MakeMappedGenerator(std::move(batches), [options](std::shared_ptr<arrow::RecordBatch> batch) -> Result<std::shared_ptr<arrow::RecordBatch>> {
+      ARROW_RETURN_NOT_OK(CheckBatch(*batch));
+      for (int i = 0; i < batch->num_columns(); ++i) {
+        const auto type = batch->column(i)->type();
+        const auto field = options->dataset_schema->GetFieldByName(batch->column_name(i));
+        if (Selectable(*type) || field == nullptr || !field->type()->Equals(mcp::adbc::NormalizedType(type))) continue;
+        ARROW_ASSIGN_OR_RAISE(const auto plain, mcp::adbc::Normalize(batch->column(i), options->pool));
+        ARROW_ASSIGN_OR_RAISE(batch, batch->SetColumn(i, field, plain));
+      }
+      return batch;
+    });
+  }
+};
+
+/// The most rows a scanner puts in one batch.
+constexpr int64_t kBatchRows = 65536;
+
+/// Which rows a scan keeps: those where every column named here has one of the values given for it. The values stay
+/// JSON until the type of their column is known.
+using RowFilter = std::vector<std::pair<std::string, std::vector<dom::element>>>;
+
+/// Refuses the name of a column that is not there, or is there more than once.
+Status CheckColumn(const arrow::Schema& schema, const std::string& name) {
+  if (schema.GetFieldIndex(name) >= 0) return Status::OK();
+  std::string known;
+  for (int i = 0; i < std::min(schema.num_fields(), 200); ++i) known += (i == 0 ? "" : ", ") + schema.field(i)->name();
+  return Status::Invalid("There is no single column named '", name, "' there. The columns are: ", known);
+}
+
+/// A value of a filter as one of `type`. It is written the way answers show such a value: what JSON has no form for is
+/// text, and bytes are base64. NotImplemented for a type whose values are not read from text.
+Result<std::shared_ptr<arrow::Scalar>> ReadValue(dom::element value, const std::shared_ptr<arrow::DataType>& type) {
+  if (value.is_null()) return arrow::MakeNullScalar(type);
+  const bool bytes = arrow::is_binary(type->id()) || type->id() == arrow::Type::FIXED_SIZE_BINARY;
+  std::string text;
+  std::string_view given;
+  double number = 0;
+  if (value.get_string().get(given) == simdjson::SUCCESS) {
+    text = given;
+  } else if (bytes || mcp::jsonld_arrow::detail::IsText(*type)) {
+    return Status::Invalid("not text");  // the column may say 7 as "7", "07" or "7.0", and a wrong guess finds nothing
+  } else if (value.is_double() && value.get_double().get(number) == simdjson::SUCCESS && number == std::floor(number) && std::abs(number) < 9e15) {
+    text = std::format("{:.0f}", number);  // some clients write 5 as 5.0
+  } else {
+    text = simdjson::minify(value);
+  }
+  if (bytes) ARROW_ASSIGN_OR_RAISE(text, arrow::util::base64_decode(text));
+  if (arrow::is_time(type->id())) return arrow::Scalar::Parse(type, text);  // no cast makes a time of day from text
+  ARROW_ASSIGN_OR_RAISE(const arrow::Datum read, arrow::compute::Cast(arrow::Datum(std::move(text)), type));
+  return read.scalar();
+}
+
+/// The condition that column `name` has one of `values`. NotImplemented for a type that Arrow does not look up.
+Result<arrow::compute::Expression> HasOneOf(const arrow::Schema& schema, const std::string& name, const std::vector<dom::element>& values) {
+  auto type = schema.GetFieldByName(name)->type();
+  if (type->id() == arrow::Type::DICTIONARY) type = static_cast<const arrow::DictionaryType&>(*type).value_type();
+  std::unique_ptr<arrow::ArrayBuilder> set;
+  ARROW_RETURN_NOT_OK(arrow::MakeBuilder(arrow::default_memory_pool(), type, &set));
+  for (const dom::element value : values) {
+    const auto read = ReadValue(value, type);
+    if (read.status().IsNotImplemented()) return read.status();
+    if (!read.ok()) {
+      return Status::Invalid("'filter' has ", simdjson::minify(value), " for '", name, "', and that is not a value of type ", type->ToString(),
+                             ". Write values the way an answer shows them.");
+    }
+    ARROW_RETURN_NOT_OK(set->AppendScalar(**read));
+    if (arrow::is_floating(type->id())) {  // the lookup tells 0.0 from -0.0
+      ARROW_ASSIGN_OR_RAISE(const arrow::Datum negated, arrow::compute::Negate(*read));
+      if (negated.scalar()->Equals(**read)) ARROW_RETURN_NOT_OK(set->AppendScalar(*negated.scalar()));
+    }
+  }
+  ARROW_ASSIGN_OR_RAISE(auto looked_up, set->Finish());
+  return arrow::compute::call("is_in", {arrow::compute::field_ref(name)}, arrow::compute::SetLookupOptions(std::move(looked_up))).Bind(schema);
+}
+
+/// `filter` as an expression over the columns of a dataset. Arrow also holds it against the names of key=value
+/// directories and the statistics in Parquet files, and does not read what cannot have a row that is wanted.
+Result<arrow::compute::Expression> RowsWanted(const RowFilter& filter, const arrow::Schema& schema) {
+  std::vector<arrow::compute::Expression> conditions;
+  for (const auto& [name, values] : filter) {
+    ARROW_RETURN_NOT_OK(CheckColumn(schema, name));
+    auto condition = HasOneOf(schema, name, values);
+    if (condition.status().IsNotImplemented()) {
+      return Status::Invalid("'filter' does not work on '", name, "', a column of type ", schema.GetFieldByName(name)->type()->ToString(),
+                             ". Choose the rows by another column.");
+    }
+    ARROW_ASSIGN_OR_RAISE(conditions.emplace_back(), std::move(condition));
+  }
+  return arrow::compute::and_(conditions).Bind(schema);
+}
+
+/// How many files of a remote store to read at a time. A file takes a few requests, one after the other, and most of
+/// that is waiting, so small files are read many at a time: Arrow's default, 4, is meant for disks. It stays the number
+/// where fewer files have the rows that are wanted, because the others would be read for nothing, and where files are
+/// large, because what is read ahead is in memory together with the result. `columns` is how many columns are read.
+Result<int32_t> FilesAtOnce(arrow::dataset::Dataset& dataset, const std::shared_ptr<arrow::dataset::ScanOptions>& options, size_t columns, Limits limits) {
+  constexpr int32_t kFew = arrow::dataset::kDefaultFragmentReadahead, kMany = 32;
+  if (limits.max_rows <= kBatchRows) return kFew;
+  std::shared_ptr<arrow::dataset::Fragment> largest;
+  int64_t bytes = 1;
+  ARROW_ASSIGN_OR_RAISE(auto files, dataset.GetFragments(options->filter));
+  while (true) {
+    ARROW_ASSIGN_OR_RAISE(auto file, files.Next());
+    if (!file) break;
+    const int64_t size = static_cast<const arrow::dataset::FileFragment&>(*file).source().Size();
+    if (size <= bytes) continue;
+    bytes = size;
+    largest = std::move(file);
+  }
+  // All files together may take an eighth of what a result may.
+  const int64_t room = limits.max_bytes / 8;
+  int64_t files_at_once = std::min(limits.max_rows / kBatchRows, room / bytes);
+  if (largest && largest->type_name() == arrow::dataset::kParquetTypeName) {
+    // A Parquet file can be a hundred times larger in memory, where a value takes about 8 bytes. Its footer says how many
+    // rows it has, and is kept for the scan. A file that cannot be read is reported when its turn comes.
+    const auto counted = largest->CountRows(arrow::compute::literal(true), options).result();
+    if (counted.ok() && *counted) {
+      const int64_t rows = std::max<int64_t>(**counted, 1), row_bytes = 8 * static_cast<int64_t>(std::max<size_t>(columns, 1));
+      files_at_once = std::min({limits.max_rows / rows, room / bytes, room / row_bytes / rows});
+    }
+  }
+  return static_cast<int32_t>(std::clamp<int64_t>(files_at_once, kFew, kMany));
+}
+
 /// Reads Parquet, Arrow IPC or CSV, from one file or from every file under a prefix, on S3, Azure or disk.
 ///
-/// A prefix is read as one dataset, many files at a time, and its key=value directories become columns.
-Result<Fetched> ScanStorage(std::string uri, std::string_view format_name, const std::vector<std::string>& columns, Limits limits) {
+/// A prefix is read as one dataset, many files at a time, and its key=value directories become columns. The limits
+/// apply to the rows that `filter` keeps. `may_open` is asked about every file below a local directory, if it is set.
+Result<Fetched> ScanStorage(std::string uri, std::string_view format_name, const std::vector<std::string>& columns, const RowFilter& filter, Limits limits,
+                            const std::stop_token& stop, const std::function<bool(const std::string&)>& may_open) {
   if (uri.starts_with("azure://")) uri.replace(0, 8, "abfss://");  // Arrow knows Azure as abfs:// and abfss://
   const std::string scheme = SchemeOf(uri);
+  const bool remote = scheme == "s3" || scheme == "abfs" || scheme == "abfss" || scheme == "gs" || scheme == "gcs";
   LoadFilesystemFor(scheme);
+  // The bytes of a file count against the memory limit, as what is decoded from them does. A call that is cancelled
+  // starts no more reads.
+  arrow::StopSource reads;
+  const std::stop_callback on_stop(stop, [&reads] { reads.RequestStop(); });
+  const arrow::io::IOContext io(BudgetPool::Instance(), reads.token());
   std::string path;
-  auto opened = arrow::fs::FileSystemFromUriOrPath(uri, &path);
+  auto opened = arrow::fs::FileSystemFromUriOrPath(uri, io, &path);
   if (!opened.ok()) {
     std::string hint;
-    if (scheme == "s3" || scheme == "abfs" || scheme == "abfss" || scheme == "gs" || scheme == "gcs") {
+    if (remote) {
       hint = std::format(" (reading {}:// needs Arrow's module for it, such as libarrow_{}.so." ARROW_SO_VERSION ")", scheme,
                          scheme == "s3" ? "s3" : scheme.starts_with("abfs") ? "azure" : "gcs");
     }
     return Status::Invalid(opened.status().message(), hint);
   }
-  const std::shared_ptr<arrow::fs::FileSystem> filesystem = *opened;
+  // Given a path and not a URI, Arrow (27.0.0) opens the filesystem without the context.
+  const std::shared_ptr<arrow::fs::FileSystem> filesystem = uri.starts_with('/') ? std::make_shared<arrow::fs::LocalFileSystem>(io) : *opened;
 
   std::string kind(format_name);
   if (kind.empty()) {
@@ -928,7 +1574,7 @@ Result<Fetched> ScanStorage(std::string uri, std::string_view format_name, const
   }
   std::shared_ptr<arrow::dataset::FileFormat> format;
   if (kind == "ipc") {
-    format = std::make_shared<arrow::dataset::IpcFileFormat>();
+    format = std::make_shared<CheckedIpcFormat>();
   } else if (kind == "csv") {
     format = std::make_shared<arrow::dataset::CsvFileFormat>();
   } else if (kind == "parquet") {
@@ -954,33 +1600,64 @@ Result<Fetched> ScanStorage(std::string uri, std::string_view format_name, const
     arrow::fs::FileSelector selector;
     selector.base_dir = path;
     selector.recursive = true;
+    if (may_open != nullptr && !remote) {
+      ARROW_ASSIGN_OR_RAISE(const auto entries, filesystem->GetFileInfo(selector));
+      for (const auto& entry : entries) {
+        if (!may_open(entry.path())) {
+          return Status::Invalid("This server only opens the sources it was started with, and there is a link in this directory that leads out of them: ", entry.base_name());
+        }
+      }
+    }
     arrow::dataset::FileSystemFactoryOptions options;
-    options.partitioning = arrow::dataset::HivePartitioning::MakeFactory();
+    arrow::dataset::HivePartitioningFactoryOptions hive;
+    hive.null_fallback = "__HIVE_DEFAULT_PARTITION__";  // what the directory of a null is called
+    options.partitioning = arrow::dataset::HivePartitioning::MakeFactory(hive);
     options.partition_base_dir = path;
     ARROW_ASSIGN_OR_RAISE(factory, arrow::dataset::FileSystemDatasetFactory::Make(filesystem, selector, format, options));
   }
-  ARROW_ASSIGN_OR_RAISE(const auto dataset, factory->Finish());
-  for (const auto& name : columns) {
-    if (dataset->schema()->GetFieldIndex(name) >= 0) continue;
-    std::string known;
-    for (int i = 0; i < std::min(dataset->schema()->num_fields(), 200); ++i) known += (i == 0 ? "" : ", ") + dataset->schema()->field(i)->name();
-    return Status::Invalid("There is no single column named '", name, "' there. The columns are: ", known);
+  ARROW_ASSIGN_OR_RAISE(auto schema, factory->Inspect());
+  if (!filter.empty()) {
+    for (int i = 0; i < schema->num_fields(); ++i) {
+      const auto field = schema->field(i);
+      if (!Selectable(*field->type())) ARROW_ASSIGN_OR_RAISE(schema, schema->SetField(i, field->WithType(mcp::adbc::NormalizedType(field->type()))));
+    }
   }
+  for (const auto& name : columns) ARROW_RETURN_NOT_OK(CheckColumn(*schema, name));
+  ARROW_ASSIGN_OR_RAISE(const auto wanted, RowsWanted(filter, *schema));
+  ARROW_ASSIGN_OR_RAISE(const auto dataset, factory->Finish(schema));
   ARROW_ASSIGN_OR_RAISE(const auto builder, dataset->NewScan());
   ARROW_RETURN_NOT_OK(builder->Pool(BudgetPool::Instance()));
   ARROW_RETURN_NOT_OK(builder->UseThreads(true));
-  ARROW_RETURN_NOT_OK(builder->BatchSize(65536));
+  ARROW_RETURN_NOT_OK(builder->BatchSize(kBatchRows));
   if (!columns.empty()) ARROW_RETURN_NOT_OK(builder->Project(columns));
+  ARROW_RETURN_NOT_OK(builder->Filter(wanted));
+  if (remote && info.type() == arrow::fs::FileType::Directory) {
+    const size_t read = columns.empty() ? schema->fields().size() : columns.size() + filter.size();
+    ARROW_ASSIGN_OR_RAISE(const auto options, builder->GetScanOptions());
+    ARROW_ASSIGN_OR_RAISE(const int32_t at_once, FilesAtOnce(*dataset, options, read, limits));
+    ARROW_RETURN_NOT_OK(builder->FragmentReadahead(at_once));
+  }
   ARROW_ASSIGN_OR_RAISE(const auto scanner, builder->Finish());
   ARROW_ASSIGN_OR_RAISE(const auto reader, scanner->ToRecordBatchReader());
 
+  const auto portable = Portable(*reader->schema());
   Collector collector(limits, BudgetPool::Instance());
   while (true) {
-    ARROW_ASSIGN_OR_RAISE(auto batch, reader->Next());
-    if (!batch || !collector.Add(std::move(batch))) break;
+    auto next = reader->Next();
+    if (stop.stop_requested()) return Status::Cancelled("The call was cancelled");
+    if (next.status().IsNotImplemented() && !filter.empty()) {
+      return Status::Invalid("'filter' does not work on these files, perhaps because a column does not have the same type in all of them (", next.status().message(),
+                             "). Read them without it.");
+    }
+    ARROW_ASSIGN_OR_RAISE(auto batch, std::move(next));
+    if (!batch) break;
+    ARROW_ASSIGN_OR_RAISE(auto accepted, Accept(batch, portable));
+    if (!collector.Add(std::move(accepted))) break;
   }
-  ARROW_RETURN_NOT_OK(reader->Close());
-  return collector.Finish(reader->schema());
+  // No Close() here: this reader closes by reading everything that is left.
+  Fetched fetched = collector.Finish(portable);
+  fetched.pooled = true;
+  return fetched;
 }
 
 // ============================================================================================ MCP
@@ -998,6 +1675,8 @@ struct Offer {
 /// One JSON-RPC request being answered.
 struct Call {
   std::string id;       // as JSON text
+  std::stop_token stop = {};  // the client does not want the answer any more
+  std::shared_ptr<const Handle> named = {};  // the handle that a tool call names, if it was there when the call arrived
   bool modern = false;  // 2026-07-28: every request carries its own protocol envelope
   Offer offer;
   /// Envelopes of handles that other servers issued, by handle id. They live as long as the message does.
@@ -1005,14 +1684,84 @@ struct Call {
   bool has_inputs = false;
 };
 
-/// A line from the client, parsed. The parser owns what `doc` points into.
+/// True for a number as JSON writes it that neither 64 bits nor a double can hold.
+bool IsLargeNumber(std::string_view token) {
+  const auto digits = [&token] {
+    const size_t count = std::min(token.find_first_not_of("0123456789"), token.size());
+    token.remove_prefix(count);
+    return count;
+  };
+  const std::string_view whole = token;
+  if (token.starts_with('-')) token.remove_prefix(1);
+  const bool zero = token.starts_with('0');
+  if (const size_t count = digits(); count == 0 || (zero && count > 1)) return false;  // not a number in JSON
+  const bool integer = token.empty();
+  if (token.starts_with('.')) {
+    token.remove_prefix(1);
+    if (digits() == 0) return false;
+  }
+  if (token.starts_with('e') || token.starts_with('E')) {
+    token.remove_prefix(1);
+    if (token.starts_with('+') || token.starts_with('-')) token.remove_prefix(1);
+    if (digits() == 0) return false;
+  }
+  if (!token.empty()) return false;
+  const auto fits = [&whole](auto number) { return std::from_chars(whole.data(), whole.data() + whole.size(), number).ec == std::errc(); };
+  return integer ? !fits(int64_t{0}) && !fits(uint64_t{0}) : !fits(double{0});
+}
+
+/// `json` with null in place of its large numbers.
+std::string WithoutLargeNumbers(std::string_view json) {
+  std::string out;
+  out.reserve(json.size());
+  for (size_t i = 0, end = 0; i < json.size(); i = end) {
+    end = i + 1;
+    bool large = false;
+    if (json[i] == '"') {
+      while (end < json.size() && json[end] != '"') end += json[end] == '\\' ? 2 : 1;
+      end = std::min(end + 1, json.size());
+    } else if (json[i] == '-' || (json[i] >= '0' && json[i] <= '9')) {
+      end = std::min(json.find_first_not_of("0123456789+-.eE", i), json.size());
+      large = IsLargeNumber(json.substr(i, end - i));
+    }
+    out.append(large ? std::string_view("null") : json.substr(i, end - i));
+  }
+  return out;
+}
+
+/// A line from the client, parsed, or one message of a batch. The parser owns what `doc` points into.
 struct Message {
-  explicit Message(std::string_view line) : text(line) { ok = parser.parse(text).get(doc) == simdjson::SUCCESS; }
+  explicit Message(std::string_view line) : text(line) {
+    const auto error = parser.parse(text).get(doc);
+    ok = error == simdjson::SUCCESS;
+    if (error == simdjson::NUMBER_ERROR) {
+      // JSON does not limit its numbers, and the parser does. The line may well be a request whose sender
+      // waits for an answer, so it is read without those numbers: enough to say what is wrong, and to whom.
+      text = simdjson::padded_string(WithoutLargeNumbers(line));
+      ok = large_numbers = parser.parse(text).get(doc) == simdjson::SUCCESS;
+    }
+  }
+  /// `part` of a batch, which stays in memory for as long as this does.
+  Message(std::shared_ptr<const Message> whole, dom::element part) : doc(part), ok(true), large_numbers(whole->large_numbers), batch(std::move(whole)) {}
+
   simdjson::padded_string text;
   dom::parser parser;
   dom::element doc;
   bool ok = false;
+  bool large_numbers = false;  // `doc` has null where the line had a number that cannot be read
+  std::shared_ptr<const Message> batch;  // the one this is a part of, if any
 };
+
+/// Whether some text in `value` has a NUL character. Drivers and file systems take texts that end at the first one.
+bool HasNul(dom::element value) {
+  std::string_view text;
+  dom::array list;
+  dom::object object;
+  if (value.get_string().get(text) == simdjson::SUCCESS) return text.find('\0') != std::string_view::npos;
+  if (value.get_array().get(list) == simdjson::SUCCESS) return std::any_of(list.begin(), list.end(), HasNul);
+  if (value.get_object().get(object) != simdjson::SUCCESS) return false;
+  return std::any_of(object.begin(), object.end(), [](const auto member) { return member.key.find('\0') != std::string_view::npos || HasNul(member.value); });
+}
 
 bool Has(simdjson::simdjson_result<dom::element> value, dom::element* out) {
   return value.get(*out) == simdjson::SUCCESS && !out->is_null();
@@ -1072,11 +1821,12 @@ constexpr std::string_view kTools = R"json([
   {
     "name": "query_database",
     "title": "Query a database",
-    "description": "Runs SQL through Arrow ADBC and keeps the whole result as an Arrow table behind a handle. The answer has the schema, the first rows and a handleId; pass the handleId to other tools instead of copying rows. 'uri' is profile://<name> for a connection profile saved on this machine, or a database URI: postgresql://, mssql://, mysql://, databricks://, duckdb:///path/to/file.db (duckdb:// alone is an in-memory database), sqlite:///path/to/file.db, flightsql://host:port.",
+    "description": "Runs SQL through Arrow ADBC and keeps the whole result as an Arrow table behind a handle. The answer has the schema, the first rows and a handleId; pass the handleId to other tools instead of copying rows. 'uri' is profile://<name> for a connection profile saved on this machine, or a database URI: postgresql://, mssql://, mysql://, databricks://, duckdb:///path/to/file.db (duckdb:// alone is a database in memory that lasts for this one call), sqlite:///path/to/file.db, flightsql://host:port.",
     "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true},
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
+      "additionalProperties": false,
       "required": ["uri", "sql"],
       "properties": {
         "uri": {"type": "string", "description": "profile://<name>, or a database URI"},
@@ -1084,7 +1834,7 @@ constexpr std::string_view kTools = R"json([
         "maxRows": {"type": "integer", "minimum": 1, "default": 1000000, "description": "Keep at most this many rows. The answer says when the result was cut."},
         "previewRows": {"type": "integer", "minimum": 0, "maximum": 50, "default": 5, "description": "How many rows to show in the answer"},
         "jsonldLayout": {"type": "string", "enum": ["framed_entities", "rdf_quads"], "default": "framed_entities", "description": "How the result reads as JSON-LD. framed_entities: every row is a node and every column a property. rdf_quads: every row is a statement, in text columns named subject, predicate and object, with optional object_datatype, object_language and graph."},
-        "jsonldSubjectTemplate": {"type": "string", "description": "For framed_entities. An RFC 6570 template over column names, such as https://example.org/customer/{id}. It names each row for export_handle_jsonld."},
+        "jsonldSubjectTemplate": {"type": "string", "description": "For framed_entities. An RFC 6570 template over column names, such as https://example.org/customer/{id}. It names each row for export_handle_jsonld. What is not a letter, a digit or _ in a name is percent-encoded: {first%20name}."},
         "jsonldContext": {"type": ["object", "array"], "description": "For framed_entities. The JSON-LD @context for export_handle_jsonld, written out in full: a context that refers to another one by URL is refused. Without one, columns become properties under urn:mcp:arrow:column:"},
         "jsonldType": {"type": "string", "description": "For framed_entities. The JSON-LD @type of every row"}
       }
@@ -1093,16 +1843,18 @@ constexpr std::string_view kTools = R"json([
   {
     "name": "scan_object_storage",
     "title": "Read files from object storage",
-    "description": "Reads Parquet, Arrow IPC or CSV into an Arrow table behind a handle: one file, or every file under a prefix as one dataset, where key=value directories become columns. Works on Amazon S3 and compatible stores (s3://bucket/prefix), Azure Blob Storage and ADLS Gen2 (abfss://container@account.dfs.core.windows.net/path, or azure://), and local files (file:///path or /path). The answer has the schema, the first rows and a handleId.",
+    "description": "Reads Parquet, Arrow IPC or CSV into an Arrow table behind a handle: one file, or every file under a prefix as one dataset, where key=value directories become columns. Works on Amazon S3 and compatible stores (s3://bucket/prefix), Azure Blob Storage and ADLS Gen2 (abfss://container@account.dfs.core.windows.net/path, or azure://), and local files (file:///path or /path). Name the 'columns' you need, and in 'filter' the values you want: what cannot match is not read. The answer has the schema, the first rows and a handleId.",
     "annotations": {"readOnlyHint": true, "openWorldHint": true},
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
+      "additionalProperties": false,
       "required": ["uri"],
       "properties": {
         "uri": {"type": "string", "description": "A file or a prefix. Options go in the query, for example ?region=us-east-1"},
         "format": {"type": "string", "enum": ["parquet", "ipc", "csv"], "description": "Defaults to what the file name says, and to parquet for a prefix"},
         "columns": {"type": "array", "items": {"type": "string"}, "description": "Read only these columns"},
+        "filter": {"type": "object", "additionalProperties": {"type": ["string", "number", "boolean", "null", "array"], "items": {"type": ["string", "number", "boolean", "null"]}}, "description": "Keep only the rows where every column named here has the value given for it, or one of a list of values: {\"year\": 2024, \"region\": [\"eu\", \"us\"]}. null stands for a missing value. Dates, times and decimals are text, as an answer shows them: \"2024-01-31\". key=value directories and parts of Parquet files that cannot have such a row are not read."},
         "maxRows": {"type": "integer", "minimum": 1, "default": 5000000, "description": "Keep at most this many rows. The answer says when the result was cut."},
         "previewRows": {"type": "integer", "minimum": 0, "maximum": 50, "default": 5, "description": "How many rows to show in the answer"}
       }
@@ -1116,6 +1868,7 @@ constexpr std::string_view kTools = R"json([
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
+      "additionalProperties": false,
       "required": ["handleId", "uri", "table"],
       "properties": {
         "handleId": {"type": "string", "description": "The handleId of the table to write"},
@@ -1123,7 +1876,7 @@ constexpr std::string_view kTools = R"json([
         "table": {"type": "string", "description": "The table to write to"},
         "schema": {"type": "string", "description": "The database schema of the table, when it is not the default one"},
         "catalog": {"type": "string", "description": "The catalog of the table, when it is not the default one"},
-        "mode": {"type": "string", "enum": ["create", "append", "replace", "create_append"], "default": "create", "description": "create fails if the table exists. append needs it to exist. replace drops it first. create_append makes it when it is missing."},
+        "mode": {"type": "string", "enum": ["create", "append", "replace", "create_append"], "default": "create", "description": "create fails if the table exists. append adds to a table that is there: columns are matched by name, and a value that the table cannot hold is refused. replace puts a new table in its place. create_append appends, and makes the table when it is missing."},
         "columns": {"type": "array", "items": {"type": "string"}, "description": "Write only these columns, in this order"},
         "rename": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Column names in the handle, and what to call them in the table"},
         "maxRows": {"type": "integer", "minimum": 1, "description": "Write at most this many rows"},
@@ -1140,6 +1893,7 @@ constexpr std::string_view kTools = R"json([
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
+      "additionalProperties": false,
       "required": ["handleId"],
       "properties": {
         "handleId": {"type": "string", "description": "A handleId from an earlier answer"},
@@ -1155,6 +1909,25 @@ constexpr std::string_view kInstructions =
     "and pass handleId values between tools instead of copying rows: ingest_arrow_handle writes a handle into a "
     "database table, and export_handle_jsonld returns its first rows as JSON-LD.";
 
+/// The names of the arguments each tool takes, by the tool's name.
+using ArgumentNames = std::map<std::string, std::vector<std::string>, std::less<>>;
+
+/// Reads them from the tools' own schemas, so that what a tool accepts is what it says it accepts.
+ArgumentNames ArgumentsOf(std::string_view tools) {
+  ArgumentNames names;
+  dom::parser parser;
+  dom::array list;
+  if (parser.parse(tools.data(), tools.size()).get_array().get(list) != simdjson::SUCCESS) return names;
+  for (const dom::element tool : list) {
+    std::string_view name;
+    dom::object arguments;
+    if (tool.at_key("name").get_string().get(name) != simdjson::SUCCESS) continue;
+    if (tool.at_key("inputSchema").at_key("properties").get_object().get(arguments) != simdjson::SUCCESS) continue;
+    for (const auto& [argument, schema] : arguments) names[std::string(name)].emplace_back(argument);
+  }
+  return names;
+}
+
 class Server {
  public:
   Server(Config config, std::shared_ptr<HandleStore> store, std::shared_ptr<const TicketSigner> signer, std::string tcp_location,
@@ -1166,7 +1939,8 @@ class Server {
         uds_location_(std::move(uds_location)),
         claim_path_(std::move(claim_path)),
         host_id_(HostId()),
-        tools_(Minified(kTools)) {}
+        tools_(Minified(kTools)),
+        arguments_(ArgumentsOf(tools_)) {}
 
   /// Whether answering this message can take long. Those run on a worker; the rest are answered in turn.
   static bool IsToolCall(const Message& message) {
@@ -1174,10 +1948,41 @@ class Server {
     return message.ok && message.doc.is_object() && message.doc.at_key("method").get_string().get(method) == simdjson::SUCCESS && method == "tools/call";
   }
 
+  /// The id of the request that a message wants stopped, as JSON text. Empty for every other message.
+  static std::string Cancels(const Message& message) {
+    std::string_view method;
+    dom::element id;
+    if (!message.ok || !message.doc.is_object() || message.doc.at_key("method").get_string().get(method) != simdjson::SUCCESS || method != "notifications/cancelled" ||
+        message.doc.at_key("params").at_key("requestId").get(id) != simdjson::SUCCESS) {
+      return {};
+    }
+    return simdjson::minify(id);
+  }
+
+  /// The id of a request as JSON text, or an empty text.
+  static std::string IdOf(const Message& message) {
+    dom::element id;
+    return message.ok && message.doc.is_object() && message.doc.at_key("id").get(id) == simdjson::SUCCESS ? simdjson::minify(id) : std::string();
+  }
+
+  /// The handle that a tool call names, if this server has it. Taken when the call arrives and kept for as long as it
+  /// lasts: it may wait for its turn until the lease has ended, and a release that was sent after it is answered before.
+  std::shared_ptr<const Handle> Named(const Message& message) const {
+    std::string_view id;
+    if (!message.ok || message.doc.at_key("params").at_key("arguments").at_key("handleId").get_string().get(id) != simdjson::SUCCESS) return nullptr;
+    return store_->Find(id);
+  }
+
+  /// Whether this is a batch that the client may send, and the messages in it. Dispatch answers those one by one, and
+  /// refuses every other array.
+  bool IsBatch(const Message& message, dom::array* parts) const {
+    return batches_ && message.ok && message.doc.get_array().get(*parts) == simdjson::SUCCESS && parts->size() > 0;
+  }
+
   /// The response to one message, as one line of JSON. Empty when the message needs no answer.
-  std::string Dispatch(const Message& message) {
+  std::string Dispatch(const Message& message, std::stop_token stop = {}, std::shared_ptr<const Handle> named = nullptr) {
     if (!message.ok) return Error("null", kParseError, "Parse error");
-    if (message.doc.is_array()) return Error("null", kInvalidRequest, "JSON-RPC batches are not part of MCP: send one message per line");
+    if (message.doc.is_array() && !batches_) return Error("null", kInvalidRequest, "JSON-RPC batches are not part of MCP: send one message per line");
     if (!message.doc.is_object()) return Error("null", kInvalidRequest, "Expected a JSON-RPC object");
 
     dom::element id;
@@ -1190,11 +1995,16 @@ class Server {
       // This server sends no requests, so a response answers nothing, and needs no answer.
       return response ? std::string() : Error(usable_id ? simdjson::minify(id) : "null", kInvalidRequest, "The message has no method");
     }
-    if (!has_id) return {};  // a notification: nothing this server keeps needs to hear about any of them
+    if (!has_id) return {};  // a notification: the one that matters here, Cancels, was seen to before
     if (!usable_id) return Error("null", kInvalidRequest, "A request id must be a string or an integer");
+    if (message.large_numbers) {
+      return Error(simdjson::minify(id), kInvalidParams, "The message has a number that cannot be read here: an integer beyond 64 bits, or one too large for a double");
+    }
 
     Call call;
     call.id = simdjson::minify(id);
+    call.stop = std::move(stop);
+    call.named = std::move(named);
     dom::element params, meta;
     const bool has_params = Has(message.doc.at_key("params"), &params) && params.is_object();
     const bool has_meta = has_params && Has(params.at_key("_meta"), &meta) && meta.is_object();
@@ -1237,6 +2047,7 @@ class Server {
     }
 
     if (method == "server/discover") return Discover(call);
+    if (method == "initialize" && message.batch) return Error(call.id, kInvalidRequest, "initialize cannot be part of a batch");
     if (method == "initialize") return Initialize(call, has_params ? &params : nullptr);
     if (method == "ping") return End(Begin(call), call);
     if (method == "tools/list") return ToolsList(call);
@@ -1329,6 +2140,9 @@ class Server {
     w.WriteRaw(",\"arrowVersion\":\"" ARROW_VERSION_STRING "\"}}}");
   }
 
+  /// Where a Flight client goes that was only given a handle: the address of --flight-uri, on TCP or on a Unix socket.
+  [[nodiscard]] const std::string& FlightLocation() const { return tcp_location_.empty() ? uds_location_ : tcp_location_; }
+
   /// What this server can offer, best first.
   [[nodiscard]] std::vector<std::string_view> Transports() const {
     std::vector<std::string_view> kinds;
@@ -1359,6 +2173,7 @@ class Server {
         std::find(kHandshakeVersions.begin(), kHandshakeVersions.end(), requested) != kHandshakeVersions.end()) {
       version = requested;  // otherwise the client is told the newest handshake version, and decides
     }
+    batches_ = version == kBatchVersion;
     if (params != nullptr) {
       Offer offer = OfferIn(params->at_key("capabilities").at_key("extensions").at_key(kExt));
       const std::lock_guard lock(mutex_);
@@ -1432,14 +2247,16 @@ class Server {
     std::string_view name;
     if (params.at_key("name").get_string().get(name) != simdjson::SUCCESS) return Error(call.id, kInvalidParams, "tools/call needs the name of a tool");
     dom::element args;
+    dom::object given;
     const bool has_args = Has(params.at_key("arguments"), &args);
-    if (has_args && !args.is_object()) return Error(call.id, kInvalidParams, "arguments must be an object");
-    if (name != "query_database" && name != "scan_object_storage" && name != "export_handle_jsonld" && name != "ingest_arrow_handle") {
-      return Error(call.id, kInvalidParams, std::format("Unknown tool: {}", name));
-    }
+    if (has_args && args.get_object().get(given) != simdjson::SUCCESS) return Error(call.id, kInvalidParams, "arguments must be an object");
+    const auto tool = arguments_.find(name);
+    if (tool == arguments_.end()) return Error(call.id, kInvalidParams, std::format("Unknown tool: {}", name));
     if (!has_args) return ToolError(call, "This tool needs arguments");
+    if (HasNul(args)) return ToolError(call, "The arguments have a NUL character in a text. No name and no statement can have one");
     // Nothing a tool does may take the server down: a C++ exception here becomes an answer.
     try {
+      if (const auto wrong = UnknownArgument(tool->first, tool->second, given)) return ToolError(call, *wrong);
       if (name == "query_database") return QueryDatabase(call, args);
       if (name == "scan_object_storage") return ScanObjectStorage(call, args);
       if (name == "ingest_arrow_handle") return IngestHandle(call, args);
@@ -1447,6 +2264,18 @@ class Server {
     } catch (const std::exception& error) {
       return ToolError(call, std::format("The tool failed: {}", error.what()));
     }
+  }
+
+  /// Looks for an argument the tool does not have. It was meant to do something, and if nothing were said, the caller
+  /// would believe that it did. Returns what is wrong, or nothing.
+  static std::optional<std::string> UnknownArgument(std::string_view tool, const std::vector<std::string>& known, dom::object given) {
+    for (const auto& [name, value] : given) {
+      if (std::find(known.begin(), known.end(), name) != known.end()) continue;
+      std::string names;
+      for (const auto& each : known) names += (names.empty() ? "" : ", ") + each;
+      return std::format("{} has no argument '{}'. Its arguments are: {}", tool, name, names);
+    }
+    return std::nullopt;
   }
 
   /// Checks the sizes every table tool takes. Returns what is wrong, or nothing.
@@ -1460,18 +2289,61 @@ class Server {
 
   /// Whether tools may open this source at all.
   [[nodiscard]] Status CheckSource(std::string_view uri) const {
-    if (config_.allow.empty()) return Status::OK();
+    if (config_.allow.empty() || std::find(config_.allow.begin(), config_.allow.end(), uri) != config_.allow.end()) return Status::OK();
     // An allowed prefix must not be left through "..", in either spelling.
     const std::string lower = Lower(uri);
     if (lower.find("..") != std::string::npos || lower.find("%2e") != std::string::npos || lower.find("%2f") != std::string::npos ||
         lower.find("%5c") != std::string::npos || lower.find('\\') != std::string::npos) {
       return Status::Invalid("This server only opens the sources it was started with, and this one is not written plainly enough to check");
     }
-    for (const auto& allowed : config_.allow) {
-      const bool prefix = allowed.ends_with('/') || allowed.ends_with(':');
-      if (uri == allowed || (prefix && uri.starts_with(allowed))) return Status::OK();
+    Status refused = Status::Invalid("This server was started with a list of sources it may open, and this is not one of them");
+    for (const std::string_view allowed : config_.allow) {
+      const bool scheme = allowed.ends_with("://") || allowed.find(':') == allowed.size() - 1;  // everything of one kind
+      if ((!scheme && !allowed.ends_with('/')) || !uri.starts_with(allowed)) continue;
+      if (scheme) return Status::OK();
+      // Nor through a parameter that names another server, as "host" and "endpoint_override" do.
+      const auto parameters = ParametersOf(uri);
+      const auto leaves = std::find_if(parameters.begin(), parameters.end(), [](const auto& parameter) { return !StaysInSource(parameter.first); });
+      if (leaves != parameters.end()) {
+        refused = Status::Invalid("This server only opens the sources it was started with, and '", leaves->first, "' in the URI could lead to another one");
+        continue;
+      }
+      // Nor through a link.
+      const auto path = LocalPath(uri), root = LocalPath(allowed);
+      if (!path || !root || Inside(*root, *path)) return Status::OK();
+      refused = Status::Invalid("This server only opens the sources it was started with, and a link on this path leads out of them");
     }
-    return Status::Invalid("This server was started with a list of sources it may open, and this is not one of them");
+    return refused;
+  }
+
+  /// Whether a file is in one of the local directories that tools may read.
+  [[nodiscard]] bool Listed(const std::string& path) const {
+    return std::any_of(config_.allow.begin(), config_.allow.end(), [&](const std::string& allowed) {
+      const std::string scheme = SchemeOf(allowed);
+      return allowed.ends_with('/') && (scheme.empty() || scheme == "file") && Inside(*LocalPath(allowed), path);
+    });
+  }
+
+  /// The database that `uri` names, as this server may open it.
+  Result<mcp::adbc::Target> TargetFor(std::string_view uri) const {
+    ARROW_RETURN_NOT_OK(CheckSource(uri));
+    ARROW_ASSIGN_OR_RAISE(auto target, mcp::adbc::ResolveTarget(uri));
+    // SQL in DuckDB reads and writes other files, and loads extensions from the network. Where there is a list
+    // of sources, what is not on it is not for a statement to open.
+    if (!config_.allow.empty() && SchemeOf(uri) == "duckdb") target.options.emplace_back("enable_external_access", "false");
+    return target;
+  }
+
+  /// The same for SQLite, which has no setting for it. ATTACH and VACUUM INTO are the statements that open a file.
+  [[nodiscard]] Status CheckSql(std::string_view uri, std::string_view sql) const {
+    if (config_.allow.empty() || SchemeOf(uri) != "sqlite") return Status::OK();
+    mcp::adbc::SqlWords words(sql, {.brackets = true});
+    std::string word = words.Next();
+    while (word == ";") word = words.Next();
+    const bool vacuum = word == "vacuum";
+    if (word != "attach" && !vacuum) return Status::OK();
+    while (vacuum && !word.empty() && word != "into") word = words.Next();
+    return word.empty() ? Status::OK() : Status::Invalid("This server only opens the sources it was started with, and this statement opens another file");
   }
 
   std::string QueryDatabase(const Call& call, dom::element args) {
@@ -1480,7 +2352,7 @@ class Server {
     int64_t max_rows = 1'000'000, preview_rows = 5;
     if (const auto wrong = ReadSizes(args, &max_rows, &preview_rows)) return ToolError(call, *wrong);
 
-    // Optional: how the rows read as JSON-LD. Checked before the query runs.
+    // Optional: how the rows read as JSON-LD. What can be checked without the result is checked before the query runs.
     std::string_view subject, type, layout;
     const Arg has_subject = StringArg(args, "jsonldSubjectTemplate", &subject), has_type = StringArg(args, "jsonldType", &type);
     const Arg has_layout = StringArg(args, "jsonldLayout", &layout);
@@ -1499,43 +2371,63 @@ class Server {
       auto verified = VerifyContext(simdjson::minify(given), std::nullopt, ContextPolicy{true, config_.contexts});
       if (!verified.ok()) return ToolError(call, verified.status().message());
       context = std::move(*verified);
+      if (context->json.size() >= kExportBytes) {
+        return ToolError(call, std::format("jsonldContext takes {}, and an export may be no longer than {} with its rows", HumanBytes(static_cast<int64_t>(context->json.size())),
+                                           HumanBytes(kExportBytes)));
+      }
     }
+    if (has_type == Arg::kGiven && LooksLikeKeyword(type)) return ToolError(call, std::format("'{}' is a JSON-LD keyword, not a type", type));
 
-    if (const Status allowed = CheckSource(uri); !allowed.ok()) return ToolError(call, allowed.message());
-    auto fetched = ExecuteSql(uri, std::string(sql), {max_rows, config_.max_result_bytes});
+    const auto target = TargetFor(uri);
+    if (!target.ok()) return ToolError(call, target.status().message());
+    if (const Status allowed = CheckSql(uri, sql); !allowed.ok()) return ToolError(call, allowed.message());
+    auto fetched = ExecuteSql(*target, std::string(sql), {max_rows, config_.max_result_bytes}, call.stop);
     if (!fetched.ok()) return ToolError(call, Redact(fetched.status().message(), uri));
 
+    std::string remark = fetched->remark;
     if (subject_template || context || has_type == Arg::kGiven || has_layout == Arg::kGiven) {
-      // The description goes into the schema's metadata, where it travels with the table on every transport.
-      auto metadata = fetched->schema->metadata() ? fetched->schema->metadata()->Copy() : std::make_shared<arrow::KeyValueMetadata>();
-      const auto set = [&](std::string_view key, std::string value) {
-        if (const int at = metadata->FindKey(std::string(key)); at >= 0) (void)metadata->Delete(at);
-        metadata->Append(std::string(key), std::move(value));
-      };
-      set(kMetaLayout, std::string(has_layout == Arg::kGiven ? layout : kLayoutFramedEntities));
-      if (has_layout == Arg::kGiven && layout == kLayoutRdfQuads) {
-        std::vector<RdfQuadView> none;  // with no rows, this checks that the columns are there and are text
-        const auto empty = arrow::RecordBatch::MakeEmpty(fetched->schema);
-        if (!empty.ok()) return ToolError(call, empty.status().message());
-        if (const Status shaped = DecodeRdfQuads(**empty, &none); !shaped.ok()) return ToolError(call, shaped.message());
-      }
-      if (subject_template) {
-        for (const auto& name : subject_template->variables()) {
-          if (fetched->schema->GetFieldIndex(name) < 0) {
-            return ToolError(call, std::format("jsonldSubjectTemplate uses '{}', and the result has no single column of that name", name));
-          }
+      // The statement has run, and may have changed the database: a description that does not fit its result is
+      // no reason to call it failed. The table is then held without one, and the answer says why.
+      const bool quads = has_layout == Arg::kGiven && layout == kLayoutRdfQuads;
+      if (const Status fits = Describes(*fetched->schema, quads, subject_template); !fits.ok()) {
+        remark += std::format(" It is held without the JSON-LD description, which does not fit it: {}.", fits.message());
+      } else {
+        // The description goes into the schema's metadata, where it travels with the table on every transport.
+        auto metadata = fetched->schema->metadata() ? fetched->schema->metadata()->Copy() : std::make_shared<arrow::KeyValueMetadata>();
+        const auto set = [&](std::string_view key, std::string value) {
+          if (const int at = metadata->FindKey(std::string(key)); at >= 0) (void)metadata->Delete(at);
+          metadata->Append(std::string(key), std::move(value));
+        };
+        set(kMetaLayout, std::string(quads ? kLayoutRdfQuads : kLayoutFramedEntities));
+        if (subject_template) set(kMetaSubjectTemplate, std::string(subject));
+        if (context) {
+          set(kMetaContext, context->json);
+          set(kMetaContextSha256, context->sha256);  // whoever reads the table later can tell that it was not swapped
         }
-        set(kMetaSubjectTemplate, std::string(subject));
+        if (has_type == Arg::kGiven) set(kMetaType, std::string(type));
+        fetched->schema = fetched->schema->WithMetadata(metadata);
+        for (auto& batch : fetched->batches) batch = batch->ReplaceSchemaMetadata(metadata);
       }
-      if (context) {
-        set(kMetaContext, context->json);
-        set(kMetaContextSha256, context->sha256);  // whoever reads the table later can tell that it was not swapped
-      }
-      if (has_type == Arg::kGiven) set(kMetaType, std::string(type));
-      fetched->schema = fetched->schema->WithMetadata(metadata);
-      for (auto& batch : fetched->batches) batch = batch->ReplaceSchemaMetadata(metadata);
     }
-    return Answer(call, uri, std::move(*fetched), preview_rows, max_rows);
+    return Answer(call, uri, std::move(*fetched), preview_rows, max_rows, remark);
+  }
+
+  /// Whether a table with this schema can be read the way the caller of query_database says.
+  static Status Describes(const arrow::Schema& schema, bool quads, const std::optional<Rfc6570Template>& subject) {
+    if (quads) {
+      std::vector<RdfQuadView> none;  // with no rows, this checks that the columns are there and are text
+      ARROW_ASSIGN_OR_RAISE(const auto empty, arrow::RecordBatch::MakeEmpty(arrow::schema(schema.fields())));
+      ARROW_RETURN_NOT_OK(DecodeRdfQuads(*empty, &none));
+    }
+    if (!subject) return Status::OK();
+    for (const auto& name : subject->variables()) {
+      const int column = schema.GetFieldIndex(name);
+      if (column < 0) return Status::Invalid("jsonldSubjectTemplate uses '", name, "', and the result has no single column of that name");
+      if (!mcp::jsonld_arrow::detail::HasIriText(*schema.field(column)->type())) {
+        return Status::Invalid("jsonldSubjectTemplate uses '", name, "', and a value of type ", schema.field(column)->type()->ToString(), " has no text for an IRI");
+      }
+    }
+    return Status::OK();
   }
 
   std::string ScanObjectStorage(const Call& call, dom::element args) {
@@ -1555,8 +2447,22 @@ class Server {
         columns.emplace_back(column);
       }
     }
+    RowFilter filter;
+    if (Has(args.at_key("filter"), &given)) {
+      constexpr std::string_view kShape = "'filter' must be an object of column name to a value or a list of values";
+      dom::object by_column;
+      if (given.get_object().get(by_column) != simdjson::SUCCESS) return ToolError(call, kShape);
+      for (const auto& [column, value] : by_column) {
+        std::vector<dom::element> values = {value};
+        if (dom::array list; value.get_array().get(list) == simdjson::SUCCESS) values.assign(list.begin(), list.end());
+        if (std::any_of(values.begin(), values.end(), [](dom::element item) { return item.is_array() || item.is_object(); })) return ToolError(call, kShape);
+        filter.emplace_back(column, std::move(values));
+      }
+    }
     if (const Status allowed = CheckSource(uri); !allowed.ok()) return ToolError(call, allowed.message());
-    auto fetched = ScanStorage(std::string(uri), format, columns, {max_rows, config_.max_result_bytes});
+    std::function<bool(const std::string&)> may_open;
+    if (const auto root = LocalPath(uri); root && !config_.allow.empty()) may_open = [this, root](const std::string& path) { return Inside(*root, path) || Listed(path); };
+    auto fetched = ScanStorage(std::string(uri), format, columns, filter, {max_rows, config_.max_result_bytes}, call.stop, may_open);
     if (!fetched.ok()) return ToolError(call, Redact(fetched.status().message(), uri));
     return Answer(call, uri, std::move(*fetched), preview_rows, max_rows);
   }
@@ -1574,26 +2480,26 @@ class Server {
   /// (params._meta["io.github.josaum/arrow-inputs"][handleId]). The rows then never pass through the host.
   Result<Source> OpenSource(const Call& call, std::string_view id) const {
     if (!LooksLikeHandle(id)) return Status::Invalid("That is not an Arrow handle: ", id);
-    if (auto handle = store_->Find(id)) {
+    if (auto handle = call.named != nullptr && call.named->id == id ? call.named : store_->Find(id)) {
       ARROW_ASSIGN_OR_RAISE(auto reader, arrow::RecordBatchReader::Make(handle->batches, handle->schema));
       return Source{std::move(reader), std::move(handle)};
     }
     dom::element envelope;
     if (!call.has_inputs || call.inputs.at_key(id).get(envelope) != simdjson::SUCCESS || !envelope.is_object()) {
-      return Status::KeyError("Unknown or expired Arrow handle: ", id, ". Run the query again to get a new one.");
+      return Status::KeyError("Unknown or expired Arrow handle: ", id, ". Run the query again to get a new one. If another server issued it, this client has to pass its envelope along with the call, and did not.");
     }
     // The envelope has to be this handle's own: what is recorded as used must be what was read.
     std::string_view described;
     if (envelope.at_key("handleId").get_string().get(described) != simdjson::SUCCESS || described != id) {
       return Status::KeyError("Unknown or expired Arrow handle: ", id, ". The descriptor passed along with this call is for another handle.");
     }
-    auto reader = OpenEnvelope(envelope);
+    auto reader = OpenEnvelope(envelope, {std::chrono::seconds(config_.input_timeout_seconds), call.stop});
     if (!reader.ok()) return Status::IOError("Could not fetch Arrow handle ", id, " from the server that holds it: ", reader.status().message());
     return Source{std::move(*reader), nullptr};
   }
 
   /// Opens what an envelope from another server describes: sealed shared memory, or Flight tickets.
-  Result<std::shared_ptr<arrow::RecordBatchReader>> OpenEnvelope(dom::element envelope) const {
+  Result<std::shared_ptr<arrow::RecordBatchReader>> OpenEnvelope(dom::element envelope, const mcp::adbc::Patience& patience) const {
     std::string_view version, kind;
     dom::element transport;
     if (envelope.at_key("version").get_string().get(version) != simdjson::SUCCESS || version.substr(0, version.find('.')) != "1") {
@@ -1641,9 +2547,9 @@ class Server {
         if (!decoded.ok()) return Status::Invalid("its Flight ticket is not base64");
         parts.emplace_back(std::move(uris), std::move(*decoded));
       }
-      ARROW_ASSIGN_OR_RAISE(auto first, mcp::adbc::OpenFlightReader(parts[0].first, parts[0].second, config_.flight_hosts));
+      ARROW_ASSIGN_OR_RAISE(auto first, mcp::adbc::OpenFlightReader(parts[0].first, parts[0].second, config_.flight_hosts, BudgetPool::Instance(), patience));
       if (parts.size() == 1) return first;
-      return std::make_shared<FlightParts>(std::move(first), std::move(parts), config_.flight_hosts);
+      return std::make_shared<FlightParts>(std::move(first), std::move(parts), config_.flight_hosts, patience);
     }
     return Status::Invalid("this server reads shm-memfd and flight, not '", kind, "'");
   }
@@ -1651,14 +2557,15 @@ class Server {
   /// Several Flight tickets as one stream.
   class FlightParts final : public arrow::RecordBatchReader {
    public:
-    FlightParts(std::shared_ptr<arrow::RecordBatchReader> first, std::vector<std::pair<std::vector<std::string>, std::string>> parts, std::vector<std::string> hosts)
-        : schema_(first->schema()), current_(std::move(first)), parts_(std::move(parts)), hosts_(std::move(hosts)) {}
+    FlightParts(std::shared_ptr<arrow::RecordBatchReader> first, std::vector<std::pair<std::vector<std::string>, std::string>> parts, std::vector<std::string> hosts,
+                mcp::adbc::Patience patience)
+        : schema_(first->schema()), current_(std::move(first)), parts_(std::move(parts)), hosts_(std::move(hosts)), patience_(std::move(patience)) {}
     std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
     Status ReadNext(std::shared_ptr<arrow::RecordBatch>* out) override {
       while (true) {
         ARROW_RETURN_NOT_OK(current_->ReadNext(out));
         if (*out || ++at_ >= parts_.size()) return Status::OK();
-        ARROW_ASSIGN_OR_RAISE(current_, mcp::adbc::OpenFlightReader(parts_[at_].first, parts_[at_].second, hosts_));
+        ARROW_ASSIGN_OR_RAISE(current_, mcp::adbc::OpenFlightReader(parts_[at_].first, parts_[at_].second, hosts_, BudgetPool::Instance(), patience_));
         if (!current_->schema()->Equals(*schema_, false)) return Status::Invalid("The parts of the table do not have the same columns");
       }
     }
@@ -1668,6 +2575,7 @@ class Server {
     std::shared_ptr<arrow::RecordBatchReader> current_;
     std::vector<std::pair<std::vector<std::string>, std::string>> parts_;
     std::vector<std::string> hosts_;
+    mcp::adbc::Patience patience_;
     size_t at_ = 0;
   };
 
@@ -1683,11 +2591,12 @@ class Server {
     if (!source.ok()) return ToolError(call, source.status().message());
     BatchVector fetched;
     const BatchVector* batches = &fetched;
+    int64_t rows = 0;  // of the table, or as many of them as were read
     if (source->local) {
       batches = &source->local->batches;
-    } else {  // another server's table: read only the rows that will be written, and check them first
-      int64_t rows = 0;
-      while (rows < options.max_rows) {
+      rows = source->local->rows;
+    } else {  // another server's table: read no more than tells whether it goes on after the rows to write, and check it first
+      while (rows <= options.max_rows) {
         std::shared_ptr<arrow::RecordBatch> batch;
         if (const Status read = source->reader->ReadNext(&batch); !read.ok()) return ToolError(call, read.message());
         if (!batch) break;
@@ -1707,8 +2616,12 @@ class Server {
     if (report.cut_by_size) {
       note = std::format("This document has the first {} {} of the table: more did not fit in the {} an export may be. Read the rest by the handle.",
                          Grouped(report.rows), report.rows == 1 ? "row" : "rows", HumanBytes(kExportBytes));
-    } else if (source->local && report.rows < source->local->rows) {
-      note = std::format("This document has the first {} of the table's {} rows (maxRows).", Grouped(report.rows), Grouped(source->local->rows));
+    } else if (report.rows < rows) {
+      note = source->local ? std::format("This document has the first {} of the table's {} rows (maxRows).", Grouped(report.rows), Grouped(rows))
+                           : std::format("This document has the first {} {} of the table, and the table has more (maxRows).", Grouped(report.rows), report.rows == 1 ? "row" : "rows");
+    }
+    if (source->local && source->local->truncated) {
+      note += std::format("{}The table itself was cut when it was made: its source has more rows.", note.empty() ? "" : " ");
     }
     FastJsonWriter w = Begin(call, document->size() + 512);
     w.WriteRaw(",\"content\":[{\"type\":\"text\",\"text\":");
@@ -1738,13 +2651,14 @@ class Server {
       return ToolError(call, "'mode' is create, append, replace or create_append");
     }
     if (mcp::adbc::IngestModeOption(options.mode) == nullptr) return ToolError(call, "'mode' is create, append, replace or create_append");
+    // An empty name is a way to say that there is none.
     if (const Arg given = StringArg(args, "schema", &text); given == Arg::kGiven) {
-      options.db_schema = std::string(text);
+      if (!text.empty()) options.db_schema = std::string(text);
     } else if (given == Arg::kWrong) {
       return ToolError(call, "'schema' must be a string");
     }
     if (const Arg given = StringArg(args, "catalog", &text); given == Arg::kGiven) {
-      options.catalog = std::string(text);
+      if (!text.empty()) options.catalog = std::string(text);
     } else if (given == Arg::kWrong) {
       return ToolError(call, "'catalog' must be a string");
     }
@@ -1776,9 +2690,12 @@ class Server {
       return ToolError(call, "releaseSourceHandle must be true or false");
     }
 
-    if (const Status allowed = CheckSource(uri); !allowed.ok()) return ToolError(call, allowed.message());
-    const auto target = mcp::adbc::ResolveTarget(uri);
+    const auto target = TargetFor(uri);
     if (!target.ok()) return ToolError(call, target.status().message());
+    if (target->in_memory) {
+      return ToolError(call, std::format("'uri' names a database in memory, which is gone when this call ends, and the table with it. Name a file, as in {}:///path/to/file.db", SchemeOf(uri)));
+    }
+    options.stop = call.stop;
     auto source = OpenSource(call, id);
     if (!source.ok()) return ToolError(call, source.status().message());
 
@@ -1789,11 +2706,24 @@ class Server {
     const auto ended = Clock::now();
     const bool released = release && source->local && store_->Release({std::string(id)}) > 0;
 
-    std::string summary = std::format("Wrote {} {} from {} into table {} ({}) of {}", Grouped(outcome->rows_written), outcome->rows_written == 1 ? "row" : "rows", id,
+    // The table is named with the catalog and the schema that were given, in words and as a part of the database's IRI.
+    std::string within, part = "#";
+    for (const auto& [kind, given] : {std::pair("catalog", options.catalog), std::pair("schema", options.db_schema)}) {
+      if (!given) continue;
+      within += *given + ".";
+      part += std::format("{}={}&", kind, ForIri(*given, "%#[]&="));
+    }
+    part += "table=" + ForIri(options.table, "%#[]&=");
+    std::string summary = std::format("Wrote {} {} from {} into table {}{} ({}) of {}", Grouped(outcome->rows_written), outcome->rows_written == 1 ? "row" : "rows", id, within,
                                       options.table, options.mode, Redact(std::string(uri), uri));
-    summary += outcome->connections > 1 ? std::format(", over {} connections and without a transaction.", outcome->connections)
-               : outcome->transactional ? std::string(", in one transaction.") : std::string(". The database did not offer a transaction.");
+    if (outcome->connections > 1) summary += std::format(", over {} connections", outcome->connections);
+    summary += outcome->staged ? ". It was written beside the table of that name, and took its place when it was complete."
+               : outcome->transactional ? ", in one transaction." : outcome->connections > 1 ? " and without a transaction." : ". The database did not offer a transaction.";
+    summary += outcome->remark;
     if (outcome->truncated) summary += std::format(" The source has more: only the first {} rows were written (maxRows).", Grouped(options.max_rows));
+    if (source->local && source->local->truncated) {
+      summary += " The source handle itself was cut when it was made, and its source has more rows. To copy those too, query or scan again with a larger maxRows, or in parts.";
+    }
     if (released) summary += " The source handle was released.";
     if (release && !source->local) summary += " The source handle belongs to another server, which keeps it until its lease ends.";
 
@@ -1802,16 +2732,21 @@ class Server {
     w.WriteJsonString(summary);
     w.WriteRaw(",\"annotations\":{\"audience\":[\"assistant\"],\"priority\":0.9}}]");
     // What happened, as a PROV-O activity: which table was used, what was generated, and when.
-    w.WriteRaw(",\"structuredContent\":{\"@context\":{\"@version\":1.1,\"@vocab\":");
-    w.WriteJsonString(kResultVocab);
-    w.WriteRaw(",\"dcat\":\"http://www.w3.org/ns/dcat#\",\"prov\":\"http://www.w3.org/ns/prov#\",\"dcterms\":\"http://purl.org/dc/terms/\"},\"@id\":");
+    w.WriteRaw(",\"structuredContent\":{\"@context\":");
+    w.WriteRaw(kResultContext);
+    w.WriteRaw(",\"@id\":");
     w.WriteJsonString("urn:mcp:arrow:activity:" + NewHandleId().substr(4));
+    const std::string used = std::format("urn:mcp:arrow:{}", id), location = SourceIri(uri);
     w.WriteRaw(",\"@type\":[\"prov:Activity\",\"AdbcBindStreamIngest\"],\"prov:used\":{\"@id\":");
-    w.WriteJsonString(std::format("urn:mcp:arrow:{}", id));
-    w.WriteRaw("},\"prov:generated\":{\"@type\":[\"dcat:Dataset\",\"prov:Entity\"],\"dcterms:title\":");
-    w.WriteJsonString(options.table);
+    w.WriteJsonString(used);
+    w.WriteRaw("},\"prov:generated\":{\"@id\":");
+    w.WriteJsonString(ForIri(location, "#") + part);
+    w.WriteRaw(",\"@type\":[\"dcat:Dataset\",\"prov:Entity\"],\"dcterms:title\":");
+    w.WriteJsonString(within + options.table);
+    w.WriteRaw(",\"prov:wasDerivedFrom\":");
+    w.WriteJsonString(used);
     w.WriteRaw(",\"prov:atLocation\":");
-    w.WriteJsonString(Redact(std::string(uri), uri));
+    w.WriteJsonString(location);
     w.WriteRaw("},\"prov:startedAtTime\":");
     w.WriteJsonString(Iso(started));
     w.WriteRaw(",\"prov:endedAtTime\":");
@@ -1820,6 +2755,14 @@ class Server {
     w.WriteJsonString(id);
     w.WriteRaw(",\"table\":");
     w.WriteJsonString(options.table);
+    if (options.db_schema) {
+      w.WriteRaw(",\"schema\":");
+      w.WriteJsonString(*options.db_schema);
+    }
+    if (options.catalog) {
+      w.WriteRaw(",\"catalog\":");
+      w.WriteJsonString(*options.catalog);
+    }
     w.WriteRaw(",\"mode\":");
     w.WriteJsonString(options.mode);
     w.WriteRaw(",\"rowsWritten\":");
@@ -1841,8 +2784,13 @@ class Server {
     }
     w.WriteRaw("],\"truncated\":");
     w.WriteBool(outcome->truncated);
+    if (source->local) {  // the envelope of another server's handle does not say
+      w.WriteRaw(",\"sourceTruncated\":");
+      w.WriteBool(source->local->truncated);
+    }
     w.WriteRaw(",\"transactional\":");
     w.WriteBool(outcome->transactional);
+    if (outcome->staged) w.WriteRaw(",\"staged\":true");
     w.WriteRaw(",\"connections\":");
     w.WriteInt64(outcome->connections);
     if (!outcome->vendor.empty()) {
@@ -1857,53 +2805,124 @@ class Server {
 
   // ------------------------------------------------------------------------------------------ answers
 
+  /// What a client gets besides the description of a table: nothing, its rows alone, or an envelope that says where they
+  /// are. The rows of a small table can come with an envelope too.
   enum class Route { kSummary, kInline, kSharedMemory, kFlightUds, kFlightTcp };
+
+  /// `text` as a part of an IRI. Characters that no IRI has are percent-encoded, and so are those in `also`.
+  static std::string ForIri(std::string_view text, std::string_view also = {}) {
+    std::string out;
+    for (size_t i = 0; i < text.size(); ++i) {
+      const auto c = static_cast<unsigned char>(text[i]);
+      const bool escape = c == '%' && i + 2 < text.size() && detail::kHexValue[static_cast<unsigned char>(text[i + 1])] >= 0 &&
+                          detail::kHexValue[static_cast<unsigned char>(text[i + 2])] >= 0;
+      if ((c >= 0x80 || detail::kUriClass[c] != 0 || escape) && also.find(text[i]) == std::string_view::npos) {
+        out.push_back(text[i]);
+      } else {
+        out.append({'%', detail::kUpperHex[c >> 4], detail::kUpperHex[c & 15]});
+      }
+    }
+    return out;
+  }
+
+  /// The database, file or prefix that a tool was given, as an IRI without its secrets. Every answer names it the
+  /// same way, so the record of a table that was written and that of a later query of its database meet there.
+  static std::string SourceIri(std::string_view source) {
+    const std::string shown = Shown(source);
+    return source.starts_with('/') ? "file://" + ForIri(shown, "%?#[]") : ForIri(shown);  // a path, or else a URI
+  }
+
+  /// Every row as a list of JSON objects, or nothing when that is longer than `limit`: how much a table takes
+  /// in Arrow says little about how much it takes as text.
+  static Result<std::optional<std::string>> AllRows(const Handle& table, const std::vector<std::string>& names, int64_t limit) {
+    FastJsonWriter w;
+    JsonValueOptions options;
+    options.max_bytes = static_cast<size_t>(limit);
+    w.WriteByte('[');
+    for (const auto& batch : table.batches) {
+      for (int64_t row = 0; row < batch->num_rows(); ++row) {
+        if (w.size() > 1) w.WriteByte(',');
+        const Status written = WriteJsonRow(*batch, row, names, w, options);
+        if (written.IsCapacityError()) return std::nullopt;
+        ARROW_RETURN_NOT_OK(written);
+      }
+    }
+    w.WriteByte(']');
+    return w.Finish();
+  }
+
+  /// The first way on this server's list that the client accepts, and that reaches it. kSummary if there is none.
+  ///
+  /// Shared memory is first on the list, as nothing is copied to read it. But it is written now, and takes a file
+  /// descriptor for as long as the handle lives. Flight costs nothing until somebody comes for the rows. So it is
+  /// preferred for a client that has them in the message already.
+  Route TransportFor(const Offer& offer, Handle& handle, bool in_message) const {
+    const bool same_machine = !offer.host_id || *offer.host_id == host_id_;
+    const Route flight = same_machine && !uds_location_.empty() && offer.Accepts(kFlightUds) ? Route::kFlightUds
+                         : !tcp_location_.empty() && offer.Accepts(kFlightGrpc)              ? Route::kFlightTcp
+                                                                                             : Route::kSummary;
+    if (in_message && flight != Route::kSummary) return flight;
+#if defined(__linux__)
+    // Where handles have all the descriptors that they may have, another one takes the oldest one's. For rows that the
+    // client has already that is too much.
+    if (same_machine && !claim_path_.empty() && offer.Accepts(kShmMemfd) && !(in_message && store_->Crowded())) {
+      const Status shared = ShareSealed(handle);
+      if (shared.ok()) return Route::kSharedMemory;
+      std::fprintf(stderr, "arrow_mcp_server: shared memory was not used: %s\n", shared.ToString().c_str());
+    }
+#endif
+    return flight;
+  }
 
   /// Turns what a source returned into a handle and the tool result that describes it.
   ///
   /// The result has three readers. `content` is for the model: a summary with the first rows.
   /// `structuredContent` is the same description as data. `_meta` carries the envelope that tells the
   /// client program where the bytes are; it is only written for clients that said they can fetch.
-  std::string Answer(const Call& call, std::string_view source, Fetched fetched, int64_t preview_rows, int64_t max_rows) {
+  std::string Answer(const Call& call, std::string_view source, Fetched fetched, int64_t preview_rows, int64_t max_rows, std::string_view remark = {}) {
+    if (call.stop.stop_requested()) return {};  // nobody will learn of the handle, which would hold memory until its lease ends
     if (const Status admitted = Admit(fetched); !admitted.ok()) return ToolError(call, admitted.message());
     auto handle = std::make_shared<Handle>();
     handle->id = NewHandleId();
     handle->schema = std::move(fetched.schema);
     handle->batches = std::move(fetched.batches);
     handle->rows = fetched.rows;
+    handle->truncated = fetched.truncated;
     handle->bytes = fetched.bytes;
+    handle->pooled = fetched.pooled;
+    const std::vector<std::string> names = UniqueFieldNames(handle->schema->fields());
 
-    // Where this client gets the rows. The first way on this server's list that the client accepts wins;
-    // small results go in the message itself.
+    // Where this client gets the rows. Those of a small result go in the message itself. Every result also comes
+    // with the first way to fetch it that reaches the client: a host needs that to pass the handle to another
+    // server. If none does, the rows of a larger result go in the message too, within reason.
     Route route = Route::kSummary;
+    std::string rows;
     if (call.offer.present) {
-      const bool same_machine = !call.offer.host_id || *call.offer.host_id == host_id_;
-      if (handle->bytes < std::max(config_.inline_threshold, call.offer.inline_threshold)) {
-        route = Route::kInline;
-      } else {
-#if defined(__linux__)
-        if (same_machine && !claim_path_.empty() && call.offer.Accepts(kShmMemfd)) {
-          if (const Status shared = ShareSealed(*handle); shared.ok()) {
-            route = Route::kSharedMemory;
-          } else {
-            std::fprintf(stderr, "arrow_mcp_server: shared memory was not used: %s\n", shared.ToString().c_str());
-          }
-        }
-#endif
-        if (route == Route::kSummary && same_machine && !uds_location_.empty() && call.offer.Accepts(kFlightUds)) route = Route::kFlightUds;
-        if (route == Route::kSummary && !tcp_location_.empty() && call.offer.Accepts(kFlightGrpc)) route = Route::kFlightTcp;
+      const auto fits = [&](int64_t limit) -> Result<bool> {
+        ARROW_ASSIGN_OR_RAISE(auto all, AllRows(*handle, names, limit));
+        if (all) rows = std::move(*all);
+        return all.has_value();
+      };
+      const int64_t threshold = std::max(config_.inline_threshold, call.offer.inline_threshold);
+      Result<bool> in_message = false;
+      if (handle->bytes < threshold) in_message = fits(8 * std::clamp(threshold, kInlineRowsBytes / 8, kMessageRowsBytes / 8));
+      if (in_message.ok()) {
+        route = TransportFor(call.offer, *handle, *in_message);
+        if (route == Route::kSummary && !*in_message) in_message = fits(kMessageRowsBytes);
       }
+      if (!in_message.ok()) return ToolError(call, in_message.status().message());
+      if (route == Route::kSummary && *in_message) route = Route::kInline;
     }
 
     const std::shared_ptr<const Handle> held = handle;
     const HandleStore::Lease lease = store_->Add(std::move(handle));
-    const std::vector<std::string> names = UniqueFieldNames(*held->schema);
 
     // ---- content: what the model reads in place of the data
     std::string text;
     if (held->schema->num_fields() == 0) {
-      text = fetched.rows_affected >= 0 ? std::format("The statement ran and changed {} rows. It returned no table.", Grouped(fetched.rows_affected))
-                                        : std::string("The statement ran. It returned no table.");
+      text = fetched.rows_affected >= 0 ? std::format("The statement ran and changed {} rows.", Grouped(fetched.rows_affected)) : std::string("The statement ran.");
+      text += fetched.lost.empty() ? " It returned no table." : std::format(" What it changed stays changed, but the rows it returned cannot be shown: {}", fetched.lost);
+      text += remark;
     } else {
       text = std::format("{} {} in {} {} ({}), held as Arrow handle {} until {}.", Grouped(held->rows), held->rows == 1 ? "row" : "rows",
                          held->schema->num_fields(), held->schema->num_fields() == 1 ? "column" : "columns", HumanBytes(held->bytes), held->id,
@@ -1912,34 +2931,49 @@ class Server {
         text += held->rows >= max_rows ? std::format(" The source has more: the result was cut at maxRows={}.", max_rows)
                                        : std::format(" The source has more: the result was cut at this server's limit of {}.", HumanBytes(config_.max_result_bytes));
       }
+      text += remark;
       std::string fields;
       for (int i = 0; i < held->schema->num_fields(); ++i) {
         if (i > 0) fields += ", ";
         fields += names[i] + ": " + held->schema->field(i)->type()->ToString();
       }
-      if (fields.size() > 2000) fields = fields.substr(0, 1997) + "...";
+      if (fields.size() > 2000) fields = std::string(detail::StartOf(fields, 1997)) + "...";
       text += "\nSchema: [" + fields + "]";
 
       // The first rows, one JSON object a line. Long values are cut: this is to look at, not to compute with.
-      FastJsonWriter rows;
+      FastJsonWriter preview;
       int64_t shown = 0;
-      const JsonValueOptions brief{200, 16, 4};
+      JsonValueOptions brief{200, 16, 4};
+      brief.max_bytes = 64 * 1024;
+      bool full = false;
       for (const auto& batch : held->batches) {
-        for (int64_t row = 0; row < batch->num_rows() && shown < preview_rows && rows.size() < 16 * 1024; ++row, ++shown) {
-          rows.WriteByte('\n');
-          if (const Status written = WriteJsonRow(*batch, row, names, rows, brief); !written.ok()) return ToolError(call, written.message());
+        for (int64_t row = 0; row < batch->num_rows() && shown < preview_rows && !full; ++row) {
+          const size_t before = preview.size();
+          preview.WriteByte('\n');
+          const Status written = WriteJsonRow(*batch, row, names, preview, brief);
+          if (!written.ok() && !written.IsCapacityError()) return ToolError(call, written.message());
+          if (written.ok()) {
+            ++shown;
+          } else {
+            preview.Truncate(before);
+          }
+          full = !written.ok() || preview.size() >= 16 * 1024;
         }
       }
       if (shown > 0) {
         text += shown == held->rows ? (shown == 1 ? std::string("\nThe row:") : std::format("\nAll {} rows:", shown)) : std::format("\nFirst {} rows:", shown);
-        text += rows.Finish();
+        text += preview.Finish();
+      } else if (full) {
+        text += "\nThe first row is too long to show here.";
       }
-      if (route == Route::kInline) {
+      if (!rows.empty()) {
         text += "\nEvery row is in structuredContent.rows.";
       } else if (shown < held->rows) {
-        text += "\nThe other rows are not in this message. Pass the handle to a tool that accepts one";
-        if (config_.handle_tickets && !tcp_location_.empty()) {
-          text += std::format(", or read them all with Arrow Flight: DoGet at {} with the handle as the ticket", tcp_location_);
+        text += call.offer.present && route == Route::kSummary ? "\nThis client accepts no way of passing rows that this server has for it, and they are too long for this message."
+                                                               : "\nThe other rows are not in this message.";
+        text += " Pass the handle to a tool that accepts one";
+        if (config_.handle_tickets && !FlightLocation().empty()) {
+          text += std::format(", or read them all with Arrow Flight: DoGet at {} with the handle as the ticket", FlightLocation());
         }
         text += ".";
       }
@@ -1951,9 +2985,9 @@ class Server {
     w.WriteRaw(",\"annotations\":{\"audience\":[\"assistant\"],\"priority\":0.9}}]");
 
     // ---- structuredContent: the same description as data, which also reads as a JSON-LD 1.1 node
-    w.WriteRaw(",\"structuredContent\":{\"@context\":{\"@version\":1.1,\"@vocab\":");
-    w.WriteJsonString(kResultVocab);
-    w.WriteRaw(",\"dcat\":\"http://www.w3.org/ns/dcat#\",\"prov\":\"http://www.w3.org/ns/prov#\",\"dcterms\":\"http://purl.org/dc/terms/\"},\"@id\":");
+    w.WriteRaw(",\"structuredContent\":{\"@context\":");
+    w.WriteRaw(kResultContext);
+    w.WriteRaw(",\"@id\":");
     w.WriteJsonString("urn:mcp:arrow:" + held->id);
     w.WriteRaw(",\"@type\":[\"dcat:Dataset\",\"prov:Entity\"],\"handleId\":");
     w.WriteJsonString(held->id);
@@ -1980,30 +3014,26 @@ class Server {
       w.WriteRaw(",\"rowsAffected\":");
       w.WriteInt64(fetched.rows_affected);
     }
+    const std::string from = SourceIri(source);
+    w.WriteRaw(",\"prov:wasDerivedFrom\":");
+    w.WriteJsonString(from);
     w.WriteRaw(",\"prov:hadPrimarySource\":");
-    w.WriteJsonString(Redact(std::string(source), source));
+    w.WriteJsonString(from);
     w.WriteRaw(",\"prov:generatedAtTime\":");
     w.WriteJsonString(Iso(lease.issued));
     w.WriteRaw(",\"dcterms:valid\":");
     w.WriteJsonString(Iso(lease.expires));
-    if (config_.handle_tickets && !tcp_location_.empty()) {
+    if (config_.handle_tickets && !FlightLocation().empty()) {
       w.WriteRaw(",\"flightLocation\":");
-      w.WriteJsonString(tcp_location_);
+      w.WriteJsonString(FlightLocation());
     }
-    if (route == Route::kInline) {
-      w.WriteRaw(",\"rows\":[");
-      bool first = true;
-      for (const auto& batch : held->batches) {
-        for (int64_t row = 0; row < batch->num_rows(); ++row) {
-          if (!std::exchange(first, false)) w.WriteByte(',');
-          if (const Status written = WriteJsonRow(*batch, row, names, w); !written.ok()) return ToolError(call, written.message());
-        }
-      }
-      w.WriteByte(']');
+    if (!rows.empty()) {
+      w.WriteRaw(",\"rows\":");
+      w.WriteRaw(rows);
     }
     w.WriteRaw("},\"isError\":false");
 
-    // ---- _meta: where the bytes are. Socket paths, tokens and signed tickets appear only here.
+    // ---- _meta: where the bytes are. This server's own sockets, tokens and signed tickets appear only here.
     if (route == Route::kSummary || route == Route::kInline) return End(std::move(w), call);
     FastJsonWriter envelope(1024);
     envelope.WriteKey(kExt);
@@ -2063,33 +3093,63 @@ class Server {
   const std::string tcp_location_, uds_location_, claim_path_;
   const std::string host_id_;
   const std::string tools_;
+  const ArgumentNames arguments_;
   std::mutex mutex_;
   Offer handshake_offer_;
+  std::atomic<bool> batches_{false};  // whether the client may send them: decided in `initialize`
 };
 
 // ============================================================================================ stdio
 
 /// Writes responses to the client, one JSON document a line, whole lines at a time.
+///
+/// A client that does not read fills the pipe. Whoever writes then waits for it, but not once a signal has said to
+/// stop (`stop_fd` can be read): a client that sends one may have stopped reading for good.
 class Output {
  public:
-  explicit Output(int fd) : fd_(fd) {}
+  Output(int fd, int stop_fd) : fd_(fd), stop_fd_(stop_fd) {}
 
   void Send(std::string line) {
     if (line.empty()) return;
     line.push_back('\n');
     const std::lock_guard lock(mutex_);
-    size_t sent = 0;
-    while (sent < line.size()) {
-      const ssize_t wrote = ::write(fd_, line.data() + sent, line.size() - sent);
-      if (wrote < 0 && errno == EINTR) continue;
-      if (wrote <= 0) return;  // the client is gone; reading stdin will say so too
-      sent += static_cast<size_t>(wrote);
+    for (size_t sent = 0; sent < line.size() && !over_;) {
+      pollfd watched[2] = {{fd_, POLLOUT, 0}, {stop_fd_, POLLIN, 0}};
+      if (::poll(watched, 2, -1) < 0) continue;
+      if (watched[0].revents == 0 && ::poll(watched, 1, 1000) <= 0) {
+        over_ = true;
+        break;
+      }
+      // This much fits into a pipe that can be written to, so the write does not wait where the poll above cannot see it.
+      const ssize_t wrote = ::write(fd_, line.data() + sent, std::min<size_t>(line.size() - sent, PIPE_BUF));
+      if (wrote > 0) sent += static_cast<size_t>(wrote);
+      over_ = wrote == 0 || (wrote < 0 && errno != EINTR && errno != EAGAIN);  // the client is gone: reading stdin will say so too
     }
   }
 
  private:
-  int fd_;
+  const int fd_, stop_fd_;
   std::mutex mutex_;
+  bool over_ = false;  // a line may have ended in the middle, so nothing can follow it
+};
+
+/// Collects the answers to the messages of a batch, and sends them as one array when the last one is there.
+class BatchAnswers {
+ public:
+  BatchAnswers(Output& output, int64_t messages) : output_(output), missing_(messages) {}
+
+  /// Takes the answer to one of the messages: empty when that message needs none.
+  void Add(std::string_view answer) {
+    const std::lock_guard lock(mutex_);
+    if (!answer.empty()) (answers_ += answers_.empty() ? '[' : ',') += answer;
+    if (--missing_ == 0 && !answers_.empty()) output_.Send(std::move(answers_ += ']'));
+  }
+
+ private:
+  Output& output_;
+  std::mutex mutex_;
+  int64_t missing_;
+  std::string answers_;
 };
 
 /// Reads newline-delimited messages, until the client closes the stream or a signal says to stop.
@@ -2144,11 +3204,129 @@ class LineReader {
   bool skipping_ = false, ended_ = false;
 };
 
+/// The tool calls that run or wait to run, each with the id of its request.
+///
+/// A call that is told to stop asks its database to stop, and that can take a while. So it happens on threads
+/// of its own, and while a call has not stopped yet another one gets a thread in its place: calls that nobody
+/// waits for any more, and that never end, do not keep others from running.
+class RunningCalls {
+ public:
+  Status Start() {
+    ARROW_ASSIGN_OR_RAISE(workers_, arrow::internal::ThreadPool::Make(kWorkers));
+    ARROW_ASSIGN_OR_RAISE(stoppers_, arrow::internal::ThreadPool::Make(4));
+    return Status::OK();
+  }
+
+  /// Runs `call` on a thread of its own, as soon as there is one.
+  void Run(std::string id, std::function<void(const std::stop_token&)> call) {
+    std::list<Running>::iterator entry;
+    {
+      const std::lock_guard lock(mutex_);
+      entry = running_.insert(running_.end(), Running{std::move(id)});
+    }
+    const auto run = [this, entry, call = std::move(call)] {
+      {
+        const std::lock_guard lock(mutex_);
+        entry->started = true;
+      }
+      call(entry->stop.get_token());
+      const std::lock_guard lock(mutex_);
+      running_.erase(entry);
+      Resize();
+      changed_.notify_all();
+    };
+    if (!workers_->Spawn(run).ok()) run();  // the system has no more threads: this one does it
+  }
+
+  /// Tells the call with this id to stop, or every call when there is no id.
+  void Stop(const std::optional<std::string>& id = std::nullopt) {
+    const std::lock_guard lock(mutex_);
+    for (Running& call : running_) {
+      if (call.stopping || (id && call.id != *id)) continue;
+      call.stopping = true;
+      // One that waits for its turn has nothing to stop yet, and must not begin.
+      if (!call.started || !stoppers_->Spawn([stop = call.stop]() mutable { stop.request_stop(); }).ok()) call.stop.request_stop();
+    }
+    Resize();
+  }
+
+  /// Waits until every call is over, but not longer than this. Returns how many are not.
+  size_t Wait(std::chrono::milliseconds longest) {
+    std::unique_lock lock(mutex_);
+    changed_.wait_for(lock, longest, [this] { return running_.empty(); });
+    return running_.size();
+  }
+
+  void Shutdown() {
+    (void)workers_->Shutdown();
+    (void)stoppers_->Shutdown();
+  }
+
+ private:
+  static constexpr int kWorkers = 8, kMostReplaced = 64;
+
+  struct Running {
+    std::string id;
+    std::stop_source stop = {};
+    bool started = false, stopping = false;
+  };
+
+  void Resize() {
+    const auto stopping = std::count_if(running_.begin(), running_.end(), [](const Running& call) { return call.stopping; });
+    (void)workers_->SetCapacity(kWorkers + static_cast<int>(std::min<std::ptrdiff_t>(stopping, kMostReplaced)));
+  }
+
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  std::list<Running> running_;
+  std::shared_ptr<arrow::internal::ThreadPool> workers_, stoppers_;
+};
+
 int g_stop_pipe[2] = {-1, -1};
 
 extern "C" void OnStopSignal(int) {
   const char byte = 1;
   (void)!::write(g_stop_pipe[1], &byte, 1);
+}
+
+/// Whether a signal has said to stop. The byte it wrote stays where it is, so the answer does not change back.
+bool StopRequested() {
+  pollfd stop{g_stop_pipe[0], POLLIN, 0};
+  return ::poll(&stop, 1, 0) > 0;
+}
+
+/// Whether anyone listens on the Unix socket at `path`. Only a refusal says that nobody does: a server that is too
+/// busy for another connection is there, and so is one that this user may not use.
+bool IsAnswered(const std::string& path) {
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  if (path.size() >= sizeof(address.sun_path)) return false;
+  std::memcpy(address.sun_path, path.data(), path.size());
+  const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  ::fcntl(fd, F_SETFL, O_NONBLOCK);
+  const bool refused = ::connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 && (errno == ECONNREFUSED || errno == ENOENT);
+  if (fd >= 0) ::close(fd);
+  return !refused;
+}
+
+/// Removes the socket directories that killed servers of this user left in `base`: what MakeRuntimeDirectory made, with
+/// a socket in it that nobody answers. A symbolic link is not followed, whatever it is called.
+///
+/// Nobody answers yet in the directory of a server that is just starting, so one is left alone until it is a minute old.
+/// Those of the Python data plane have longer names, and are its own to remove.
+void RemoveAbandoned(const std::string& base) {
+  const auto now = Clock::to_time_t(Clock::now());
+  std::error_code failed;
+  for (std::filesystem::directory_iterator entry(base, failed), end; !failed && entry != end; entry.increment(failed)) {
+    const std::string path = entry->path().string(), name = entry->path().filename().string();
+    if (!name.starts_with("mcpa-") || name.size() != std::string_view("mcpa-XXXXXX").size()) continue;
+    struct stat found {};
+    if (::lstat(path.c_str(), &found) != 0 || !S_ISDIR(found.st_mode) || found.st_uid != ::geteuid() || found.st_mtime > now - 60) continue;
+    const std::string claims = path + "/fd.sock", flight = path + "/flight.sock";
+    if (IsAnswered(claims) || IsAnswered(flight)) continue;
+    const bool had_claims = ::unlink(claims.c_str()) == 0, had_flight = ::unlink(flight.c_str()) == 0;
+    if (had_claims || had_flight) ::rmdir(path.c_str());  // which fails if there is anything else in it
+  }
 }
 
 /// A private directory for this process's sockets: in $XDG_RUNTIME_DIR, or else in the temporary directory.
@@ -2161,7 +3339,9 @@ std::string MakeRuntimeDirectory() {
   for (const auto& base : bases) {
     std::string path = base + "/mcpa-XXXXXX";
     if (path.size() + sizeof("/flight.sock") > sizeof(sockaddr_un{}.sun_path)) continue;  // a Unix socket path is short
-    if (::mkdtemp(path.data()) != nullptr) return path;  // mode 0700
+    if (::mkdtemp(path.data()) == nullptr) continue;  // mode 0700
+    RemoveAbandoned(base);
+    return path;
   }
   return {};
 }
@@ -2172,34 +3352,44 @@ An MCP server on stdin and stdout. It runs SQL through Arrow ADBC, reads Parquet
 from object storage, and writes either into a database table. Tools answer with a summary and a handle;
 the rows are served from sealed shared memory and over Arrow Flight.
 
-  --flight-uri URI         Where Flight listens for TCP. Default grpc+tcp://127.0.0.1:0 (any free port).
+  --flight-uri URI         Where Flight listens: grpc+tcp://host:port, or grpc+unix:///path for a Unix socket that
+                           only this user can reach. Default grpc+tcp://127.0.0.1:0 (any free port).
   --flight-advertise URI   The address clients should use, if it differs from where Flight listens.
   --private-tickets        Do not accept a handle id as a Flight ticket, and do not tell the model where
                            Flight is. Only clients that speak the io.github.josaum/arrow extension can
                            then fetch rows.
-  --allow SOURCE           Only open this source, to read or to write. Repeat for more. A SOURCE ending in
-                           '/' or ':' allows everything under it: --allow profile:// --allow s3://reports/
+  --allow SOURCE           Only open this source, to read or to write. Repeat for more. A SOURCE ending in '/'
+                           allows everything under it, and a scheme everything of its kind:
+                           --allow s3://reports/ --allow profile://
   --allow-flight-host HOST A handle from another server may be fetched from Flight on HOST. Repeat for more;
                            '*' is any host. Without it, only this machine.
   --allow-context URL      A table's JSON-LD context may refer to the context at URL. Repeat for more.
                            Without it, a context has to be written out in full.
   --lease-seconds N        How long a handle lives unless its client extends it. Default 180.
+  --drain-seconds N        How long running calls and clients fetching rows may go on after the input has ended.
+                           Default 30.
   --inline-threshold N     Results smaller than N bytes go to data-plane clients as plain rows. Default 32768.
   --max-result-bytes N     One result keeps at most about this much; the answer says when it was cut. Default 1 GiB.
   --max-held-bytes N       All handles together keep at most this much; the oldest go first. Default 4 GiB.
+  --input-timeout-seconds N
+                           Give up on a handle of another server that sends nothing for so long. Default 60.
   --version, --help
 )";
 
 Result<Config> ParseArguments(int argc, char** argv) {
   Config config;
-  const auto number = [](std::string_view name, const char* text, int64_t minimum, int64_t* out) -> Status {
+  const auto number = [](std::string_view name, const char* text, int64_t minimum, int64_t maximum, int64_t* out) -> Status {
     char* end = nullptr;
     errno = 0;
     const long long value = std::strtoll(text, &end, 10);
-    if (errno != 0 || end == text || *end != '\0' || value < minimum) return Status::Invalid(name, " needs a whole number of at least ", minimum);
+    if (errno != 0 || end == text || *end != '\0' || value < minimum || value > maximum) {
+      return Status::Invalid(name, " needs a whole number from ", minimum, " to ", maximum);
+    }
     *out = value;
     return Status::OK();
   };
+  // Leases are added to clocks that count nanoseconds in 64 bits, and the two sizes to each other.
+  constexpr int64_t kTenYears = int64_t{3652} * 24 * 3600, kExbibyte = int64_t{1} << 60;
   for (int i = 1; i < argc; ++i) {
     const std::string_view name = argv[i];
     if (name == "--private-tickets") {
@@ -2219,41 +3409,135 @@ Result<Config> ParseArguments(int argc, char** argv) {
     } else if (name == "--allow-context") {
       config.contexts.emplace_back(value);
     } else if (name == "--lease-seconds") {
-      ARROW_RETURN_NOT_OK(number(name, value, 1, &config.lease_seconds));
+      ARROW_RETURN_NOT_OK(number(name, value, 1, kTenYears, &config.lease_seconds));
+    } else if (name == "--drain-seconds") {
+      ARROW_RETURN_NOT_OK(number(name, value, 0, 3600, &config.drain_seconds));
     } else if (name == "--inline-threshold") {
-      ARROW_RETURN_NOT_OK(number(name, value, 0, &config.inline_threshold));
+      ARROW_RETURN_NOT_OK(number(name, value, 0, kExbibyte, &config.inline_threshold));
     } else if (name == "--max-result-bytes") {
-      ARROW_RETURN_NOT_OK(number(name, value, 1, &config.max_result_bytes));
+      ARROW_RETURN_NOT_OK(number(name, value, 1, kExbibyte, &config.max_result_bytes));
     } else if (name == "--max-held-bytes") {
-      ARROW_RETURN_NOT_OK(number(name, value, 1, &config.max_held_bytes));
+      ARROW_RETURN_NOT_OK(number(name, value, 1, kExbibyte, &config.max_held_bytes));
+    } else if (name == "--input-timeout-seconds") {
+      ARROW_RETURN_NOT_OK(number(name, value, 1, 86'400, &config.input_timeout_seconds));
     } else {
       return Status::Invalid(name, " is not an option");
     }
   }
+  config.max_result_bytes = std::min(config.max_result_bytes, config.max_held_bytes);  // a result is held as a handle
   return config;
 }
 
-/// Starts Flight on TCP. Returns the server and the address to give clients.
-Result<std::pair<std::unique_ptr<HandleFlightService>, std::string>> StartTcpFlight(const Config& config, const std::shared_ptr<HandleStore>& store,
-                                                                                    const std::shared_ptr<const TicketSigner>& signer) {
+/// Whether another program has this TCP port, on any of the addresses that `host` stands for.
+bool IsTaken(const std::string& host, int port) {
+  addrinfo wanted{};
+  wanted.ai_socktype = SOCK_STREAM;
+  addrinfo* addresses = nullptr;
+  if (::getaddrinfo(host.c_str(), std::to_string(port).c_str(), &wanted, &addresses) != 0) return false;
+  bool taken = false;
+  for (const addrinfo* address = addresses; address != nullptr && !taken; address = address->ai_next) {
+    const int fd = ::socket(address->ai_family, SOCK_STREAM, 0);
+    const int on = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));  // as gRPC does: connections that are over take nothing
+    taken = ::bind(fd, address->ai_addr, address->ai_addrlen) != 0 && errno == EADDRINUSE;
+    if (fd >= 0) ::close(fd);
+  }
+  ::freeaddrinfo(addresses);
+  return taken;
+}
+
+/// Whether `host` stands for every address of this machine: 0.0.0.0, [::], and the other ways to write them.
+bool IsWildcard(const std::string& host) {
+  in_addr v4{};
+  in6_addr v6{};
+  return (::inet_aton(host.c_str(), &v4) != 0 && v4.s_addr == INADDR_ANY) || (::inet_pton(AF_INET6, host.c_str(), &v6) == 1 && IN6_IS_ADDR_UNSPECIFIED(&v6));
+}
+
+/// Flight where --flight-uri says it is.
+struct Listener {
+  std::unique_ptr<HandleFlightService> service;
+  std::string location;  // for clients
+  std::string socket;    // the path it listens at, when that is not TCP
+};
+
+/// Starts Flight on TCP: where --flight-uri says or, when that port is taken, on a free one.
+Result<Listener> StartTcpFlight(const Config& config, const std::shared_ptr<HandleStore>& store, const std::shared_ptr<const TicketSigner>& signer) {
   arrow::util::Uri uri;
   ARROW_RETURN_NOT_OK(uri.Parse(config.flight_uri));
-  if (uri.scheme() != "grpc" && uri.scheme() != "grpc+tcp") {
-    return Status::Invalid("--flight-uri must be grpc://host:port or grpc+tcp://host:port. Flight is also served on a Unix socket by itself; TLS is not built in.");
+  if ((uri.scheme() != "grpc" && uri.scheme() != "grpc+tcp") || uri.port() < 0) {
+    return Status::Invalid("--flight-uri must be grpc://host:port, grpc+tcp://host:port or grpc+unix:///path. TLS is not built in.");
   }
-  ARROW_ASSIGN_OR_RAISE(const auto location, arrow::flight::Location::Parse(config.flight_uri));
-  auto service = std::make_unique<HandleFlightService>(store, signer, config.handle_tickets);
-  ARROW_RETURN_NOT_OK(service->Init(arrow::flight::FlightServerOptions(location)));
   const std::string host = uri.host();
+  const auto address = [&uri](const std::string& at, int port) { return std::format("{}://{}:{}", uri.scheme(), arrow::util::UriEncodeHost(at), port); };
+  std::unique_ptr<HandleFlightService> service;
+  const auto listen = [&](int port) {
+    const auto location = arrow::flight::Location::Parse(address(host, port));
+    service = std::make_unique<HandleFlightService>(store, signer, config.handle_tickets);
+    return location.ok() && service->Init(arrow::flight::FlightServerOptions(*location)).ok();
+  };
+
+  // Flight says only that it did not start, after gRPC has printed errors of its own. So the usual reason is looked for
+  // first, and once more if Flight did not start: another program may have been faster.
+  const bool everywhere = IsWildcard(host);
+  const auto taken_now = [&] { return IsTaken(everywhere ? "0.0.0.0" : host, uri.port()); };
+  bool taken = taken_now();
+  bool listens = !taken && listen(uri.port());
+  if (!listens && !taken) taken = taken_now();
+  if (taken && !config.flight_advertise.empty()) {
+    return Status::IOError(config.flight_uri, " is taken by another program, and --flight-advertise tells clients that this server is there. ",
+                           "Stop the other program, or use another port.");
+  }
+  if (taken) listens = listen(0);
+  if (!listens) return Status::IOError("cannot listen at ", config.flight_uri, ". Is that an address of this machine, and may this user listen on that port?");
+  if (taken) {
+    std::fprintf(stderr, "arrow_mcp_server: %s is taken by another program. Flight listens on port %d instead, and clients learn that from the answers.\n",
+                 config.flight_uri.c_str(), service->port());
+  }
+
   if (host != "127.0.0.1" && host != "localhost" && host != "::1") {
     std::fprintf(stderr, "arrow_mcp_server: Flight listens on %s without TLS or sign-in. Anyone who can reach it and holds a ticket can read the rows.\n",
                  host.c_str());
   }
   std::string advertise = config.flight_advertise;
   if (advertise.empty()) {
-    advertise = std::format("{}://{}:{}", uri.scheme(), host.find(':') != std::string::npos ? "[" + host + "]" : host, service->port());
+    // No client can go to a wildcard address. For both of them gRPC listens on IPv4 as well, whether or not there is IPv6.
+    advertise = address(everywhere ? "127.0.0.1" : host, service->port());
+    if (everywhere) {
+      std::fprintf(stderr, "arrow_mcp_server: clients are sent to %s, which only this machine can reach. For others, give the address to use with --flight-advertise.\n",
+                   advertise.c_str());
+    }
   }
-  return std::make_pair(std::move(service), std::move(advertise));
+  return Listener{std::move(service), std::move(advertise), {}};
+}
+
+/// Starts Flight on a Unix socket that only this user can connect to.
+Result<Listener> StartUnixFlight(const Config& config, const std::shared_ptr<HandleStore>& store, const std::shared_ptr<const TicketSigner>& signer) {
+  arrow::util::Uri uri;
+  const auto location = arrow::flight::Location::Parse(config.flight_uri);
+  if (!location.ok() || !uri.Parse(config.flight_uri).ok() || !uri.host().empty() || !uri.path().starts_with('/')) {
+    return Status::Invalid("--flight-uri must be a URI with the full path of the socket, as in grpc+unix:///run/user/1000/flight.sock");
+  }
+  const std::string path = uri.path();
+  const std::string directory = path.substr(0, path.rfind('/') + 1);
+  if (::access(directory.c_str(), W_OK | X_OK) != 0) return Status::IOError("cannot make a socket in the directory that --flight-uri names: ", std::strerror(errno));
+
+  // gRPC replaces a socket that it finds at its path. That is right for one that a killed server left, and only for that.
+  // Servers that start at the same moment take turns, by a lock on the directory: otherwise each would find nobody there,
+  // and one of them would lose its socket to the other.
+  const int turn = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  for (int tries = 0; turn >= 0 && tries < 200 && ::flock(turn, LOCK_EX | LOCK_NB) != 0; ++tries) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  auto service = std::make_unique<HandleFlightService>(store, signer, config.handle_tickets);
+  const bool taken = IsAnswered(path);
+  bool listens = false;
+  if (!taken) {
+    const mode_t usual = ::umask(0177);  // gRPC leaves the mode to this. Set before, there is no moment in which others can connect.
+    listens = service->Init(arrow::flight::FlightServerOptions(*location)).ok();
+    ::umask(usual);
+  }
+  if (turn >= 0) ::close(turn);
+  if (taken) return Status::IOError("another program listens at the path that --flight-uri names. Stop it, or use another path.");
+  if (!listens) return Status::IOError("cannot listen at the path that --flight-uri names. A path has at most 107 characters, and nothing but a socket may be there.");
+  return Listener{std::move(service), config.flight_advertise.empty() ? config.flight_uri : config.flight_advertise, path};
 }
 
 int Run(const Config& config) {
@@ -2274,7 +3558,7 @@ int Run(const Config& config) {
   ::sigaction(SIGINT, &action, nullptr);
 
   const auto fail = [](std::string_view what, const Status& status) {
-    std::fprintf(stderr, "arrow_mcp_server: %s: %s\n", std::string(what).c_str(), status.ToString().c_str());
+    std::fprintf(stderr, "arrow_mcp_server: %s: %s\n", std::string(what).c_str(), status.message().c_str());
     return 1;
   };
   if (const Status st = arrow::compute::Initialize(); !st.ok()) return fail("Arrow could not start", st);
@@ -2282,21 +3566,30 @@ int Run(const Config& config) {
   const int cores = static_cast<int>(std::max(4U, std::thread::hardware_concurrency()));
   (void)arrow::SetCpuThreadPoolCapacity(cores);
   (void)arrow::io::SetIOThreadPoolCapacity(std::max(64, cores * 4));
-  BudgetPool::Instance(config.max_held_bytes + config.max_result_bytes);
-
-  auto store = std::make_shared<HandleStore>(std::chrono::seconds(config.lease_seconds), config.max_held_bytes);
+  // Half of the descriptors are for handles in shared memory, the rest for drivers, files and connections.
+  rlimit descriptors{};
+  if (::getrlimit(RLIMIT_NOFILE, &descriptors) == 0 && descriptors.rlim_cur < descriptors.rlim_max) {
+    descriptors.rlim_cur = descriptors.rlim_max;
+    (void)::setrlimit(RLIMIT_NOFILE, &descriptors);
+    (void)::getrlimit(RLIMIT_NOFILE, &descriptors);
+  }
+  const auto most = static_cast<int64_t>(std::clamp<rlim_t>(descriptors.rlim_cur / 2, 16, 1 << 20));
+  auto store = std::make_shared<HandleStore>(std::chrono::seconds(config.lease_seconds), config.max_held_bytes, most);
+  BudgetPool::Instance()->Limit(config.max_held_bytes + config.max_result_bytes, [store](int64_t size) { return store->MakeRoom(size); });
   auto signer = std::make_shared<const TicketSigner>();
 
-  auto tcp = StartTcpFlight(config, store, signer);
-  if (!tcp.ok()) return fail("Flight could not start", tcp.status());
+  auto flight = config.flight_uri.starts_with(kUnixScheme) ? StartUnixFlight(config, store, signer) : StartTcpFlight(config, store, signer);
+  if (!flight.ok()) return fail("Flight could not start", flight.status());
+  // A client that only accepts flight-grpc expects an address on TCP, and is never sent to a Unix socket.
+  std::string tcp_location, uds_location, claim_path;
+  (flight->location.starts_with(kUnixScheme) ? uds_location : tcp_location) = flight->location;
 
   // Same-machine transports live in a directory only this user can enter.
   const std::string directory = MakeRuntimeDirectory();
   std::unique_ptr<HandleFlightService> uds_flight;
-  std::string uds_location, claim_path;
   if (directory.empty()) {
     std::fputs("arrow_mcp_server: no private directory for sockets; shared memory and Flight over Unix sockets are off\n", stderr);
-  } else {
+  } else if (uds_location.empty()) {
     const std::string socket = directory + "/flight.sock";
     auto service = std::make_unique<HandleFlightService>(store, signer, config.handle_tickets);
     const auto location = arrow::flight::Location::ForGrpcUnix(socket);
@@ -2320,68 +3613,115 @@ int Run(const Config& config) {
   }
 #endif
 
-  Server server(config, store, signer, tcp->second, uds_location, claim_path);
-  Output output(out_fd);
-  auto workers = arrow::internal::ThreadPool::Make(8);
-  if (!workers.ok()) return fail("Could not start worker threads", workers.status());
+  Server server(config, store, signer, tcp_location, uds_location, claim_path);
+  Output output(out_fd, g_stop_pipe[0]);
+  RunningCalls calls;
+  if (const Status st = calls.Start(); !st.ok()) return fail("Could not start worker threads", st);
 
   // Tool calls run side by side; everything else is answered in the order it arrives, so that a
   // handshake is always finished before the calls that follow it.
-  std::mutex running_mutex;
-  std::condition_variable running_changed;
-  int running = 0;
+  const auto answer = [&](const std::shared_ptr<const Message>& message, const std::function<void(std::string)>& send) {
+    if (std::string id = Server::Cancels(*message); !id.empty()) {
+      calls.Stop(std::move(id));
+      return send({});
+    }
+    if (!Server::IsToolCall(*message)) return send(server.Dispatch(*message));
+    calls.Run(Server::IdOf(*message), [&server, message, send, named = server.Named(*message)](const std::stop_token& stop) {
+      std::string text = stop.stop_requested() ? std::string() : server.Dispatch(*message, stop, named);
+      if (stop.stop_requested()) text.clear();  // who cancels a request does not wait for its answer
+      send(std::move(text));
+    });
+  };
   LineReader reader(STDIN_FILENO, g_stop_pipe[0], size_t{64} << 20);
   std::string line;
-  bool stopped = false;
   while (true) {
     const LineReader::Next next = reader.Read(&line);
-    stopped = next == LineReader::Next::kStopped;
-    if (stopped || next == LineReader::Next::kEnd) break;
+    if (next == LineReader::Next::kStopped || next == LineReader::Next::kEnd) break;
     if (next == LineReader::Next::kTooLong) {
       output.Send(R"({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"The message is longer than 64 MiB"}})");
       continue;
     }
-    auto message = std::make_shared<Message>(line);
-    if (!Server::IsToolCall(*message)) {
-      output.Send(server.Dispatch(*message));
+    const auto message = std::make_shared<const Message>(line);
+    dom::array parts;
+    if (!server.IsBatch(*message, &parts)) {
+      answer(message, [&output](std::string text) { output.Send(std::move(text)); });
       continue;
     }
-    {
-      const std::lock_guard lock(running_mutex);
-      ++running;
-    }
-    const Status spawned = (*workers)->Spawn([&, message] {
-      output.Send(server.Dispatch(*message));
-      const std::lock_guard lock(running_mutex);
-      --running;
-      running_changed.notify_all();
-    });
-    if (!spawned.ok()) {
-      const std::lock_guard lock(running_mutex);
-      --running;
+    const auto answers = std::make_shared<BatchAnswers>(output, std::distance(parts.begin(), parts.end()));
+    for (const dom::element part : parts) {
+      answer(std::make_shared<const Message>(message, part), [answers](const std::string& text) { answers->Add(text); });
     }
   }
 
   // No more requests will come. Calls that are running may still be answered: a client that closed its
   // end can go on reading. But a query that never returns must not keep this process alive, and a signal
   // means go now.
-  bool idle;
-  {
-    std::unique_lock lock(running_mutex);
-    idle = running_changed.wait_for(lock, std::chrono::seconds(stopped ? 3 : 30), [&] { return running == 0; });
-  }
+  auto deadline = Steady::now() + std::chrono::seconds(config.drain_seconds);
+  const auto remove_sockets = [&] {
 #if defined(__linux__)
-  claims.reset();
+    claims.reset();
 #endif
-  std::error_code ignored;
-  if (!directory.empty()) std::filesystem::remove_all(directory, ignored);
-  if (!idle) std::_Exit(0);
-  (void)(*workers)->Shutdown();
-  (void)tcp->first->Shutdown();
-  if (uds_flight) (void)uds_flight->Shutdown();
+    std::error_code ignored;
+    if (!directory.empty()) std::filesystem::remove_all(directory, ignored);
+  };
+  // Whether to go on waiting. A signal is heard here whenever it came. The sockets then go first, because whoever sent it
+  // may not wait for the rest.
+  bool signalled = false;
+  const auto time_left = [&] {
+    if (!signalled && StopRequested()) {
+      signalled = true;
+      remove_sockets();
+      deadline = std::min(deadline, Steady::now() + std::chrono::seconds(3));
+    }
+    return Steady::now() < deadline;
+  };
+  constexpr auto kLook = std::chrono::milliseconds(100);  // from one look at the above to the next
+  const auto leave_now = [&](int code) {
+    if (!flight->socket.empty()) ::unlink(flight->socket.c_str());  // Flight does this itself when it is shut down
+    std::_Exit(code);
+  };
+  size_t running = calls.Wait(std::chrono::milliseconds(0));
+  while (running > 0 && time_left() && !signalled) running = calls.Wait(kLook);
+  remove_sockets();
+  if (running > 0) {
+    // What still runs is told to stop, and has a moment to undo what it began.
+    calls.Stop();
+    const size_t left = calls.Wait(std::chrono::seconds(3));
+    const std::string when = signalled ? "when the signal to stop came" : std::format("{} s after the input ended (--drain-seconds)", config.drain_seconds);
+    std::fprintf(stderr, "arrow_mcp_server: %zu %s still running %s, and got no answer. %zu did not stop.\n", running, running == 1 ? "call was" : "calls were", when.c_str(), left);
+    if (left > 0) leave_now(1);
+  }
+  const int code = running > 0 && !signalled ? 1 : 0;
+  calls.Shutdown();
+  // Rows that clients are still reading get the rest of the time, too. Only then is Flight shut down: it would wait without
+  // end for a client that has stopped reading, and it sometimes closes a connection before the last rows have arrived.
+  const auto sending = [&] { return flight->service->sending() > 0 || (uds_flight && uds_flight->sending() > 0); };
+  if (sending()) {
+    while (sending() && time_left()) std::this_thread::sleep_for(kLook);
+    std::this_thread::sleep_for(kLook);  // for the last rows to arrive: their stream ends when they are on their way
+    if (sending()) leave_now(code);
+  }
+  // Shutting Flight down takes milliseconds, except after a large table was sent: then gRPC can sleep for ten seconds over
+  // it, with nothing left to wait for.
+  const auto gone = std::async(std::launch::async, [&] {
+    (void)flight->service->Shutdown();
+    if (uds_flight) (void)uds_flight->Shutdown();
+    flight->service.reset();
+    uds_flight.reset();
+  });
+  if (gone.wait_for(std::chrono::milliseconds(500)) != std::future_status::ready) std::_Exit(code);
   store->Clear();
-  arrow::fs::EnsureFinalized();  // S3 has to be shut down before the process ends
-  return 0;
+  // A scan that failed, or that was cut, may have left reads and decoding behind in Arrow's threads. On the ordinary way
+  // out those would meet what they use while it is destroyed.
+#if defined(__SANITIZE_ADDRESS__)  // which looks for leaks on the ordinary way out
+  if (mcp::adbc::ThreadsLeftWaiting() == 0) {
+    static_cast<arrow::internal::ThreadPool*>(arrow::io::default_io_context().executor())->WaitForIdle();
+    arrow::internal::GetCpuThreadPool()->WaitForIdle();
+    arrow::fs::EnsureFinalized();
+    return code;
+  }
+#endif
+  std::_Exit(code);
 }
 
 }  // namespace mcp::hyperplane
