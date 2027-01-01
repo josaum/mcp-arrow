@@ -199,3 +199,25 @@ def test_rows_can_be_fetched_as_those_of_any_handle(server, tmp_path):
     handle = keep(server, "scan_object_storage", {"uri": str(tmp_path / "numbers.parquet")})
     made = server.ok("query_handles", {"tables": {"t": handle}, "sql": "select count(*) as rows from t"}, meta={EXT: {"version": "1.0.0", "transports": ["shm-memfd"]}})
     assert made["structuredContent"]["rows"] == [{"rows": 100_000}] and made["_meta"][EXT]["transport"]["kind"] == "shm-memfd"
+
+
+def test_numbers_of_postgresql_stay_numbers(server, pg):
+    """A numeric without fixed digits has no Arrow type: its driver gives it as text. As text, 10 is less than 2, and a question over the table would say so."""
+    sql = "select * from (values (2::numeric, 2::numeric(12, 2), 2), (10, 10, 10), (-3.5, -3.5, -3), (null, null, null)) as t(free, fixed, whole)"
+    handle = keep(server, "query_database", {"uri": pg.uri, "sql": sql})
+    asked = "select min(free) as low, max(free) as high, min(fixed) as fixed, min(whole) as whole, sum(free) as total, any_value(typeof(free)) as kind from t"
+    found = server.ok("query_handles", {"tables": {"t": handle}, "sql": asked})
+    assert rows_of(found) == [{"low": "-3.5", "high": "10.0", "fixed": "-3.50", "whole": -3, "total": "8.5", "kind": "DECIMAL(3,1)"}], text_of(found)
+    assert "text" not in text_of(found).split("Schema:")[0]  # every value is there exactly, so there is nothing to say
+    ordered = server.ok("query_handles", {"tables": {"t": handle}, "sql": "select free from t order by free nulls last"})
+    assert [row["free"] for row in rows_of(ordered)] == ["-3.5", "2.0", "10.0", None]
+    # What no decimal holds stays text, and the answer says so, and what that means for the statement.
+    for odd in ("'NaN'::numeric", "1e40::numeric"):
+        handle = keep(server, "query_database", {"uri": pg.uri, "sql": f"select * from (values (2::numeric), (10), ({odd})) as t(free)"})
+        found = server.ok("query_handles", {"tables": {"odd": handle}, "sql": "select typeof(free) as kind, min(free) as low from odd group by 1"})
+        assert rows_of(found)[0]["kind"] == "VARCHAR", text_of(found)
+        assert "In 'odd': Column free is a PostgreSQL numeric" in text_of(found) and "so 10 comes before 2: CAST it in the SQL" in text_of(found)
+
+
+def rows_of(result) -> list:
+    return [__import__("json").loads(line) for line in text_of(result).split("rows:\n")[-1].split("\n") if line.startswith("{")]

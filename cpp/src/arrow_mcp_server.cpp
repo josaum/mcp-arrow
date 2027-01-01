@@ -4387,6 +4387,51 @@ class Server {
     return arrow::schema(std::move(fields), schema.metadata());
   }
 
+  /// A table with decimals where PostgreSQL's driver gave numbers as text. A numeric without fixed digits has no Arrow type,
+  /// so it comes as text, and as text 10 is before 2: a MIN or an ORDER BY over it would be wrong without a word. Where every
+  /// value of such a column fits one decimal exactly, it becomes that. NaN, an infinity or more than 38 digits leave it as it is.
+  static Result<std::shared_ptr<arrow::RecordBatchReader>> WithExactNumbers(const Handle& table) {
+    std::shared_ptr<arrow::Schema> schema = table.schema;
+    BatchVector batches = table.batches;
+    arrow::compute::ExecContext context(BudgetPool::Instance());
+    for (int c = 0; c < schema->num_fields(); ++c) {
+      const auto field = schema->field(c);
+      // The driver gives it as text, or as text under a type of its own that says what PostgreSQL calls it.
+      const auto text_of = [](const arrow::Array& column) {
+        return column.type_id() == arrow::Type::EXTENSION ? static_cast<const arrow::ExtensionArray&>(column).storage() : arrow::MakeArray(column.data());
+      };
+      const auto& stored = field->type()->id() == arrow::Type::EXTENSION ? static_cast<const arrow::ExtensionType&>(*field->type()).storage_type() : field->type();
+      if (stored->id() != arrow::Type::STRING || mcp::adbc::detail::FieldMetadata(*field, "ADBC:postgresql:typname") != "numeric") continue;
+      int32_t whole = 1, scale = 0;
+      bool exact = true;
+      for (size_t b = 0; b < batches.size() && exact; ++b) {
+        const auto column = text_of(*batches[b]->column(c));
+        const auto& texts = static_cast<const arrow::StringArray&>(*column);
+        for (int64_t i = 0; i < texts.length() && exact; ++i) {
+          if (texts.IsNull(i)) continue;
+          std::string_view digits = texts.GetView(i);
+          if (digits.starts_with('-')) digits.remove_prefix(1);
+          const size_t point = std::min(digits.find('.'), digits.size());
+          const std::string_view after = digits.substr(std::min(point + 1, digits.size()));
+          const auto all_digits = [](std::string_view text) { return std::ranges::all_of(text, [](char d) { return d >= '0' && d <= '9'; }); };
+          exact = point > 0 && point <= 38 && after.size() <= 38 && all_digits(digits.substr(0, point)) && all_digits(after) && (point == digits.size() || !after.empty());
+          whole = std::max(whole, static_cast<int32_t>(point));
+          scale = std::max(scale, static_cast<int32_t>(after.size()));
+        }
+      }
+      if (!exact || whole + scale > arrow::Decimal128Type::kMaxPrecision) continue;
+      const auto decimal = arrow::field(field->name(), arrow::decimal128(whole + scale, scale), field->nullable());
+      for (auto& batch : batches) {
+        ARROW_ASSIGN_OR_RAISE(const auto numbers, arrow::compute::Cast(*text_of(*batch->column(c)), decimal->type(), arrow::compute::CastOptions::Safe(), &context));
+        ARROW_ASSIGN_OR_RAISE(batch, batch->SetColumn(c, decimal, numbers));
+      }
+      ARROW_ASSIGN_OR_RAISE(schema, schema->SetField(c, decimal));
+    }
+    if (schema == table.schema) return arrow::RecordBatchReader::Make(table.batches, table.schema);
+    for (auto& batch : batches) batch = arrow::RecordBatch::Make(schema, batch->num_rows(), batch->columns());
+    return arrow::RecordBatchReader::Make(std::move(batches), schema);
+  }
+
   /// Runs SQL over tables that are behind handles, whatever sources they came from: this is how those are joined.
   ///
   /// The tables are written into a DuckDB in memory that is only there for this call. It can reach no file, no network and
@@ -4452,11 +4497,13 @@ class Server {
         mcp::adbc::IngestOptions options;
         options.table = name;
         options.stop = call.stop;
+        if (source.local != nullptr) ARROW_ASSIGN_OR_RAISE(source.reader, WithExactNumbers(*source.local));
         if (const auto distinct = WithDistinctNames(*source.reader->schema())) {
           // The names of a stream cannot be changed, and those of a table can.
           if (source.local == nullptr) return Status::Invalid("Table '", name, "' has two columns of one name. Give them different names where it is made");
           BatchVector batches;
-          for (const auto& batch : source.local->batches) batches.push_back(arrow::RecordBatch::Make(distinct, batch->num_rows(), batch->columns()));
+          ARROW_ASSIGN_OR_RAISE(batches, source.reader->ToRecordBatches());
+          for (auto& batch : batches) batch = arrow::RecordBatch::Make(distinct, batch->num_rows(), batch->columns());
           ARROW_ASSIGN_OR_RAISE(source.reader, arrow::RecordBatchReader::Make(std::move(batches), distinct));
           std::string now;
           for (const auto& column : distinct->fields()) now += (now.empty() ? "" : ", ") + column->name();
@@ -4464,6 +4511,13 @@ class Server {
         }
         const auto written = mcp::adbc::IngestStream(*target, source.reader, options, /*validate=*/source.local == nullptr, BudgetPool::Instance());
         if (!written.ok()) return written.status().WithMessage("Table '", name, "': ", written.status().message());
+        // What the table is not as it was has to be said: the statement is about what is there now.
+        if (!written->remark.empty()) {
+          remark += std::format(" In '{}':{}", name, written->remark);
+          if (written->remark.find("written as text") != std::string::npos) {
+            remark += " What is text compares and sorts as text there, so 10 comes before 2: CAST it in the SQL, to DOUBLE or to a DECIMAL.";
+          }
+        }
       }
       return ExecuteSql(*target, std::string(sql), {max_rows, config_.max_result_bytes}, call.stop);
     }();
