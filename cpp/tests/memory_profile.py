@@ -33,7 +33,8 @@ The columns, in MB (10^6 bytes). From `code` to `other` they divide the moment a
            outside, every 10 ms, so it can miss the moment). A container is charged for that, and for the page cache
   code     RssFile: the program, its libraries and drivers   idle    RssAnon of this process before its first call
   shm      RssShmem: the pages of sealed shared memory that this process has touched through its mapping
-  pool     allocated from the server's pool: all that the two limits bound
+  pool     allocated from the server's pool. The two limits bound this and what is counted beside it without being
+           allocated there, such as shared memory that was read and what DuckDB may use
   arrow+   allocated from Arrow's default pool, but not through the server's
   malloc   handed out by malloc and not freed, beyond idle (and, with `system`, beyond Arrow's part). Database results
            are here, because their driver allocated them, and so is what drivers and engines work with
@@ -455,7 +456,7 @@ class Run:
         }
         if hook:
             arrow_in_malloc = peak["arrow"] if self.allocator == "system" else 0
-            row |= {"pool": peak["pool"], "arrow_more": peak["arrow"] - peak["pool"], "malloc": peak["malloc_used"] - start["malloc_used"] - arrow_in_malloc}
+            row |= {"pool": peak["pooled"], "arrow_more": peak["arrow"] - peak["pooled"], "malloc": peak["malloc_used"] - start["malloc_used"] - arrow_in_malloc}
             row["other"] = peak["anon"] - row["idle"] - row["pool"] - row["arrow_more"] - row["malloc"]
             row["named"] = 1 - abs(row["other"]) / peak["rss"]
             row["at_peak"], row["at_hold"], row["at_1s"] = peak, before(samples, marks["held"]), after(samples, marks["released"] + SECOND)
