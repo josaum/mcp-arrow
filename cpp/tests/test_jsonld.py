@@ -329,8 +329,9 @@ def test_a_row_is_named_by_an_absolute_iri(server, tmp_path):
                                ({"jsonldSubjectTemplate": "people/{n}", "jsonldContext": {"@base": "https://example.org/", "@vocab": "urn:x:"}}, "https://example.org/people/7")):
         found = triples(json.loads(text_of(subjects(**description))))
         assert (first, "7") in {(subject, thing) for _, subject, _, thing, _ in found} and len(found) == 4, found
-    cleared_base = subjects(jsonldSubjectTemplate="people/{n}", jsonldContext=[{"@base": "https://example.org/"}, {"@base": None}])
-    assert "Row 0 of the table has 'people/7' as an @id, where an absolute IRI" in text_of(cleared_base)
+    # A base that a later context takes back is none: the description is not taken, and the answer says why.
+    cleared_base = server.ok("query_database", {"uri": "sqlite://", "sql": rows, "jsonldSubjectTemplate": "people/{n}", "jsonldContext": [{"@base": "https://example.org/"}, {"@base": None}]})
+    assert "jsonldSubjectTemplate cannot give an absolute IRI" in text_of(cleared_base), text_of(cleared_base)
     for context, base in (([{"@base": "https://first.example/", "@vocab": "urn:x:"}, {"@base": "https://last.example/"}], "https://last.example/"),
                           ([{"@base": "https://first.example/"}, None, {"@base": "https://last.example/", "@vocab": "urn:x:"}], "https://last.example/")):
         found = triples(json.loads(text_of(subjects(jsonldSubjectTemplate="people/{n}", jsonldContext=context))))
