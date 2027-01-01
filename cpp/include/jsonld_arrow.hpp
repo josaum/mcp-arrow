@@ -1931,7 +1931,10 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
               ARROW_RETURN_NOT_OK(detail::ParseJson(value_parser, padded, "The JSON value", &document));
               const NestedContext& inside = term != nullptr && term->scoped ? scoped_context(nested_context, *term) : nested_context;
               if (term != nullptr && term->keyed && document.type() == simdjson::dom::element_type::OBJECT) {
-                for (const auto entry : simdjson::dom::object(document)) ARROW_RETURN_NOT_OK(validate_nested(validate_nested, entry.value, inside, false, {}));
+                // What is under the keys is what the term says of its values: IRIs, if it reads them as such.
+                for (const auto entry : simdjson::dom::object(document)) {
+                  ARROW_RETURN_NOT_OK(validate_nested(validate_nested, entry.value, inside, term->iri, keys[static_cast<size_t>(c)]));
+                }
               } else {
                 ARROW_RETURN_NOT_OK(validate_nested(validate_nested, document, inside, false, {}));
               }

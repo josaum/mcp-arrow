@@ -643,6 +643,15 @@ def test_a_context_that_makes_a_keyword_of_a_column(server, tmp_path):
         people = pa.table({column: [cell]}).replace_schema_metadata({"jsonld:context": json.dumps(linked)})
         said = server.refused("export_handle_jsonld", {"handleId": hold(server, tmp_path / f"{column}.arrow", people)})
         assert "has 'not a link' in field 'homepage'" in said, said
+    # A column that is such a map and is read as IRIs has its texts under the keys checked, as a column of texts has.
+    pages = {"@vocab": "http://schema.org/", "pages": {"@container": "@index", "@type": "@id"}}
+    for cell, fine in (({"home": "https://ada.example/", "work": "https://work.example/ada"}, True), ({"home": "https://ada.example/", "work": "not a link"}, False)):
+        by_index = pa.table({"pages": [cell]}).replace_schema_metadata({"jsonld:context": json.dumps(pages)})
+        held_pages = hold(server, tmp_path / f"pages-{fine}.arrow", by_index)
+        if fine:
+            assert {o for _, _, _, o, _ in triples(export(server, held_pages))} == {"https://ada.example/", "https://work.example/ada"}
+        else:
+            assert "has 'not a link' in field 'pages'" in server.refused("export_handle_jsonld", {"handleId": held_pages})
     indexed = pa.table({"byRole": [{"homepage": {"name": "Ada"}}]}).replace_schema_metadata({"jsonld:context": json.dumps(linked)})
     assert any(o == "Ada" for _, _, _, o, _ in triples(export(server, hold(server, tmp_path / "indexed.arrow", indexed))))
     # A file can say the same of itself. Its export is refused, and says why.
