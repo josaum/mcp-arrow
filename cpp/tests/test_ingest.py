@@ -157,7 +157,7 @@ def test_requests_that_cannot_be_carried_out(server, tmp_path):
     uri = f"sqlite:///{db}"
     handle = hold(server, PEOPLE, tmp_path / "people.arrow")
     for arguments, says in [
-        ({"columns": ["id", "nope"]}, "no single column named 'nope'"),
+        ({"columns": ["id", "nope"]}, "The source has no column named 'nope'"),
         ({"columns": ["id", "id"]}, "Two columns of the table would be named 'id'"),
         ({"columns": "id"}, "list of column names"),
         ({"rename": {"nope": "x"}}, "'rename' names 'nope'"),

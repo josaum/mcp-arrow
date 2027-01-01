@@ -1291,6 +1291,58 @@ inline arrow::Result<VerifiedContext> VerifyContext(std::string_view context_jso
 /// Whether a context says what a relative @id is relative to.
 inline bool HasBase(const VerifiedContext& context) { return context.json.find(R"("@base":")") != std::string::npos; }
 
+/// What a table's own context makes of its columns, as far as the context itself shows: for each name the keyword that it
+/// is another word for ("id": "@id"), or "@id" in `iris` if its values are read as IRIs ({"@type": "@id"}).
+///
+/// Then the values of that column are no values any more. They name the row, or its type, or other things, and a reader
+/// drops what is not a name: without a word, or with an error for the whole document.
+struct ColumnTerms {
+  std::vector<std::string> keywords;
+  std::vector<bool> iris;
+};
+
+inline ColumnTerms TermsOfColumns(const VerifiedContext& context, const std::vector<std::string>& names) {
+  using simdjson::dom::element_type;
+  ColumnTerms terms{std::vector<std::string>(names.size()), std::vector<bool>(names.size(), false)};
+  simdjson::dom::parser parser;
+  simdjson::dom::element document;
+  const simdjson::padded_string padded(context.json);
+  if (parser.parse(padded).get(document) != simdjson::SUCCESS) return terms;
+  const auto read = [&](simdjson::dom::element one) {
+    if (one.type() != element_type::OBJECT) return;
+    for (const auto member : simdjson::dom::object(one)) {
+      const auto name = std::find(names.begin(), names.end(), member.key);
+      if (name == names.end()) continue;
+      const size_t at = static_cast<size_t>(name - names.begin());
+      terms.keywords[at].clear();  // a later definition takes the place of an earlier one
+      terms.iris[at] = false;
+      std::string_view text;
+      if (member.value.get_string().get(text) == simdjson::SUCCESS) {
+        if (text.starts_with('@')) terms.keywords[at] = std::string(text);
+      } else if (member.value.type() == element_type::OBJECT) {
+        if (member.value.at_key("@id").get_string().get(text) == simdjson::SUCCESS && text.starts_with('@')) terms.keywords[at] = std::string(text);
+        if (member.value.at_key("@type").get_string().get(text) == simdjson::SUCCESS && text == "@id") terms.iris[at] = true;
+      }
+    }
+  };
+  if (document.type() == element_type::ARRAY) {
+    for (const auto one : simdjson::dom::array(document)) read(one);
+  } else {
+    read(document);
+  }
+  return terms;
+}
+
+/// Refuses a context that makes a keyword of a column.
+inline arrow::Status NoColumnIsAKeyword(const ColumnTerms& terms, const std::vector<std::string>& names) {
+  for (size_t c = 0; c < names.size(); ++c) {
+    if (terms.keywords[c].empty()) continue;
+    return arrow::Status::Invalid("The context calls column '", names[c], "' ", terms.keywords[c], ", so its values would not be values of the rows any more. ",
+                                  "Leave that term out of the context, or give the column another name; a subject template names the rows");
+  }
+  return arrow::Status::OK();
+}
+
 /// The checked context of a table, from its schema metadata. Nothing when the table has none.
 inline arrow::Result<std::optional<VerifiedContext>> VerifyAndExtractContext(const std::shared_ptr<const arrow::KeyValueMetadata>& metadata,
                                                                              const ContextPolicy& policy = {}) {
@@ -1489,6 +1541,9 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
   for (auto& key : keys) {
     if (LooksLikeKeyword(key)) key.insert(key.begin(), '_');  // after the names were told apart: this keeps them apart
   }
+  ColumnTerms terms{std::vector<std::string>(keys.size()), std::vector<bool>(keys.size(), false)};
+  if (context) terms = TermsOfColumns(*context, keys);
+  ARROW_RETURN_NOT_OK(NoColumnIsAKeyword(terms, keys));
   std::vector<std::string> types(keys.size());  // which the context written here gives the columns
   FastJsonWriter w(4096);
   w.WriteRaw("{\"@context\":");
@@ -1572,6 +1627,16 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
       next();
       w.WriteRaw(headers[static_cast<size_t>(c)]);
       const auto& reference = references[static_cast<size_t>(c)];
+      if (!reference && terms.iris[static_cast<size_t>(c)] && !HasBase(*context)) {
+        // The context reads these values as IRIs. A reader drops the statement of one that is none, and says nothing.
+        const auto items = detail::ListItems(*cell.array, cell.row);
+        for (int64_t k = 0; k < (items ? items->length() : 1); ++k) {
+          ARROW_ASSIGN_OR_RAISE(const auto text, items ? detail::CellText(*items, k, scratch) : detail::CellText(*cell.array, cell.row, scratch));
+          if (!text || detail::IsNodeName(*text)) continue;
+          return arrow::Status::Invalid("Row ", written, " of the table has '", text->substr(0, 64), "' in column '", keys[static_cast<size_t>(c)],
+                                        "', which the context reads as an IRI (\"@type\": \"@id\"): an absolute IRI (https://example.org/7) or a blank node label (_:b0) belongs there");
+        }
+      }
       if (!reference) {
         // Where the context written here cannot say the datatype, each value says its own: that of a union depends on
         // the row, and a column named "urn" has no term. With a context of the table's own, only a number does that JSON

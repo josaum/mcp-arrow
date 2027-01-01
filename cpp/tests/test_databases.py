@@ -839,11 +839,12 @@ def test_a_load_into_sqlite_waits_for_another(server, tmp_path, producer, mode, 
 def test_a_database_in_memory_is_no_place_for_a_table(server, tmp_path, need):
     handle = hold(server, numbers(3), tmp_path / "n.arrow")
     # SQLite reads escapes in a name, and ends a part of it at %00. A table would be gone under any of these.
-    odd = ("file:x?mode=memory%00ignored", "file::memory:%00tail", "file:x?mode=%6demory", "file:x?%6dode=memory", "file:x?mode=rwc&mode=memory")
+    odd = ("file:x?mode=memory%00ignored", "file::memory:%00tail", "file:x?mode=%6demory", "file:x?%6dode=memory", "file:x?mode=rwc&mode=memory",
+           "file:", "?cache=private", "file:%00abc", "file://localhost")  # and without a path, a database that SQLite removes at the end
     for uri in ("sqlite://", "sqlite://:memory:", "sqlite://file:x?mode=memory", "duckdb://", "duckdb://:memory:", *(f"sqlite://{name}" for name in odd)):
         assert "gone when this call ends" in server.refused("ingest_arrow_handle", {"handleId": handle, "uri": uri, "table": "t", "releaseSourceHandle": True}), uri
     # And one that only looks like it is a file, where the rows stay.
-    kept = f"sqlite://file:{tmp_path}/kept.db?mode=memory&mode=rwc"
+    kept = f"sqlite://file:{tmp_path}/kept.db?mode=memory&mode=rwc&vfs=memdb&vfs=unix"
     server.ok("ingest_arrow_handle", {"handleId": handle, "uri": kept, "table": "t"})
     assert sqlite3.connect(tmp_path / "kept.db").execute("select count(*) from t").fetchall() == [(3,)]
     assert server.ok("export_handle_jsonld", {"handleId": handle})  # and the handle is still there
@@ -949,6 +950,19 @@ def test_a_question_that_changes_data_and_is_stopped(server, request, which):
     assert "cut at maxRows=5" in said and "stopped" not in said, said
 
 
+def test_mysql_values_that_are_none_elsewhere(server, maria):
+    """A date of zeros, and a time of more than a day: the driver fails the whole query over one. The answer says how to ask around it."""
+    maria.run("drop table if exists odd")
+    maria.run("create table odd (id int, d date, t time)")
+    maria.run("insert ignore into odd values (1, '2024-05-01', '08:30:00'), (2, '0000-00-00', '25:00:00')")  # MySQL takes the date of zeros with a warning
+    said = server.refused("query_database", {"uri": maria.uri, "sql": "select id, d from odd"})
+    assert "zero datetime" in said and "NULLIF(column, 0) in the SQL leaves them out" in said, said
+    said = server.refused("query_database", {"uri": maria.uri, "sql": "select id, t from odd"})
+    assert "A TIME in MySQL can be more than a day" in said and "CAST(column AS CHAR)" in said, said
+    found = server.ok("query_database", {"uri": maria.uri, "sql": "select id, nullif(d, 0) as d, cast(t as char) as t from odd order by id"})
+    assert '{"id":2,"d":null,"t":"25:00:00"}' in text_of(found), text_of(found)
+
+
 def test_mysql_gives_the_first_result_of_a_procedure(server, maria):
     maria.run("drop procedure if exists two")
     maria.run("create procedure two() begin select 1 as a; select 2 as b, 3 as c; end")
@@ -999,6 +1013,38 @@ def test_sqlite_columns_change_their_type(server, tmp_path):
     assert "returned no table" in text_of(server.ok("query_database", {"uri": f"sqlite:///{db}", "sql": trigger}))  # so the one above was not made
     # And stops at a NUL, in a statement as in a name.
     assert "NUL" in server.refused("query_database", {"uri": f"sqlite:///{db}", "sql": "delete from t\0 where id = 1"})
+
+
+def test_sqlite_whole_numbers_beside_real_ones(server, tmp_path):
+    """Such a column comes as doubles, which hold no whole number beyond 2^53: 9007199254740993 would arrive as 9007199254740992."""
+    uri = f"sqlite:///{tmp_path}/pay.db"
+    with sqlite3.connect(tmp_path / "pay.db") as connection:
+        connection.execute("create table pay (id integer primary key, amount numeric, fine numeric)")
+        connection.executemany("insert into pay (amount, fine) values (?, ?)", [(9007199254740993, 1e300), (1234567890123456789, 2.5), (0.5, 3)])
+        connection.executemany("insert into pay (amount, fine) values (?, ?)", [(n, n) for n in range(3000)])
+    ask = lambda sql: server.tool("query_database", {"uri": uri, "sql": sql, "previewRows": 3})  # noqa: E731
+    for sql in ("select amount from pay order by id", "select amount from pay order by id desc"):  # the real one in the first rows, and after them
+        said = text_of(ask(sql))
+        assert "Column 'amount' has whole numbers beyond 2^53 next to real numbers" in said and "CAST(... AS TEXT)" in said, said
+    assert '{"fine":1e+300}' in text_of(server.ok("query_database", {"uri": uri, "sql": "select fine from pay order by id", "previewRows": 3}))  # large, and real
+    assert '{"amount":"9007199254740993"}' in text_of(server.ok("query_database", {"uri": uri, "sql": "select cast(amount as text) as amount from pay order by id"}))
+    assert '{"amount":"9007199254740993"}' in text_of(server.ok("query_database", {"uri": uri, "sql": "select amount from pay where id < 3"}))  # whole numbers only
+
+
+def test_two_columns_of_one_name_are_told_apart(server, tmp_path):
+    """A join selects "id" twice. The answer calls the second one id_2, and that is its name for a load as well."""
+    uri = f"sqlite:///{tmp_path}/shop.db"
+    with sqlite3.connect(tmp_path / "shop.db") as connection:
+        connection.executescript("create table a (id integer, name text); create table b (id integer, a_id integer, name text); insert into a values (1, 'Ada'); insert into b values (7, 1, 'order');")
+    joined = server.ok("query_database", {"uri": uri, "sql": "select * from a join b on b.a_id = a.id"})
+    assert '{"id":1,"name":"Ada","id_2":7,"a_id":1,"name_2":"order"}' in text_of(joined)
+    handle = joined["structuredContent"]["handleId"]
+    server.ok("ingest_arrow_handle", {"handleId": handle, "uri": uri, "table": "whole", "mode": "create"})
+    server.ok("ingest_arrow_handle", {"handleId": handle, "uri": uri, "table": "part", "mode": "create", "columns": ["id_2", "name"], "rename": {"id_2": "order_id"}})
+    with sqlite3.connect(tmp_path / "shop.db") as connection:
+        assert connection.execute("select id, name, id_2, a_id, name_2 from whole").fetchall() == [(1, "Ada", 7, 1, "order")]
+        assert connection.execute("select order_id, name from part").fetchall() == [(7, "Ada")]
+    assert "The source has no column named 'id_3'" in server.refused("ingest_arrow_handle", {"handleId": handle, "uri": uri, "table": "none", "columns": ["id_3"]})
 
 
 def test_sqlite_numbers_beside_texts(server, tmp_path):
@@ -1167,10 +1213,10 @@ def test_calls_that_never_end_do_not_keep_others_waiting(server, tmp_path):
         server.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": call}})
     answer = server.read()
     assert answer["id"] == waiting and '{"one":1}' in text_of(answer["result"])
+    # Their client has given them up, so the server does not stay for them, and does not call its end a failure. It says what it left.
     server.process.terminate()
-    assert server.process.wait(20) == 1
-    # The one that was answered counts as well if its thread has not put it away yet.
-    assert re.search("[89] calls were still running when the signal to stop came, and got no answer. 8 did not stop.", server.stderr()), server.stderr()
+    assert server.process.wait(20) == 0
+    assert "8 calls were cancelled and had not stopped when the server left." in server.stderr(), server.stderr()
 
 
 def test_a_connection_that_breaks(server, postgresql, producer):

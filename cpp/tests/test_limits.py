@@ -700,3 +700,41 @@ def test_a_write_waits_for_a_reader(server, tmp_path):
     assert not answers_to(server, writes)[writes[0]].get("isError")
     assert reader.execute("select count(*) from t").fetchall() == [(2,)]
     reader.close()
+
+
+def test_a_call_that_is_cancelled_keeps_no_handle(start, tmp_path):
+    """Whenever the cancellation comes: a handle that nobody was told of would hold memory for a lease, and push out those in use."""
+    table = pa.table({"n": pa.array(range(2_000_000), pa.int64())})
+    with pa.ipc.new_file(tmp_path / "n.arrow", table.schema) as writer:
+        writer.write_table(table)
+    server = start()
+    offer = {EXT: {"version": "1.0.0", "transports": ["shm-memfd"]}}
+    scan = {"name": "scan_object_storage", "arguments": {"uri": str(tmp_path / "n.arrow"), "previewRows": 0}}
+    began = time.monotonic()
+    assert server.ok("scan_object_storage", scan["arguments"], meta=offer)
+    took, answered = time.monotonic() - began, 1
+    for step in range(24):  # from at once to after the answer
+        call = server.post("tools/call", scan, meta=offer)
+        time.sleep(took * step / 16)
+        server.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": call}})
+        after = server.post("tools/call", {"name": "query_database", "arguments": {"uri": "sqlite://", "sql": "select 1"}})
+        while (answer := server.read())["id"] != after:  # calls run side by side, so the scan may be answered first, or never
+            answered += answer["id"] == call and not answer["result"].get("isError")
+    links = [os.readlink(f"/proc/{server.process.pid}/fd/{fd}") for fd in os.listdir(f"/proc/{server.process.pid}/fd")]
+    assert sum("memfd:mcp-arrow" in link for link in links) == answered, (answered, links)
+
+
+def test_a_table_of_small_batches_is_sent_as_it_is(server, tmp_path):
+    """Rows go out a few megabytes at a time, so a large batch is cut. Small ones are not: that would be a message for every few rows."""
+    batch = pa.record_batch({"x": pa.array([b"x" * 800] * 100)})  # 80 kB
+    with pa.ipc.new_file(tmp_path / "small.arrow", batch.schema) as writer:
+        for _ in range(500):  # 40 MB
+            writer.write_batch(batch)
+    wide = pa.record_batch({"x": pa.array([b"x" * (1 << 20)] * 24)})  # 24 MB in one
+    with pa.ipc.new_file(tmp_path / "wide.arrow", wide.schema) as writer:
+        writer.write_batch(wide)
+    for name, rows, most in (("small", 50_000, 500), ("wide", 24, 24)):
+        held = server.ok("scan_object_storage", {"uri": str(tmp_path / f"{name}.arrow"), "previewRows": 0})["structuredContent"]
+        sizes = [chunk.data.num_rows for chunk in flight.connect(held["flightLocation"]).do_get(flight.Ticket(held["handleId"].encode()))]
+        assert sum(sizes) == rows and len(sizes) <= most, (name, len(sizes))
+        assert name == "small" or max(sizes) <= 4, sizes  # about 4 MB at a time

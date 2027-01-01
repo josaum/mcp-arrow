@@ -407,3 +407,13 @@ def test_a_version_that_is_no_text(server):
     server.send({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": 20260728}}})
     refused = server.read()
     assert refused["error"]["code"] == -32602 and "['io.modelcontextprotocol/protocolVersion'] must be a string" in refused["error"]["message"]
+
+
+def test_a_cancelled_call_is_not_waited_for_when_the_input_ends(start):
+    """SQLite cannot be interrupted. A call that its client has given up is no reason to stay for the whole of --drain-seconds, nor to call the end a failure."""
+    server = start("--drain-seconds", 600)
+    endless = server.post("tools/call", {"name": "query_database", "arguments": {"uri": "sqlite://", "sql": "with recursive c(i) as (select 1 union all select i + 1 from c) select count(*) from c"}})
+    assert server.ok("query_database", ONE)  # which shows that the first one is running
+    server.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": endless}})
+    assert server.ok("query_database", ONE)
+    assert server.close(timeout=120) == 0 and "1 call was cancelled and had not stopped when the server left." in server.stderr()

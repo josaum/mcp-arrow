@@ -393,12 +393,14 @@ void TestTargets() {
                              "sqlite://file:/data/x.db?cache=shared&mode=memory", "sqlite://file:name?mode=memory#part",
                              // as SQLite reads escapes: %6d is an m, and a part ends at %00
                              "sqlite://file:out.db?mode=memory%00ignored", "sqlite://file::memory:%00tail", "sqlite://file:out.db?mode=%6demory", "sqlite://file:out.db?%6dode=memory",
-                             "sqlite://file:%3amemory%3A", "sqlite://file:out.db?mode=rwc&mode=memory", "sqlite://file:out.db?vfs=memdb", "sqlite://file:out.db?mode%00x=memory"}) {
+                             "sqlite://file:%3amemory%3A", "sqlite://file:out.db?mode=rwc&mode=memory", "sqlite://file:out.db?vfs=memdb", "sqlite://file:out.db?vfs=unix&vfs=memdb", "sqlite://file:out.db?mode%00x=memory",
+                             // without a path, SQLite makes a database for the connection and removes it at the end
+                             "sqlite://file:", "sqlite://?cache=private", "sqlite://file:%00abc", "sqlite://file://localhost", "sqlite://file://", "sqlite://file:?mode=rwc"}) {
     CHECK(MUST(ResolveTarget(memory)).in_memory);
   }
   for (const char* file : {"sqlite:///data/x.db", "sqlite://file:/data/x.db", "sqlite://file:/data/x.db?notmode=memory", "sqlite://file:/data/x.db?x=mode=memory",
                            "sqlite://file:/data/x.db#mode=memory", "sqlite://file::memory:tail", "sqlite://file:/data/mode=memory", "sqlite://file:/data/x.db?mode=memoryx",
-                           "sqlite://file:/data/x.db?mode=memory&mode=rwc", "sqlite://file:/data/x.db?mode=%00memory", "sqlite://file:/data/x.db?mode=memor%79%7a"}) {
+                           "sqlite://file:/data/x.db?mode=memory&mode=rwc", "sqlite://file:/data/x.db?mode=%00memory", "sqlite://file:/data/x.db?mode=memor%79%7a", "sqlite://file:/data/x.db?vfs=memdb&vfs=unix", "sqlite://file://localhost/data/x.db", "sqlite://file:///data/x.db"}) {
     CHECK(!MUST(ResolveTarget(file)).in_memory);
   }
   using Options = std::vector<std::pair<std::string, std::string>>;

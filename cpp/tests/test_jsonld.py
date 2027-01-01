@@ -6,6 +6,7 @@ import decimal
 import hashlib
 import json
 import math
+import os
 import sqlite3
 import urllib.parse
 import urllib.request
@@ -591,3 +592,33 @@ def test_a_list_is_no_part_of_an_iri(server, need):
     held = server.ok("query_database", {"uri": "duckdb://", "sql": "select [1, 2] as id, 'x' as name", "jsonldSubjectTemplate": "https://example.org/{id}"})
     assert "uses 'id', and a value of type list<" in text_of(held) and "has no text for an IRI" in text_of(held)
     assert "It is held without the JSON-LD description" in text_of(held) and held["structuredContent"]["rowCount"] == 1
+
+
+def test_a_context_that_makes_a_keyword_of_a_column(server, tmp_path):
+    """Contexts like schema.org's call @id "id". Over a table with a column id, its values would name the rows, and a reader gives up on a number there."""
+    context = {"@vocab": "http://schema.org/", "id": "@id", "kind": {"@id": "@type"}}
+    for sql, column in (("select 1 as id, 'Ada' as name", "id"), ("select 'x y' as kind, 'Ada' as name", "kind")):
+        held = server.ok("query_database", {"uri": "sqlite://", "sql": sql, "jsonldContext": context})
+        assert f"It is held without the JSON-LD description, which does not fit it: The context calls column '{column}' @" in text_of(held), text_of(held)
+        assert jsonld.to_rdf(export(server, held["structuredContent"]["handleId"]))  # as a table without one
+    fine = server.ok("query_database", {"uri": "sqlite://", "sql": "select 1 as n, 'Ada' as name", "jsonldContext": context, "jsonldSubjectTemplate": "https://example.org/p/{n}"})
+    assert "description" not in text_of(fine) and len(triples(export(server, fine["structuredContent"]["handleId"]))) == 2
+    # A file can say the same of itself. Its export is refused, and says why.
+    table = pa.table({"id": [1], "name": ["Ada"]}).replace_schema_metadata({"jsonld:context": json.dumps(context)})
+    assert "The context calls column 'id' @id" in server.refused("export_handle_jsonld", {"handleId": hold(server, tmp_path / "own.arrow", table)})
+
+
+def test_a_column_that_its_context_reads_as_iris(server, tmp_path):
+    """{"@type": "@id"} says that the values of a column name things. A reader drops the statement of one that names nothing, so that is said."""
+    context = json.dumps({"@vocab": "https://example.org/", "homepage": {"@type": "@id"}, "friends": {"@type": "@id"}})
+    def held(homepages, friends):
+        table = pa.table({"name": ["Ada", "Bob"][:len(homepages)], "homepage": homepages, "friends": friends})
+        return hold(server, tmp_path / f"{len(os.listdir(tmp_path))}.arrow", table.replace_schema_metadata({"jsonld:context": context}))
+
+    good = export(server, held(["https://ada.example/", None], [["https://example.org/p/2", "_:b7"], []]))
+    links = sorted((p, o) for _, _, p, o, _ in triples(good) if "name" not in p)  # a reader gives blank nodes names of its own
+    assert links[1:] == [("https://example.org/friends", "https://example.org/p/2"), ("https://example.org/homepage", "https://ada.example/")]
+    assert links[0][0] == "https://example.org/friends" and links[0][1].startswith("_:") and len(links) == 3
+    said = server.refused("export_handle_jsonld", {"handleId": held(["https://ada.example/", "not a link"], [[], []])})
+    assert "Row 1 of the table has 'not a link' in column 'homepage', which the context reads as an IRI" in said, said
+    assert "has 'bob' in column 'friends'" in server.refused("export_handle_jsonld", {"handleId": held(["https://ada.example/"], [["_:b1", "bob"]])})
