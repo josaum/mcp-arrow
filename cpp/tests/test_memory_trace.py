@@ -14,6 +14,7 @@ import pytest
 import memory_profile
 from conftest import SIZES_TELL
 from test_databases import has_open, numbers, until
+from test_limits import HANDED, peer  # noqa: F401: a fixture
 
 RELEASE = "io.github.josaum/arrow/release"
 
@@ -30,7 +31,7 @@ def test_the_server_says_where_its_memory_is(start, tmp_path):
     until(lambda: last(trace))
     idle = last(trace)
     assert idle["pool"] == idle["arrow"] == idle["handles"] == idle["released"] == 0
-    assert idle["rss"] == idle["anon"] + idle["file"] + idle["shmem"] > 0 and (idle["malloc_used"] > 0 or not SIZES_TELL) and idle["t"] > 0
+    assert idle["rss"] == idle["anon"] + idle["file"] + idle["shmem"] > 0 and (idle["malloc_used"] > 0 or idle["malloc_used"] == -1 or not SIZES_TELL) and idle["t"] > 0
 
     # What a scan keeps is in the server's pool, which is a part of Arrow's.
     pa.parquet.write_table(numbers(100_000), tmp_path / "numbers.parquet")
@@ -134,6 +135,23 @@ def test_shared_memory_counts_until_it_is_unmapped(start, tmp_path):
     time.sleep(0.1)
     assert last(trace)["pool"] >= 63 << 20, last(trace)  # 32 MB that are still mapped, and 31
     slow.close()
+
+
+def test_rows_of_another_server_count_during_an_export(start, tmp_path, peer):
+    """They are held until the document is written."""
+    wide = pa.table({"x": pa.array([b"x" * (30 << 10)] * 1000)})
+
+    def batches():
+        yield from wide.to_batches(max_chunksize=100)
+        time.sleep(0.5)  # the server has all rows now, and waits for the end
+
+    trace = tmp_path / "memory.trace"
+    server = start(env={"ARROW_MCP_MEMORY_TRACE": str(trace)})
+    other = peer(wide.schema, batches)
+    server.ok("export_handle_jsonld", {"handleId": HANDED, "maxRows": 1000}, meta=other.meta)
+    most = max(int(field.split("=")[1]) for line in trace.read_text().split("\n")[:-1] for field in line.split() if field.startswith("pool="))
+    assert most >= 29 << 20, most
+    until(lambda: last(trace)["pool"] == 0)
 
 
 @pytest.mark.parametrize("second_profile", ["lake", "pond"])

@@ -2621,7 +2621,6 @@ Result<Fetched> ReadFiles(const Reading& reading, Files files, Limits limits, si
   struct Rows {
     BatchVector batches;
     std::shared_ptr<mcp::results::Account> account;  // for those of their buffers that did not come from BudgetPool
-    mcp::results::BufferLedger counted{true};        // and which those are
   };
   struct Ahead {
     Piece piece;
@@ -2635,9 +2634,10 @@ Result<Fetched> ReadFiles(const Reading& reading, Files files, Limits limits, si
   others.options->pool = BudgetPool::Modest();
   const auto read_ahead = [&others](const Piece& piece) -> Result<Rows> {
     Rows rows{.batches = {}, .account = BudgetPool::Modest()->Open()};
+    mcp::results::BufferLedger counted(true);
     Status room;
     ARROW_RETURN_NOT_OK(ReadPiece(others, piece, [&](std::shared_ptr<arrow::RecordBatch> batch) {
-      room = rows.account->Grow(rows.counted.Add(*batch, [&](const arrow::Buffer& buffer) { return mcp::results::IsForeign(buffer, others.options->pool); }));
+      room = rows.account->Grow(counted.Add(*batch, [&](const arrow::Buffer& buffer) { return mcp::results::IsForeign(buffer, others.options->pool); }));
       rows.batches.push_back(std::move(batch));
       return room.ok();
     }));
@@ -2698,8 +2698,10 @@ Result<Fetched> ReadFiles(const Reading& reading, Files files, Limits limits, si
         ARROW_RETURN_NOT_OK(ReadPiece(reading, next.piece, take));
       } else {
         ARROW_RETURN_NOT_OK(rows.status());
+        // Batches can share buffers. The collector counts one with the first batch that has it, so that is when it is given up.
+        mcp::results::BufferLedger handed(true);
         for (size_t i = 0; i < rows->batches.size() && !full; ++i) {
-          rows->account->Shrink(rows->counted.Remove(*rows->batches[i]));  // the collector counts it from here on
+          rows->account->Shrink(handed.Add(*rows->batches[i], [&](const arrow::Buffer& buffer) { return mcp::results::IsForeign(buffer, reading.options->pool); }));
           take(std::move(rows->batches[i]));
         }
       }
@@ -4145,8 +4147,8 @@ class Server {
     }
     auto source = OpenSource(call, id);
     if (!source.ok()) return ToolError(call, source.status().message());
-    BatchVector fetched;
-    const BatchVector* batches = &fetched;
+    Fetched fetched;  // and what counts it, until the document is written
+    const BatchVector* batches = &fetched.batches;
     int64_t rows = 0;  // of the table, or as many of them as were read
     if (source->local) {
       batches = &source->local->batches;
@@ -4154,7 +4156,7 @@ class Server {
     } else {
       // Another server's table: read no more than tells whether it goes on after the rows to write, check it first, and
       // hold no more of it than of any result.
-      Collector collector({options.max_rows + 1, config_.max_result_bytes}, BudgetPool::Instance());
+      Collector collector({options.max_rows + 1, config_.max_result_bytes}, BudgetPool::Instance(), Origin::kArrow, BudgetPool::Instance()->Open());
       for (bool room = true; room && rows <= options.max_rows;) {
         std::shared_ptr<arrow::RecordBatch> batch;
         if (const Status read = source->reader->ReadNext(&batch); !read.ok()) return ToolError(call, read.message());
@@ -4163,8 +4165,9 @@ class Server {
         rows += batch->num_rows();
         room = collector.Add(std::move(batch));
       }
-      fetched = collector.Finish(source->reader->schema()).batches;
-      if (fetched.empty() && rows > 0) return ToolError(call, "The first row alone takes more memory than a result may take here. Read the table by its handle instead");
+      if (!collector.failure().ok()) return ToolError(call, collector.failure().message());
+      fetched = collector.Finish(source->reader->schema());
+      if (fetched.batches.empty() && rows > 0) return ToolError(call, "The first row alone takes more memory than a result may take here. Read the table by its handle instead");
     }
     options.max_bytes = kExportBytes;
     mcp::jsonld_arrow::DecodeReport report;
