@@ -29,7 +29,9 @@ printf '%s\n' \
   | cpp/build/arrow_mcp_server; echo "exit $?"
 ```
 
-Expect two lines of JSON, `{"answer":42}` in the second, and `exit 0` when the input ends.
+Expect two JSON-RPC responses. In the response with `id` 2, `result.content[0].text` includes the
+preview `{"answer":42}`; `result.structuredContent` contains metadata such as `handleId`, `rowCount`,
+and `columns`. Expect `exit 0` when the input ends after the calls finish.
 
 Flows worth driving:
 
@@ -37,7 +39,9 @@ Flows worth driving:
   Arrow or CSV file, then `export_handle_jsonld` or `ingest_arrow_handle` with the `handleId` of the answer.
 - Wrong input: an unknown option (`exit 2` and a line on stderr), a tool argument of the wrong type
   (`isError` with a sentence that names it).
-- Ways out: end of input, SIGTERM (both `exit 0`), and a call that is still running when the input ends.
+- Ways out: end of input and SIGTERM (normally `exit 0`), and a call that is still running when the input ends.
+  SIGTERM exits with 1 if a running call does not stop within three seconds; input ending also exits with 1
+  if a call exceeds `--drain-seconds`.
 
 ## Gotchas
 
