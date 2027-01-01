@@ -1326,7 +1326,11 @@ inline ColumnTerms TermsOfColumns(const VerifiedContext& context, const std::vec
     }
   };
   if (document.type() == element_type::ARRAY) {
-    for (const auto one : simdjson::dom::array(document)) read(one);
+    for (const auto one : simdjson::dom::array(document)) {
+      // A null among the contexts takes back all that the ones before it have said.
+      if (one.is_null()) terms = ColumnTerms{std::vector<std::string>(names.size()), std::vector<bool>(names.size(), false)};
+      read(one);
+    }
   } else {
     read(document);
   }

@@ -603,6 +603,9 @@ def test_a_context_that_makes_a_keyword_of_a_column(server, tmp_path):
         assert jsonld.to_rdf(export(server, held["structuredContent"]["handleId"]))  # as a table without one
     fine = server.ok("query_database", {"uri": "sqlite://", "sql": "select 1 as n, 'Ada' as name", "jsonldContext": context, "jsonldSubjectTemplate": "https://example.org/p/{n}"})
     assert "description" not in text_of(fine) and len(triples(export(server, fine["structuredContent"]["handleId"]))) == 2
+    # A null among several contexts takes back what those before it said: "id" is an ordinary word after it.
+    again = server.ok("query_database", {"uri": "sqlite://", "sql": "select 1 as id, 'Ada' as name", "jsonldContext": [{"id": "@id"}, None, {"@vocab": "http://schema.org/"}]})
+    assert "description" not in text_of(again) and {p for _, _, p, _, _ in triples(export(server, again["structuredContent"]["handleId"]))} == {"http://schema.org/id", "http://schema.org/name"}
     # A file can say the same of itself. Its export is refused, and says why.
     table = pa.table({"id": [1], "name": ["Ada"]}).replace_schema_metadata({"jsonld:context": json.dumps(context)})
     assert "The context calls column 'id' @id" in server.refused("export_handle_jsonld", {"handleId": hold(server, tmp_path / "own.arrow", table)})
