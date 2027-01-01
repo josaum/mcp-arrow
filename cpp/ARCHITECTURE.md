@@ -7,7 +7,7 @@ This document explains how the server is put together and why. It is for someone
 A language model is good at deciding which data to look at and poor at carrying it. The server lets a model run SQL, read files and load tables while the bulk of the rows stays out of the model's context:
 
 - A tool call returns a short **summary** (row count, schema, a few preview rows) and a **handle**.
-- The full result stays in the server. A client fetches it over a separate **data plane**, or passes the handle to the next tool. Only the preview rows are in the answer; a result under the inline threshold has all its rows there.
+- The full result stays in the server. A client fetches it over a separate **data plane**, or passes the handle to the next tool. Only the preview rows are in the answer. A result under the inline threshold has all its rows there, unless they take too much as JSON (more than 1 MiB and more than eight times the threshold), in which case it goes by handle like any other.
 
 Goals, in the order they win when they conflict:
 
