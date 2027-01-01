@@ -2557,13 +2557,34 @@ class ArrowFileOrStream final : public arrow::dataset::IpcFileFormat {
   Result<bool> IsSupported(const arrow::dataset::FileSource& source) const override { return Inspect(source).ok(); }
 };
 
-/// Whether texts or bytes are stored as views somewhere in a type. To concatenate such a column copies the views, and
-/// leaves what they point at where it is.
+/// Whether texts or bytes are stored as views somewhere in the rows of a type. To concatenate such a column copies the
+/// views, and leaves what they point at where it is. The values of a dictionary are not rows: they came in a message of
+/// their own, and the batches of a stream share them.
 bool HasViews(const arrow::DataType& type) {
   if (arrow::is_binary_view_like(type.id())) return true;
-  if (type.id() == arrow::Type::DICTIONARY) return HasViews(*static_cast<const arrow::DictionaryType&>(type).value_type());
+  if (type.id() == arrow::Type::DICTIONARY) return false;
   if (type.id() == arrow::Type::EXTENSION) return HasViews(*static_cast<const arrow::ExtensionType&>(type).storage_type());
   return std::ranges::any_of(type.fields(), [](const auto& field) { return HasViews(*field->type()); });
+}
+
+/// The same values in memory of their own, with the dictionaries that they had. A copy of every buffer would copy a
+/// dictionary once for each batch, which can be most of a stream. So a column without views is concatenated, which leaves
+/// its dictionary where it is, and a struct is copied part by part. Only what has views is copied buffer by buffer. That
+/// still takes a dictionary along where views and a dictionary are the items of one list or map.
+Result<std::shared_ptr<arrow::Array>> DetachedColumn(const std::shared_ptr<arrow::Array>& column, arrow::MemoryPool* pool) {
+  if (!HasViews(*column->type())) return arrow::Concatenate({column}, pool);
+  if (column->type_id() == arrow::Type::STRUCT && HasDictionary(*column->type())) {
+    const auto& rows = static_cast<const arrow::StructArray&>(*column);
+    arrow::ArrayVector parts;
+    for (int i = 0; i < rows.num_fields(); ++i) {
+      ARROW_ASSIGN_OR_RAISE(auto part, DetachedColumn(rows.field(i), pool));  // as long as the struct, and from where it begins
+      parts.push_back(std::move(part));
+    }
+    std::shared_ptr<arrow::Buffer> valid;
+    if (rows.null_bitmap_data() != nullptr) ARROW_ASSIGN_OR_RAISE(valid, arrow::internal::CopyBitmap(pool, rows.null_bitmap_data(), rows.offset(), rows.length()));
+    return std::make_shared<arrow::StructArray>(rows.type(), rows.length(), std::move(parts), std::move(valid), rows.null_count());
+  }
+  return column->CopyTo(arrow::CPUDevice::memory_manager(pool));
 }
 
 /// The same rows in memory of their own. The batches of a stream are pieces of the message that they came in, and keep
@@ -2572,12 +2593,7 @@ Result<std::shared_ptr<arrow::RecordBatch>> Detached(const arrow::RecordBatch& b
   arrow::ArrayVector columns;
   columns.reserve(static_cast<size_t>(batch.num_columns()));
   for (const auto& column : batch.columns()) {
-    std::shared_ptr<arrow::Array> copy;
-    if (HasViews(*column->type())) {
-      ARROW_ASSIGN_OR_RAISE(copy, column->CopyTo(arrow::CPUDevice::memory_manager(pool)));  // every buffer, and a dictionary with them
-    } else {
-      ARROW_ASSIGN_OR_RAISE(copy, arrow::Concatenate({column}, pool));
-    }
+    ARROW_ASSIGN_OR_RAISE(auto copy, DetachedColumn(column, pool));
     columns.push_back(std::move(copy));
   }
   return arrow::RecordBatch::Make(batch.schema(), batch.num_rows(), std::move(columns));
@@ -2732,7 +2748,7 @@ class ArrowRows {
     if (next_ == nullptr && open_.stream == nullptr) ARROW_RETURN_NOT_OK(Open());
     std::shared_ptr<arrow::RecordBatch> batch;
     if (open_.stream != nullptr) {
-      const std::string name = std::filesystem::path(file_->source().path()).filename().string();
+      const std::string path = file_->source().path(), name = std::filesystem::path(path).filename().string();
       if (const Status read = open_.stream->ReadNext(&batch); !read.ok()) {
         if (read.IsOutOfMemory() || read.IsCancelled()) return read;
         return read.WithMessage("The Arrow stream '", name, "' could not be read to its end (", read.message(), "). It may have been cut short, or is still being written");
@@ -2741,7 +2757,7 @@ class ArrowRows {
         ended_ = true;
         if (!open_.HasEnd()) {
           const std::lock_guard lock(reading_.notes->mutex);
-          reading_.notes->cut.insert(name);
+          reading_.notes->cut.insert(path);
         }
         return nullptr;
       }
@@ -3486,8 +3502,14 @@ Result<Fetched> ScanFiles(std::string uri, std::string_view format_name, const s
   }
   if (const std::lock_guard lock(reading.notes->mutex); !reading.notes->cut.empty()) {
     const auto& cut = reading.notes->cut;
+    // By the name of the file, and with its directory where two of them have one name.
+    const auto file = [](const std::string& path) { return std::filesystem::path(path).filename().string(); };
     std::string names;
-    for (auto name = cut.begin(); name != cut.end() && std::distance(cut.begin(), name) < 3; ++name) names += (names.empty() ? "" : ", ") + *name;
+    for (auto name = cut.begin(); name != cut.end() && std::distance(cut.begin(), name) < 3; ++name) {
+      const bool alone = std::ranges::count_if(cut, [&](const std::string& other) { return file(other) == file(*name); }) == 1;
+      const auto whole = std::filesystem::path(*name);
+      names += (names.empty() ? "" : ", ") + (alone ? file(*name) : (whole.parent_path().filename() / whole.filename()).string());
+    }
     if (cut.size() > 3) names += std::format(" and {} more", cut.size() - 3);
     remark += std::format(" {} no end marker, so {} may have been cut short and lack rows: {}.", cut.size() == 1 ? "An Arrow stream has" : "Some Arrow streams have",
                           cut.size() == 1 ? "it" : "they", names);
@@ -4465,6 +4487,8 @@ class Server {
       };
       const auto& stored = field->type()->id() == arrow::Type::EXTENSION ? static_cast<const arrow::ExtensionType&>(*field->type()).storage_type() : field->type();
       if (stored->id() != arrow::Type::STRING || mcp::adbc::detail::FieldMetadata(*field, "ADBC:postgresql:typname") != "numeric") continue;
+      // One that was declared with its digits becomes the decimal that it was declared as, when it is written.
+      if (mcp::adbc::detail::NumericType(*field, mcp::adbc::Dialect::kDuckDb) != nullptr) continue;
       int32_t whole = 1, scale = 0;
       bool exact = true;
       for (size_t b = 0; b < batches.size() && exact; ++b) {
@@ -4483,11 +4507,10 @@ class Server {
         }
       }
       if (!exact || whole + scale > arrow::Decimal128Type::kMaxPrecision) continue;
-      // As wide as a decimal is, and with digits after the point to spare. A text in the SQL that is compared with the column
-      // becomes its type: in the narrowest type that holds these values '2.6' would be 3, and '10' an error.
-      scale = std::max(scale, std::min(kSpareScale, arrow::Decimal128Type::kMaxPrecision - whole));
-      const auto decimal = arrow::field(field->name(), arrow::decimal128(arrow::Decimal128Type::kMaxPrecision, scale), field->nullable());
-      *made += std::format("{}{} (DECIMAL(38,{}))", made->empty() ? "" : ", ", field->name(), scale);
+      // The narrowest decimal that holds them. A wider one, with digits to spare, is rounded where two columns meet in a
+      // UNION or an IN, and has no room left for a product or a sum.
+      const auto decimal = arrow::field(field->name(), arrow::decimal128(whole + scale, scale), field->nullable());
+      *made += std::format("{}{} (DECIMAL({},{}))", made->empty() ? "" : ", ", field->name(), whole + scale, scale);
       for (auto& batch : batches) {
         ARROW_ASSIGN_OR_RAISE(const auto numbers, arrow::compute::Cast(*text_of(*batch->column(c)), decimal->type(), arrow::compute::CastOptions::Safe(), &context));
         ARROW_ASSIGN_OR_RAISE(batch, batch->SetColumn(c, decimal, numbers));
@@ -4498,8 +4521,6 @@ class Server {
     for (auto& batch : batches) batch = arrow::RecordBatch::Make(schema, batch->num_rows(), batch->columns());
     return arrow::RecordBatchReader::Make(std::move(batches), schema);
   }
-
-  static constexpr int32_t kSpareScale = 10;
 
   /// Runs SQL over tables that are behind handles, whatever sources they came from: this is how those are joined.
   ///
@@ -4524,7 +4545,7 @@ class Server {
     std::vector<Table> tables;
     std::vector<std::string> ids;
     std::set<std::string> names;
-    std::string remark;
+    std::string remark, typed;  // and what is said of the types of columns, also when the statement fails
     int64_t bytes = 0;
     for (const auto table : given) {
       const std::string name(table.key);
@@ -4569,7 +4590,10 @@ class Server {
         if (std::string decimals; source.local != nullptr) {
           ARROW_ASSIGN_OR_RAISE(source.reader, WithExactNumbers(*source.local, &decimals));
           // Whoever saw the table before saw text there, and would write '10' for a number.
-          if (!decimals.empty()) remark += std::format(" In '{}', what PostgreSQL has as numeric is a decimal here: {}. Write numbers for it without quotes.", name, decimals);
+          if (!decimals.empty()) {
+            typed += std::format(" In '{}', what PostgreSQL has as numeric is a decimal here, as wide as its values: {}. Write a number for it without quotes: one in quotes becomes that "
+                                 "type, and is rounded to it or refused.", name, decimals);
+          }
         }
         if (const auto distinct = WithDistinctNames(*source.reader->schema())) {
           // The names of a stream cannot be changed, and those of a table can.
@@ -4595,7 +4619,7 @@ class Server {
       return ExecuteSql(*target, std::string(sql), {max_rows, config_.max_result_bytes}, call.stop);
     }();
     if (!fetched.ok()) return ToolError(call, WithEngineHint("duckdb://", *target, fetched.status().message(),
-                                                                "four times what the tables take, and at most half of --max-held-bytes and --max-result-bytes together. Tables with fewer rows or columns need less"));
+                                                                "four times what the tables take, and at most half of --max-held-bytes and --max-result-bytes together. Tables with fewer rows or columns need less") + typed);
     target->opened.reset();
     target->share.reset();  // the database is closed, and the rows may need the memory
     tables.clear();
@@ -4605,7 +4629,7 @@ class Server {
     for (const auto& id : ids) {
       if (std::find(sources.begin(), sources.end(), id) == sources.end()) sources.push_back(id);
     }
-    remark.insert(0, fetched->remark);  // before the result is given away: in which order arguments are made is up to the compiler
+    remark.insert(0, fetched->remark + typed);  // before the result is given away: in which order arguments are made is up to the compiler
     return Answer(call, {}, std::move(*fetched), preview_rows, max_rows, remark, sources);
   }
 

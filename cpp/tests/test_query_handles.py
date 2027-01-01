@@ -207,10 +207,17 @@ def test_numbers_of_postgresql_stay_numbers(server, pg):
     handle = keep(server, "query_database", {"uri": pg.uri, "sql": sql})
     asked = "select min(free) as low, max(free) as high, min(fixed) as fixed, min(whole) as whole, sum(free) as total, any_value(typeof(free)) as kind from t"
     found = server.ok("query_handles", {"tables": {"t": handle}, "sql": asked})
-    assert rows_of(found) == [{"low": "-3.5000000000", "high": "10.0000000000", "fixed": "-3.5000000000", "whole": -3, "total": "8.5000000000", "kind": "DECIMAL(38,10)"}], text_of(found)
-    assert "what PostgreSQL has as numeric is a decimal here: free (DECIMAL(38,10)), fixed (DECIMAL(38,10))" in text_of(found) and "as text" not in text_of(found)
+    assert rows_of(found) == [{"low": "-3.5", "high": "10.0", "fixed": "-3.50", "whole": -3, "total": "8.5", "kind": "DECIMAL(3,1)"}], text_of(found)
+    assert "what PostgreSQL has as numeric is a decimal here, as wide as its values: free (DECIMAL(3,1))" in text_of(found) and "as text" not in text_of(found)
     ordered = server.ok("query_handles", {"tables": {"t": handle}, "sql": "select free::double as free from t order by t.free nulls last"})
     assert [row["free"] for row in rows_of(ordered)] == [-3.5, 2.0, 10.0, None]
+    # One that was declared with its digits is what it was declared as, whatever values it has now.
+    pg("drop table if exists declared_numbers")
+    pg("create table declared_numbers (n numeric(12, 0))")
+    pg("insert into declared_numbers values (100000), (3)")
+    declared = keep(server, "query_database", {"uri": pg.uri, "sql": "select n from declared_numbers"})
+    found = server.ok("query_handles", {"tables": {"d": declared}, "sql": "select typeof(n) as kind, (n * n)::varchar as square from d order by n"})
+    assert rows_of(found) == [{"kind": "DECIMAL(12,0)", "square": "9"}, {"kind": "DECIMAL(12,0)", "square": "10000000000"}], text_of(found)
     # What no decimal holds stays text, and the answer says so, and what that means for the statement.
     for odd in ("'NaN'::numeric", "1e40::numeric"):
         handle = keep(server, "query_database", {"uri": pg.uri, "sql": f"select * from (values (2::numeric), (10), ({odd})) as t(free)"})
@@ -219,20 +226,36 @@ def test_numbers_of_postgresql_stay_numbers(server, pg):
         assert "In 'odd': Column free is a PostgreSQL numeric" in text_of(found) and "so 10 comes before 2: CAST it in the SQL" in text_of(found)
 
 
-def test_a_number_in_quotes_is_the_number(server, tmp_path):
-    """Who saw such a column as text writes '10' for a number. In the narrowest decimal that holds 2, 3 and 5 that is an error, and '2.6' is 3."""
-    numeric = pa.field("n", pa.string(), metadata={"ADBC:postgresql:typname": "numeric"})  # as PostgreSQL's driver gives one
-    with pa.ipc.new_file(tmp_path / "n.arrow", pa.schema([numeric])) as writer:
-        writer.write_table(pa.table({"n": ["2", "3", "5", None]}, pa.schema([numeric])))
-    handle = keep(server, "scan_object_storage", {"uri": str(tmp_path / "n.arrow")})
-    ask = lambda where: [row["n"] for row in rows_of(server.ok("query_handles", {"tables": {"t": handle}, "sql": f"select n::double as n from t where {where} order by 1"}))]  # noqa: E731
-    assert ask("n = '2.6'") == [] and ask("n in ('2.7', '4.9')") == [] and ask("n <> '4.6'") == [2.0, 3.0, 5.0]
-    assert ask("n = '10'") == [] and ask("n < '10'") == [2.0, 3.0, 5.0] and ask("n = 3") == [3.0] and ask("n * n > 8") == [3.0, 5.0]
-    found = server.ok("query_handles", {"tables": {"t": handle}, "sql": "select typeof(n) as kind, sum(n)::double as total from t group by 1"})
-    assert rows_of(found) == [{"kind": "DECIMAL(38,10)", "total": 10.0}]
-    assert "In 't', what PostgreSQL has as numeric is a decimal here: n (DECIMAL(38,10)). Write numbers for it without quotes." in text_of(found)
-    assert server.ok("export_handle_jsonld", {"handleId": handle})  # the handle itself is what it was
-    assert server.ok("scan_object_storage", {"uri": str(tmp_path / "n.arrow")})["structuredContent"]["columns"][0]["arrowType"] == "string"
+def numerics(path, **columns) -> None:
+    """An Arrow file with columns as PostgreSQL's driver gives a numeric that has no fixed digits: as text that says what it is."""
+    schema = pa.schema([pa.field(name, pa.string(), metadata={"ADBC:postgresql:typname": "numeric"}) for name in columns])
+    with pa.ipc.new_file(path, schema) as writer:
+        writer.write_table(pa.table(columns, schema))
+
+
+def test_numbers_that_were_text_work_as_numbers(server, tmp_path):
+    """They are the narrowest decimal that holds them: a wider one is rounded where two columns meet, and has no room for a product or a sum."""
+    numerics(tmp_path / "a.arrow", n=["1000", "2.5", "123456789012", "-7", None], r=["0.33333333333333333333", None, None, None, None], m=[None, "12.50", None, None, None])
+    numerics(tmp_path / "b.arrow", n=["1.0", "0.1234567890"])
+    numerics(tmp_path / "c.arrow", n=["1", "0.12345678901234567890"])
+    numerics(tmp_path / "big.arrow", n=["9000000000000000000000000000"] * 20)
+    a, b, c, big = (keep(server, "scan_object_storage", {"uri": str(tmp_path / f"{name}.arrow")}) for name in ("a", "b", "c", "big"))
+    ask = lambda sql, **tables: rows_of(server.ok("query_handles", {"tables": tables, "sql": sql}))  # noqa: E731
+    assert ask("select typeof(n) as n, typeof(r) as r, typeof(m) as m from a limit 1", a=a) == [{"n": "DECIMAL(13,1)", "r": "DECIMAL(21,20)", "m": "DECIMAL(4,2)"}]
+    assert ask("select (n * n * n)::varchar as cube from a where n in (1000, 2.5) order by n", a=a) == [{"cube": "15.625"}, {"cube": "1000000000.000"}]
+    assert ask("select coalesce(r, m)::varchar as both from a where r is not null or m is not null order by 1", a=a) == [{"both": "0.33333333333333333333"}, {"both": "12.50000000000000000000"}]
+    assert ask("select n::varchar as n from c where n in (select n from b)", b=b, c=c) == [{"n": "1.00000000000000000000"}]
+    assert ask("select n::varchar as n from (select n from c except select n from b)", b=b, c=c) == [{"n": "0.12345678901234567890"}]
+    assert ask("select sum(n)::varchar as total, (max(n) * 2)::varchar as twice from big", big=big) == [{"total": "180000000000000000000000000000", "twice": "18000000000000000000000000000"}]
+    assert ask("select min(n)::double as low, max(n)::double as high from a", a=a) == [{"low": -7.0, "high": 123456789012.0}]
+    # Who saw such a column as text may write a number in quotes, which then becomes the type of the column. The answer says so, also when the statement fails for it.
+    found = server.ok("query_handles", {"tables": {"a": a}, "sql": "select count(*) as rows from a where n = 2.55"})
+    assert rows_of(found) == [{"rows": 0}]
+    said = "In 'a', what PostgreSQL has as numeric is a decimal here, as wide as its values: n (DECIMAL(13,1)), r (DECIMAL(21,20)), m (DECIMAL(4,2)). Write a number for it without quotes"
+    assert said in text_of(found)
+    assert said in server.refused("query_handles", {"tables": {"a": a}, "sql": "select n from a where m = '1000'"})
+    assert server.ok("export_handle_jsonld", {"handleId": a})  # the handle itself is what it was
+    assert server.ok("scan_object_storage", {"uri": str(tmp_path / "a.arrow")})["structuredContent"]["columns"][0]["arrowType"] == "string"
 
 
 def rows_of(result) -> list:

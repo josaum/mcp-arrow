@@ -454,6 +454,11 @@ def test_an_arrow_stream_that_was_cut(server, tmp_path):
     (tmp_path / "two" / "c.arrows").write_bytes(first)
     found = scan("two", format="ipc")
     assert found["structuredContent"]["rowCount"] == 3000 and "Some Arrow streams have no end marker, so they may have been cut short and lack rows: a.arrows, b.arrows." in text_of(found)
+    # Two of one name are two, and are told apart by their directories.
+    for year in (2024, 2025):
+        (tmp_path / "years" / f"year={year}").mkdir(parents=True)
+        (tmp_path / "years" / f"year={year}" / "part.arrows").write_bytes(first[:-8])
+    assert "Some Arrow streams have no end marker, so they may have been cut short and lack rows: year=2024/part.arrows, year=2025/part.arrows." in text_of(scan("years", format="ipc"))
 
 
 def test_what_is_no_arrow_takes_no_memory(start, tmp_path):
