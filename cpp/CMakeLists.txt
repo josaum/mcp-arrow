@@ -18,6 +18,7 @@ endif()
 
 option(ARROW_MCP_NATIVE "Tune for this machine's CPU. The binary may then not run on another." OFF)
 option(ARROW_MCP_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(ARROW_MCP_THREAD_SANITIZE "Build with ThreadSanitizer. Not together with ARROW_MCP_SANITIZE" OFF)
 option(ARROW_MCP_COVERAGE "Count which lines the tests run, for gcov" OFF)
 option(ARROW_MCP_WERROR "Treat compiler warnings as errors" OFF)
 
@@ -60,6 +61,13 @@ endif()
 if(ARROW_MCP_SANITIZE)
   target_compile_options(arrow_mcp_options INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
   target_link_options(arrow_mcp_options INTERFACE -fsanitize=address,undefined)
+endif()
+if(ARROW_MCP_THREAD_SANITIZE)
+  # Arrow and gRPC are not built this way, so it sees only the threads of this program itself: good for the unit tests,
+  # and of little use for the server, whose threads mostly run inside those libraries. Run the tests with
+  # ARROW_DEFAULT_MEMORY_POOL=system: it does not see Arrow's own allocator, and reports races that are none.
+  target_compile_options(arrow_mcp_options INTERFACE -fsanitize=thread -fno-omit-frame-pointer)
+  target_link_options(arrow_mcp_options INTERFACE -fsanitize=thread)
 endif()
 if(ARROW_MCP_COVERAGE)
   # Optimized a little, so that the tests take as long as they do elsewhere. A process that is killed writes no counts.

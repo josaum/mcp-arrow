@@ -42,10 +42,11 @@ Flows worth driving:
 ## Gotchas
 
 - On Linux the server starts itself over once, with `GODEBUG=schedtrace=2147483647`. The pid stays the same.
+- The process is called `arrow_mcp_serve` (Linux keeps 15 characters), so look for it with `pgrep -f`.
 - It leaves with `_Exit`, so nothing is destroyed and nothing is flushed but stdout. A coverage build writes its
   counts first; a server that is killed writes none.
-- Tests that start databases and emulators are in `cpp/tests` (`python -m pytest cpp/tests`); `cpp/README.md` says
-  what they need. They are not a substitute for driving the server.
+- Tests that start databases and emulators are in `cpp/tests` (`python -m pytest cpp/tests -n 4 --dist loadfile`);
+  `cpp/README.md` says what they need. They are not a substitute for driving the server.
 
 ## CI
 

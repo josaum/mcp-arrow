@@ -27,7 +27,7 @@ ctest --test-dir cpp/build                 # three unit tests. The others are un
 
 GCC 13 and Clang 18 both build it without warnings. C++26 is used where CMake lists it for the compiler, which takes a CMake newer than 3.28 and Clang 17 or GCC 14 at least; `-DCMAKE_CXX_STANDARD=23` keeps it off. `-DARROW_MCP_SANITIZE=ON` builds with AddressSanitizer and UBSan.
 
-Four more options are off by default. `-DARROW_MCP_WERROR=ON` makes a compiler warning an error, as CI does. `-DARROW_MCP_COVERAGE=ON` counts the lines that run: after the tests, `gcovr --root cpp --object-directory cpp/build --filter cpp/src/ --filter cpp/include/` says which ones did not, and CI fails below 95%. `-DARROW_MCP_NATIVE=ON` tunes the program for the CPU it is built on, and it may then not run on another. `-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON` turns on link-time optimization, and the build takes longer. Both work, and neither makes much of a difference: the heavy work is done in Arrow's libraries and the drivers, which these options do not reach.
+Five more options are off by default. `-DARROW_MCP_THREAD_SANITIZE=ON` builds with ThreadSanitizer, which is of use for the unit tests, run with `ARROW_DEFAULT_MEMORY_POOL=system`: Arrow and gRPC are not built that way. `-DARROW_MCP_WERROR=ON` makes a compiler warning an error, as CI does. `-DARROW_MCP_COVERAGE=ON` counts the lines that run: after the tests, `gcovr --root cpp --object-directory cpp/build --filter cpp/src/ --filter cpp/include/` says which ones did not, and CI fails below 95%. `-DARROW_MCP_NATIVE=ON` tunes the program for the CPU it is built on, and it may then not run on another. `-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON` turns on link-time optimization, and the build takes longer. Both work, and neither makes much of a difference: the heavy work is done in Arrow's libraries and the drivers, which these options do not reach.
 
 ## Drivers and connections
 
@@ -54,7 +54,7 @@ A tool call names its database by URI. The scheme picks the driver by name; noth
 
 `duckdb://` and `sqlite://` without a file are databases in memory. They last for one call.
 
-**`GODEBUG`.** Drivers that are written in Go, such as `flightsql`, can stand still for one or two minutes: to collect garbage, Go's runtime waits for a thread that has left the driver already, and what would notice that sleeps for a minute at a time. With `GODEBUG=schedtrace=2147483647` in the environment it does not sleep. Go only looks at the environment that a process began with, so on Linux the server starts itself over once with that setting, as the same process. It takes 0.2% of a CPU, and prints a line to stderr, `SCHED …`, once the machine has been up for 24 days. A `schedtrace` of your own is left as it is, and `GODEBUG=schedtrace=0` turns this off.
+**`GODEBUG`.** Drivers that are written in Go, such as `flightsql`, can stand still for one or two minutes: to collect garbage, Go's runtime waits for a thread that has left the driver already, and what would notice that sleeps for a minute at a time. With `GODEBUG=schedtrace=2147483647` in the environment it does not sleep. Go only looks at the environment that a process began with, so on Linux the server starts itself over once with that setting, as the same process. It takes 0.2% of a CPU, and prints a line to stderr, `SCHED …`, once the machine has been up for 24 days. A `schedtrace` of your own is left as it is, and `GODEBUG=schedtrace=0` turns this off. Linux keeps 15 characters of the name of a process, so this one is `arrow_mcp_serve` there: `pgrep -f arrow_mcp_server` finds it, and `pgrep -x arrow_mcp_server` does not.
 
 A **profile** keeps the address and the secrets out of the conversation. It is a TOML file, `name.toml`, in `~/.config/adbc/profiles/` or a directory listed in `ADBC_PROFILE_PATH`:
 
@@ -197,7 +197,7 @@ python3 -m venv .venv && . .venv/bin/activate
 pip install "./python[dev]" -r cpp/tests/requirements.txt
 npm install -g azurite                                              # for the tests against Azure
 export ARROW_MCP_TEST_MYSQL=mysql://user:password@127.0.0.1:3306    # for the tests against MySQL
-python -m pytest cpp/tests
+python -m pytest cpp/tests -n 4 --dist loadfile                     # four files at a time; without -n, one test after the other
 ```
 
 This starts the server as a process and checks it from outside: the protocol with the official MCP SDK in both eras, each transport with this repository's Python client, 57 Arrow types round-tripped, and JSON-LD with `pyld`. With drivers in `ADBC_DRIVER_PATH` it runs against SQLite and DuckDB, a PostgreSQL it starts itself, the MySQL server that is named, and Flight SQL servers written in the tests; with `moto` and Azurite, against S3 and Azure emulators. What is written is read back with other clients. The SQLite driver is needed for all of it. Tests whose driver or server is missing are skipped, and say so. CI has them all. It runs the suite on a sanitizer build as well, and a load that fails with PostgreSQL's older driver.
