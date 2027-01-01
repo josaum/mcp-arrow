@@ -22,6 +22,7 @@
 #include <arrow/c/bridge.h>
 #include <arrow/compute/api.h>
 #include <arrow/compute/initialize.h>
+#include <arrow/csv/api.h>
 #include <arrow/dataset/api.h>
 #include <arrow/filesystem/api.h>
 #include <arrow/flight/api.h>
@@ -152,6 +153,8 @@ constexpr size_t kExportBytes = 256'000;
 /// The most that the rows of a small result may take in a message, where there is another way to pass them,
 /// and the most they may take at all.
 constexpr int64_t kInlineRowsBytes = 1 << 20, kMessageRowsBytes = 16 << 20;
+/// What the rest of a message with many rows may take: the summary, the columns and the envelope.
+constexpr int64_t kAroundRows = 256 << 10;
 constexpr std::string_view kShmMemfd = "shm-memfd";
 constexpr std::string_view kFlightUds = "flight-uds";
 constexpr std::string_view kFlightGrpc = "flight-grpc";
@@ -185,8 +188,8 @@ constexpr std::string_view kResultContext =
 /// PROVISIONAL. An idle server was measured at 41 MB, and at 118 MB with the drivers of SQLite, DuckDB and Flight SQL
 /// loaded. The drivers written in Go were not measured under load, and the rest of the 256 MiB is for them. The usage text
 /// and cpp/README.md name the value too.
-// What Arrow may have queued of one CSV file that it reads: 32 blocks of 1 MiB, and what it parses of them.
-constexpr int64_t kCsvQueuedBytes = int64_t{50} << 20;
+/// About what a CSV file takes while it is read, beside its rows: the blocks that wait, and what is made of them.
+constexpr int64_t kCsvQueuedBytes = int64_t{16} << 20;
 constexpr int64_t kProvisionalFixedOverheadBytes = int64_t{256} << 20;
 /// Of what is left, handles get four parts and one result one.
 constexpr int64_t kHeldParts = 4, kResultParts = 1;
@@ -479,8 +482,11 @@ class Trimmer {
   }
 
   /// How much the process may have before what is free has to go at once: what its data may take, and half of what is set
-  /// aside for the process itself.
-  void Limit(int64_t data) { most_ = data + kProvisionalFixedOverheadBytes / 2; }
+  /// aside for the process itself, or three quarters of that together with its code and its drivers.
+  void Limit(int64_t data) {
+    most_ = data + kProvisionalFixedOverheadBytes / 2;
+    most_with_code_ = data + kProvisionalFixedOverheadBytes / 4 * 3;
+  }
 
   /// Shared memory that handles have, which goes back by itself and counts in what the process has.
   void Shared(int64_t bytes) { shared_ += bytes; }
@@ -492,12 +498,13 @@ class Trimmer {
   void Taking(int64_t bytes) {
     if (taken_.fetch_add(bytes) + bytes < kLook) return;
     taken_ = 0;
-    const int64_t has = Resident() + shared_ + bytes;
-    if (has <= most_ || (has <= tried_ && Steady::now().time_since_epoch().count() < again_)) return;
+    const auto [own, code] = Resident();
+    const int64_t has = own + shared_ + bytes;
+    if (has <= std::min(most_.load(), most_with_code_ - code) || (has <= tried_ && Steady::now().time_since_epoch().count() < again_)) return;
     const std::unique_lock lock(giving_, std::try_to_lock);
     if (!lock.owns_lock()) return;  // another thread is doing it
     GiveBack();
-    tried_ = Resident() + shared_ + 4 * kLook;
+    tried_ = Resident().own + shared_ + 4 * kLook;
     again_ = (Steady::now() + std::chrono::milliseconds(50)).time_since_epoch().count();
   }
 
@@ -524,14 +531,24 @@ class Trimmer {
 #endif
   }
 
-  /// What the process has for itself, from the kernel: not its code, and not shared memory, which is counted apart.
-  static int64_t Resident() {
-    long pages = 0, shared = 0;
-    if (std::FILE* const file = std::fopen("/proc/self/statm", "re"); file != nullptr) {
-      if (std::fscanf(file, "%*d %ld %ld", &pages, &shared) != 2) pages = shared = 0;
+  /// What the process has for itself, and its code, from the kernel. Not shared memory, which is counted apart.
+  struct Has {
+    int64_t own = 0, code = 0;
+  };
+  static Has Resident() {
+    Has has;
+    if (std::FILE* const file = std::fopen("/proc/self/status", "re"); file != nullptr) {
+      char line[256];
+      for (long kilobytes = 0; std::fgets(line, sizeof(line), file) != nullptr;) {
+        if (std::sscanf(line, "RssAnon: %ld", &kilobytes) == 1) has.own = int64_t{kilobytes} * 1024;
+        if (std::sscanf(line, "RssFile: %ld", &kilobytes) == 1) {
+          has.code = int64_t{kilobytes} * 1024;
+          break;  // it comes after the other
+        }
+      }
       std::fclose(file);
     }
-    return static_cast<int64_t>(pages - shared) * ::sysconf(_SC_PAGESIZE);
+    return has;
   }
 
   void Run() {
@@ -554,7 +571,7 @@ class Trimmer {
 
   static constexpr std::chrono::milliseconds kQuiet{1000}, kLatest{5000};
   static constexpr int64_t kLook = 8 << 20;
-  std::atomic<int64_t> most_{std::numeric_limits<int64_t>::max()}, tried_{0}, taken_{0}, shared_{0};
+  std::atomic<int64_t> most_{std::numeric_limits<int64_t>::max()}, most_with_code_{std::numeric_limits<int64_t>::max()}, tried_{0}, taken_{0}, shared_{0};
   std::atomic<Steady::rep> again_{0};
   std::mutex giving_;
   std::atomic<uint64_t> freed_{0};
@@ -610,6 +627,19 @@ class BudgetPool final : public mcp::results::CountedPool {
     budget_->pooled_ -= size;
   }
 
+  /// The same pool for code that cannot be refused memory. It counts what it hands out, also when that is beyond the
+  /// limit: whoever uses it asks Settle before it goes on, and stops if there is no room.
+  arrow::MemoryPool* unrefusing() { return &unrefusing_; }
+
+  /// Makes room for what the pool above has handed out beyond the limit, or says that there is none.
+  Status Settle() {
+    while (true) {
+      const int64_t over = budget_->used_.load() - limit_.load();
+      if (over <= 0) return Status::OK();
+      if (make_room_ == nullptr || !make_room_(over)) return Refuse(over);
+    }
+  }
+
   /// An account for memory that does not come from this pool and counts against its limit all the same: shared memory, what
   /// a driver has allocated, what a database in this process may take. Handles go for it as they do for the pool.
   std::shared_ptr<mcp::results::Account> Open() { return std::make_shared<Elsewhere>(this); }
@@ -633,6 +663,38 @@ class BudgetPool final : public mcp::results::CountedPool {
   std::string backend_name() const override { return inner_->backend_name(); }
 
  private:
+  class Unrefusing final : public mcp::results::CountedPool {
+   public:
+    explicit Unrefusing(BudgetPool* pool) : pool_(pool) {}
+    Status Allocate(int64_t size, int64_t alignment, uint8_t** out) override {
+      Count(size);
+      const Status status = pool_->inner_->Allocate(size, alignment, out);
+      if (!status.ok()) pool_->budget_->used_ -= size;
+      if (status.ok()) pool_->budget_->pooled_ += size;
+      return status;
+    }
+    Status Reallocate(int64_t old_size, int64_t new_size, int64_t alignment, uint8_t** ptr) override {
+      if (new_size > old_size) Count(new_size - old_size);
+      const Status status = pool_->inner_->Reallocate(old_size, new_size, alignment, ptr);
+      if (!status.ok() && new_size > old_size) pool_->budget_->used_ -= new_size - old_size;
+      if (status.ok() && new_size < old_size) pool_->budget_->used_ -= old_size - new_size;
+      if (status.ok()) pool_->budget_->pooled_ += new_size - old_size;
+      return status;
+    }
+    void Free(uint8_t* buffer, int64_t size, int64_t alignment) override { pool_->Free(buffer, size, alignment); }
+    int64_t bytes_allocated() const override { return pool_->bytes_allocated(); }
+    int64_t max_memory() const override { return pool_->max_memory(); }
+    int64_t total_bytes_allocated() const override { return pool_->total_bytes_allocated(); }
+    int64_t num_allocations() const override { return pool_->num_allocations(); }
+    std::string backend_name() const override { return pool_->backend_name(); }
+
+   private:
+    void Count(int64_t size) {
+      if (!pool_->Reserve(size)) pool_->budget_->used_ += size;
+    }
+    BudgetPool* const pool_;
+  };
+
   class Elsewhere final : public mcp::results::Account {
    public:
     explicit Elsewhere(BudgetPool* pool) : pool_(pool) {}
@@ -647,6 +709,14 @@ class BudgetPool final : public mcp::results::CountedPool {
       if (bytes <= 0) return;
       bytes_ -= bytes;
       pool_->budget_->used_ -= bytes;
+    }
+    Status Give(mcp::results::Account& other, int64_t bytes) override {
+      auto* const same = dynamic_cast<Elsewhere*>(&other);
+      if (same == nullptr || same->pool_->budget_ != pool_->budget_) return Account::Give(other, bytes);
+      if (bytes <= 0) return Status::OK();
+      bytes_ -= bytes;
+      same->bytes_ += bytes;
+      return Status::OK();
     }
 
    private:
@@ -678,6 +748,7 @@ class BudgetPool final : public mcp::results::CountedPool {
   }
 
   arrow::MemoryPool* const inner_ = arrow::default_memory_pool();
+  Unrefusing unrefusing_{this};
   BudgetPool* const budget_;  // which has the count of what is used
   std::atomic<int64_t> used_{0};
   std::atomic<int64_t> pooled_{0};
@@ -687,6 +758,22 @@ class BudgetPool final : public mcp::results::CountedPool {
 
 /// What DuckDB may take in this process, which has one database in it for each call.
 ///
+/// Counts the memory of one answer, from when it is written until the client has it.
+class AnswerRoom {
+ public:
+  /// Counts that many bytes from now on, and no more of what it counted before. If there is no room, nothing changes.
+  Status Hold(int64_t bytes) {
+    if (bytes > held_) ARROW_RETURN_NOT_OK(account_->Grow(bytes - held_));
+    if (bytes < held_) account_->Shrink(held_ - bytes);
+    held_ = bytes;
+    return Status::OK();
+  }
+
+ private:
+  const std::shared_ptr<mcp::results::Account> account_ = BudgetPool::Instance()->Open();
+  int64_t held_ = 0;
+};
+
 /// DuckDB says nothing of what it takes and has to be told its limit when it opens, so the limit is set aside in BudgetPool
 /// until the call ends. All databases together get half of the budget, so that there is some for rows and for files. The first
 /// gets as much of that as one result may have, and one that opens while others are open half of what is left of it. No
@@ -957,14 +1044,15 @@ class HandleStore {
 
   [[nodiscard]] std::chrono::milliseconds ttl() const { return ttl_; }
 
-  /// Starts a handle's lease. To stay within the memory limit, the oldest handles are freed first.
+  /// Starts a handle's lease. To stay within the memory limit, the oldest handles are freed first: those that nobody is
+  /// fetching, and the others only when that is not enough. Who is fetching one of them still gets all of its rows.
   Lease Add(std::shared_ptr<Handle> handle) {
     std::vector<std::shared_ptr<Handle>> dropped;  // freed after the lock is released
     std::unique_lock lock(mutex_);
-    while (!entries_.empty() && held_bytes_ + handle->bytes > max_held_bytes_) dropped.push_back(Drop(entries_.begin()));
-    while (handle->memfd >= 0 && !tokens_.empty() && static_cast<int64_t>(tokens_.size()) >= max_descriptors_) {
-      dropped.push_back(Drop(std::find_if(entries_.begin(), entries_.end(), [](const auto& entry) { return entry.second.handle->memfd >= 0; })));
-    }
+    const auto any = [](const Entry&) { return true; };
+    const auto shared = [](const Entry& entry) { return entry.handle->memfd >= 0; };
+    while (!entries_.empty() && held_bytes_ + handle->bytes > max_held_bytes_) dropped.push_back(Drop(Oldest(any)));
+    while (handle->memfd >= 0 && !tokens_.empty() && static_cast<int64_t>(tokens_.size()) >= max_descriptors_) dropped.push_back(Drop(Oldest(shared)));
     const Lease lease{Clock::now(), Clock::now() + ttl_};
     held_bytes_ += handle->bytes;
     if (!handle->token.empty()) tokens_[handle->token] = handle->id;
@@ -987,9 +1075,8 @@ class HandleStore {
   bool MakeRoom(int64_t size) {
     std::vector<std::shared_ptr<const Handle>> dropped;  // freed after the lock is released
     std::unique_lock lock(mutex_);
-    const auto idle = [](const Entry& entry) { return entry.handle.use_count() == 1; };
     int64_t found = 0;
-    for (const auto& [id, entry] : entries_) found += idle(entry) ? entry.handle->reclaimable_bytes : 0;
+    for (const auto& [id, entry] : entries_) found += Idle(entry) ? entry.handle->reclaimable_bytes : 0;
 
     // A handle can be on its way to several clients. It gives memory back when all of them are quiet.
     struct Quiet {
@@ -1015,7 +1102,7 @@ class HandleStore {
     if (found < size) return false;
     for (auto it = entries_.begin(); it != entries_.end() && size > 0;) {
       const auto next = std::next(it);
-      if (idle(it->second)) {
+      if (Idle(it->second)) {
         size -= it->second.handle->reclaimable_bytes;
         dropped.push_back(Drop(it));
       }
@@ -1105,6 +1192,16 @@ class HandleStore {
     Clock::time_point expires;    // the same moment, as clients are told
   };
   using Entries = std::map<std::string, Entry, std::less<>>;  // ids start with their time, so this is oldest first
+
+  /// Whether no client is fetching it, and no call reads it.
+  static bool Idle(const Entry& entry) { return entry.handle.use_count() == 1; }
+
+  /// The oldest idle handle of a `kind` that is there, or the oldest if none of them is idle.
+  template <typename Kind>
+  Entries::iterator Oldest(const Kind& kind) {
+    const auto idle = std::find_if(entries_.begin(), entries_.end(), [&](const auto& entry) { return kind(entry.second) && Idle(entry.second); });
+    return idle != entries_.end() ? idle : std::find_if(entries_.begin(), entries_.end(), [&](const auto& entry) { return kind(entry.second); });
+  }
 
   std::shared_ptr<Handle> Drop(Entries::iterator it) {
     std::shared_ptr<Handle> handle = std::move(it->second.handle);
@@ -2056,6 +2153,7 @@ Result<Fetched> ExecuteSql(mcp::adbc::Target target, const std::string& sql, Lim
       auto fetched = ReadPartitions(database, partitions, std::move(schema), limits, rest, stop);
       if (!fetched.ok()) return fetched;
       settle(*fetched);
+      fetched->changed = changes;
       if (fetched->schema->num_fields() == 0) fetched->rows_affected = rows_affected;  // of a result with columns, this is its size
       return fetched;
     }
@@ -2088,6 +2186,7 @@ Result<Fetched> ExecuteSql(mcp::adbc::Target target, const std::string& sql, Lim
     }
     if (!fetched.ok()) return fetched;
     settle(*fetched);
+    fetched->changed = changes;
     fetched->rows_affected = rows_affected;
     if (sqlite && fetched->rows == 0 && fetched->schema->num_fields() > 0) {
       fetched->remark = " SQLite has no types for its columns, and without rows they all read as int64.";
@@ -2546,6 +2645,148 @@ class ArrowRows {
   size_t ahead_ = 0;
 };
 
+/// What a CSV file is read through: a stream whose bytes come from the pool they are to count in, and which goes no
+/// further ahead than `most` bytes of what is used. It is refused more when there is no room for what has been made of the
+/// bytes before.
+///
+/// Arrow (27.0.0) reads 32 blocks of 1 MiB ahead of its parser, however slowly that is emptied. This has whoever reads for
+/// it wait until older blocks are gone. The parser needs three to go on. When there is no memory for more than those, they
+/// have to do.
+class CsvInput final : public arrow::io::InputStream {
+ public:
+  static constexpr int64_t kNeeded = 3;  // blocks
+
+  CsvInput(std::shared_ptr<arrow::io::InputStream> from, int64_t most, BudgetPool* pool) : from_(std::move(from)), most_(most), pool_(pool) {}
+  ~CsvInput() override { (void)CsvInput::Close(); }
+
+  /// Nobody wants more of it: who waits for room stops, and gets nothing.
+  void GiveUp() {
+    const std::lock_guard lock(room_->mutex);
+    room_->over = true;
+    room_->changed.notify_all();
+  }
+
+  Status Close() override { return from_->closed() ? Status::OK() : from_->Close(); }
+  bool closed() const override { return from_->closed(); }
+  Result<int64_t> Tell() const override { return from_->Tell(); }
+  Result<int64_t> Read(int64_t size, void* out) override { return from_->Read(size, out); }
+
+  Result<std::shared_ptr<arrow::Buffer>> Read(int64_t size) override {
+    for (int tries = 0;; ++tries) {
+      int64_t waiting = 0;
+      {
+        std::unique_lock lock(room_->mutex);
+        // Not for ever: to go further ahead than that does no harm, as it is counted.
+        room_->changed.wait_for(lock, kPatience, [&] { return room_->over || room_->bytes == 0 || room_->bytes + size <= most_; });
+        if (room_->over) return Status::Cancelled("The rest of the file is not wanted");
+        waiting = room_->bytes;
+      }
+      const Status settled = pool_->Settle();
+      auto made = settled.ok() ? arrow::AllocateResizableBuffer(size, pool_) : settled;
+      if (made.status().IsOutOfMemory() && waiting > kNeeded * size && tries < kTries) {
+        most_ = kNeeded * size;
+        continue;
+      }
+      ARROW_ASSIGN_OR_RAISE(auto block, std::move(made));
+      ARROW_ASSIGN_OR_RAISE(const int64_t read, from_->Read(size, block->mutable_data()));
+      if (read < size) ARROW_RETURN_NOT_OK(block->Resize(read));
+      return std::make_shared<Block>(std::move(block), room_);
+    }
+  }
+
+ private:
+  static constexpr int kTries = 50;
+  static constexpr std::chrono::milliseconds kPatience{100};
+
+  struct Room {
+    std::mutex mutex;
+    std::condition_variable changed;
+    int64_t bytes = 0;  // of the blocks that are there
+    bool over = false;
+  };
+
+  /// Says when it is gone.
+  class Block final : public arrow::Buffer {
+   public:
+    Block(std::shared_ptr<arrow::Buffer> of, std::shared_ptr<Room> room) : Buffer(of->data(), of->size()), of_(std::move(of)), room_(std::move(room)) {
+      const std::lock_guard lock(room_->mutex);
+      room_->bytes += size_;
+    }
+    ~Block() override {
+      of_ = nullptr;
+      const std::lock_guard lock(room_->mutex);
+      room_->bytes -= size_;
+      room_->changed.notify_all();
+    }
+
+   private:
+    std::shared_ptr<arrow::Buffer> of_;
+    const std::shared_ptr<Room> room_;
+  };
+
+  const std::shared_ptr<arrow::io::InputStream> from_;
+  int64_t most_;
+  BudgetPool* const pool_;
+  const std::shared_ptr<Room> room_ = std::make_shared<Room>();
+};
+
+/// The rows of a CSV file. Arrow's scanner takes all that it needs for one from Arrow's own pool, where nobody counts it:
+/// with ten scans at once that was more than all that is set aside for the process. This reads it with the same parser
+/// and the same conversions, out of the pool of the scan. That parser ends the process when it is refused memory (27.0.0),
+/// so it never is, and what it took beyond the limit is settled before its next block and its next rows.
+class CsvRows {
+ public:
+  CsvRows(const Reading& reading, const Piece& piece) : reading_(reading), file_(piece.file) {}
+  ~CsvRows() {
+    if (input_ != nullptr) input_->GiveUp();
+  }
+  CsvRows(const CsvRows&) = delete;
+  CsvRows& operator=(const CsvRows&) = delete;
+
+  /// The next rows, or null at the end.
+  Result<std::shared_ptr<arrow::RecordBatch>> Next() {
+    if (rows_ == nullptr) ARROW_RETURN_NOT_OK(Open());
+    ARROW_ASSIGN_OR_RAISE(auto batch, rows_->Next());
+    ARROW_RETURN_NOT_OK(pool_->Settle());
+    return batch;
+  }
+
+ private:
+  Status Open() {
+    const auto& format = static_cast<const arrow::dataset::CsvFileFormat&>(*file_->format());
+    const auto how = std::dynamic_pointer_cast<arrow::dataset::CsvFragmentScanOptions>(format.default_fragment_scan_options);
+    arrow::csv::ReadOptions read = how == nullptr ? arrow::csv::ReadOptions::Defaults() : how->read_options;
+    read.use_threads = false;  // one block after the other. Only so can it say in which row something is wrong
+    arrow::csv::ConvertOptions convert = how == nullptr ? arrow::csv::ConvertOptions::Defaults() : how->convert_options;
+    ARROW_ASSIGN_OR_RAISE(const auto schema, file_->ReadPhysicalSchema());
+    for (const auto& field : schema->fields()) {
+      const auto wanted = reading_.columns.contains(field->name()) ? reading_.schema->GetFieldByName(field->name()) : nullptr;
+      if (wanted == nullptr) continue;
+      convert.include_columns.push_back(field->name());
+      convert.column_types[field->name()] = wanted->type();
+    }
+    if (convert.include_columns.empty() && schema->num_fields() > 0) {  // only the number of rows is wanted, and an empty list means all columns
+      convert.include_columns.push_back(schema->field(0)->name());
+      convert.column_types[schema->field(0)->name()] = arrow::binary();
+    }
+    ARROW_ASSIGN_OR_RAISE(auto file, file_->source().OpenCompressed());
+    if (how != nullptr && how->stream_transform_func) ARROW_ASSIGN_OR_RAISE(file, how->stream_transform_func(std::move(file)));
+    // A few more than it needs, so that it does not wait for the file. Where a few rows are wanted, the first block has them.
+    const int64_t blocks = reading_.batch.max_rows < kBatchRows ? CsvInput::kNeeded : 2 * CsvInput::kNeeded;
+    input_ = std::make_shared<CsvInput>(std::move(file), blocks * read.block_size, pool_);
+    const auto& own = arrow::io::default_io_context();
+    const arrow::io::IOContext io(pool_->unrefusing(), own.executor(), file_->source().filesystem()->io_context().stop_token());
+    ARROW_ASSIGN_OR_RAISE(rows_, arrow::csv::StreamingReader::Make(io, input_, read, format.parse_options, convert));
+    return Status::OK();
+  }
+
+  const Reading& reading_;
+  const std::shared_ptr<arrow::dataset::FileFragment> file_;
+  BudgetPool* const pool_ = reading_.options->pool == BudgetPool::Modest() ? BudgetPool::Modest() : BudgetPool::Instance();
+  std::shared_ptr<CsvInput> input_;
+  std::shared_ptr<arrow::csv::StreamingReader> rows_;
+};
+
 /// Another way to read a file that a scan cannot, for the end of a message: SQL in DuckDB. It is not offered for a store,
 /// where that takes more than the path.
 std::string OrInSql(const arrow::dataset::FileFragment& file, std::string_view function, std::string_view options = "") {
@@ -2596,9 +2837,8 @@ Status ReadPiece(const Reading& reading, const Piece& piece, const std::function
   } else if (piece.file->type_name() == arrow::dataset::kIpcTypeName) {
     next = [rows = std::make_shared<ArrowRows>(reading, piece)] { return rows->Next(); };
   } else {
-    ARROW_ASSIGN_OR_RAISE(const auto batches, piece.file->ScanBatchesAsync(reading.options));
-    next = [batches, &piece]() -> Result<std::shared_ptr<arrow::RecordBatch>> {
-      const auto batch = batches().result();
+    next = [rows = std::make_shared<CsvRows>(reading, piece), &piece]() -> Result<std::shared_ptr<arrow::RecordBatch>> {
+      auto batch = rows->Next();
       return batch.ok() ? batch : ExplainCsv(batch.status(), *piece.file);
     };
   }
@@ -2662,13 +2902,11 @@ Result<Fetched> ReadFiles(const Reading& reading, Files files, Limits limits, si
   others.stop = over.get_token();
   others.options = std::make_shared<arrow::dataset::ScanOptions>(*reading.options);
   others.options->pool = BudgetPool::Modest();
-  // Arrow queues the blocks of a CSV file that it reads in its own pool, however small the file is when compressed.
+  // However small a CSV file is when compressed.
   const auto queued = [](const Piece& piece) { return piece.file->type_name() == "csv" ? kCsvQueuedBytes : int64_t{0}; };
-  const auto read_ahead = [&others, &queued](const Piece& piece) -> Result<Rows> {
+  const auto read_ahead = [&others](const Piece& piece) -> Result<Rows> {
     Rows rows{.account = BudgetPool::Modest()->Open(), .batches = {}};
     mcp::results::BufferLedger counted(true);
-    const auto blocks = BudgetPool::Modest()->Open();  // until the file has been read
-    ARROW_RETURN_NOT_OK(blocks->Grow(queued(piece)));
     Status room;
     ARROW_RETURN_NOT_OK(ReadPiece(others, piece, [&](std::shared_ptr<arrow::RecordBatch> batch) {
       room = rows.account->Grow(counted.Add(*batch, [&](const arrow::Buffer& buffer) { return mcp::results::IsForeign(buffer, others.options->pool); }));
@@ -2734,11 +2972,12 @@ Result<Fetched> ReadFiles(const Reading& reading, Files files, Limits limits, si
         ARROW_RETURN_NOT_OK(ReadPiece(reading, next.piece, take));
       } else {
         ARROW_RETURN_NOT_OK(rows.status());
-        // Batches can share buffers. The collector counts one with the first batch that has it, so that is when it is given up.
+        // Batches can share buffers. The collector counts one with the first batch that has it, so that is when it is handed over.
         mcp::results::BufferLedger handed(true);
         for (size_t i = 0; i < rows->batches.size() && !full; ++i) {
-          rows->account->Shrink(handed.Add(*rows->batches[i], [&](const arrow::Buffer& buffer) { return mcp::results::IsForeign(buffer, reading.options->pool); }));
-          take(std::move(rows->batches[i]));
+          Collector::Counted counted{*rows->account, handed.Add(*rows->batches[i], [&](const arrow::Buffer& buffer) { return mcp::results::IsForeign(buffer, reading.options->pool); })};
+          full = !collector.Add(std::move(rows->batches[i]), &counted);
+          rows->account->Shrink(counted.bytes);
         }
       }
     }
@@ -3122,6 +3361,7 @@ struct Call {
   std::stop_token stop = {};  // the client does not want the answer any more
   std::shared_ptr<const Handle> named = {};  // the handle that a tool call names, if it was there when the call arrived
   std::string* made = nullptr;  // where to write the id of a handle that the call makes, for whoever throws its answer away
+  AnswerRoom* room = nullptr;   // what counts the answer. Every call of a tool has one
   bool modern = false;  // 2026-07-28: every request carries its own protocol envelope
   Offer offer;
   /// Envelopes of handles that other servers issued, by handle id. They live as long as the message does.
@@ -3435,7 +3675,10 @@ class Server {
   /// Lets go of a handle that no client was told of.
   void Forget(const std::string& id) { (void)store_->Release({id}); }
 
-  std::string Dispatch(const Message& message, std::stop_token stop = {}, std::shared_ptr<const Handle> named = nullptr, std::string* made = nullptr) {
+  /// The handle with this id, which no one drops to make room for as long as it is used.
+  std::shared_ptr<const Handle> Use(const std::string& id) const { return store_->Find(id); }
+
+  std::string Dispatch(const Message& message, std::stop_token stop = {}, std::shared_ptr<const Handle> named = nullptr, std::string* made = nullptr, AnswerRoom* room = nullptr) {
     if (!message.ok) return Error("null", kParseError, "Parse error");
     if (message.doc.is_array() && !batches_) return Error("null", kInvalidRequest, "JSON-RPC batches are not part of MCP: send one message per line");
     if (!message.doc.is_object()) return Error("null", kInvalidRequest, "Expected a JSON-RPC object");
@@ -3461,6 +3704,7 @@ class Server {
     call.stop = std::move(stop);
     call.named = std::move(named);
     call.made = made;
+    call.room = room;
     dom::element params, meta;
     const bool has_params = Has(message.doc.at_key("params"), &params) && params.is_object();
     const bool has_meta = has_params && Has(params.at_key("_meta"), &meta) && meta.is_object();
@@ -4450,21 +4694,40 @@ class Server {
   }
 
   /// Every row as a list of JSON objects, or nothing when that is longer than `limit`: how much a table takes
-  /// in Arrow says little about how much it takes as text.
-  static Result<std::optional<std::string>> AllRows(const Handle& table, const std::vector<std::string>& names, int64_t limit) {
+  /// in Arrow says little about how much it takes as text. `room` counts the text while it gets longer, and the rest of the
+  /// answer with it. Short texts do not count: there are no more of them than threads.
+  static Result<std::optional<std::string>> AllRows(const Handle& table, const std::vector<std::string>& names, int64_t limit, AnswerRoom& room) {
+    constexpr int64_t kShort = 64 << 10, kStep = 1 << 20;
+    int64_t least = 2;  // that a row takes, with the comma after it: {"a":1,"b":2},
+    for (const auto& name : names) least += static_cast<int64_t>(name.size()) + 5;
+    if (table.rows > limit / least) return std::nullopt;
     FastJsonWriter w;
     JsonValueOptions options;
-    options.max_bytes = static_cast<size_t>(limit);
     w.WriteByte('[');
+    int64_t may_take = std::min(limit, kShort), step = kStep;
     for (const auto& batch : table.batches) {
-      for (int64_t row = 0; row < batch->num_rows(); ++row) {
-        if (w.size() > 1) w.WriteByte(',');
+      for (int64_t row = 0; row < batch->num_rows();) {
+        const size_t before = w.size();
+        if (before > 1) w.WriteByte(',');
+        options.max_bytes = static_cast<size_t>(may_take);
         const Status written = WriteJsonRow(*batch, row, names, w, options);
+        if (written.IsCapacityError() && may_take < limit) {  // once more, when there is room for it
+          w.Truncate(before);
+          may_take = std::min(limit, may_take + step);
+          step *= 2;  // for one long row
+          ARROW_RETURN_NOT_OK(room.Hold(may_take + kAroundRows));
+          // So that it is never there twice: this much is set aside now, and takes no memory before it is written to.
+          w.Reserve(static_cast<size_t>(limit + kAroundRows));
+          continue;
+        }
         if (written.IsCapacityError()) return std::nullopt;
         ARROW_RETURN_NOT_OK(written);
+        step = kStep;
+        ++row;
       }
     }
     w.WriteByte(']');
+    if (may_take > kShort) ARROW_RETURN_NOT_OK(room.Hold(static_cast<int64_t>(w.size()) + kAroundRows));
     return w.Finish();
   }
 
@@ -4516,11 +4779,16 @@ class Server {
     // server. If none does, the rows of a larger result go in the message too, within reason.
     Route route = Route::kSummary;
     std::string rows;
+    Status no_room;  // for the rows in the message, which would not be too long for it
     if (call.offer.present) {
       const auto fits = [&](int64_t limit) -> Result<bool> {
-        ARROW_ASSIGN_OR_RAISE(auto all, AllRows(*handle, names, limit));
-        if (all) rows = std::move(*all);
-        return all.has_value();
+        auto all = AllRows(*handle, names, limit, *call.room);
+        if (!all.ok() || !all->has_value()) (void)call.room->Hold(0);
+        no_room = all.status().IsOutOfMemory() ? all.status() : Status::OK();
+        if (!no_room.ok()) return false;
+        ARROW_RETURN_NOT_OK(all.status());
+        if (*all) rows = std::move(**all);
+        return all->has_value();
       };
       const int64_t threshold = std::max(config_.inline_threshold, call.offer.inline_threshold);
       Result<bool> in_message = false;
@@ -4530,6 +4798,7 @@ class Server {
         if (route == Route::kSummary && !*in_message) in_message = fits(kMessageRowsBytes);
       }
       if (!in_message.ok()) return ToolError(call, in_message.status().message());
+      if (route == Route::kSummary && !no_room.ok() && !fetched.changed) return ToolError(call, no_room.message());
       if (route == Route::kSummary && *in_message) route = Route::kInline;
     }
 
@@ -4594,7 +4863,8 @@ class Server {
       if (!rows.empty()) {
         text += "\nEvery row is in structuredContent.rows.";
       } else if (shown < held->rows) {
-        text += call.offer.present && route == Route::kSummary ? "\nThis client accepts no way of passing rows that this server has for it, and they are too long for this message."
+        text += !no_room.ok() && route == Route::kSummary ? "\nThe other rows are not in this message, because the memory of this server is full."
+                : call.offer.present && route == Route::kSummary ? "\nThis client accepts no way of passing rows that this server has for it, and they are too long for this message."
                                                                : "\nThe other rows are not in this message.";
         text += " Pass the handle to a tool that accepts one";
         if (config_.handle_tickets && !FlightLocation().empty()) {
@@ -4654,7 +4924,8 @@ class Server {
     }
     if (!rows.empty()) {
       w.WriteRaw(",\"rows\":");
-      w.WriteRaw(rows);
+      rows.insert(0, w.Finish());  // and not the other way round: the rows may be most of the memory that this answer may take
+      w = FastJsonWriter(std::move(rows));
     }
     w.WriteRaw("},\"isError\":false");
 
@@ -4741,6 +5012,22 @@ class Output {
     if (line.empty()) return;
     line.push_back('\n');
     const std::lock_guard lock(mutex_);
+    Write(line);
+  }
+
+  /// The same for the members of an array, each of which goes when it has been written.
+  void SendAll(std::vector<std::string> members) {
+    if (members.empty()) return;
+    const std::lock_guard lock(mutex_);
+    for (bool first = true; std::string& member : members) {
+      Write(std::exchange(first, false) ? "[" : ",");
+      Write(std::exchange(member, {}));
+    }
+    Write("]\n");
+  }
+
+ private:
+  void Write(std::string_view line) {
     for (size_t sent = 0; sent < line.size() && !over_;) {
       pollfd watched[3] = {{fd_, POLLOUT, 0}, {stop_fd_, POLLIN, 0}, {in_fd_, POLLRDHUP, 0}};
       if (::poll(watched, 3, -1) < 0) continue;
@@ -4757,7 +5044,6 @@ class Output {
     }
   }
 
- private:
   static constexpr int kAtLeastMs = 1000;
 
   const int fd_, stop_fd_, in_fd_, patience_ms_;
@@ -4771,21 +5057,24 @@ class BatchAnswers {
  public:
   BatchAnswers(Output& output, int64_t messages) : output_(output), missing_(messages) {}
 
-  /// Takes the answer to one of the messages: empty when that message needs none. False when there is no memory to keep
-  /// it in. The request `id` is then answered with an error.
-  bool Add(std::string_view answer, std::string_view id = "null") {
-    const std::lock_guard lock(mutex_);
-    const bool room = answer.empty() || account_->Grow(static_cast<int64_t>(answer.size()) + 1).ok();
-    std::string refused;
+  /// Takes the answer to one of the messages, and what counts it: empty when that message needs none. False when there is no
+  /// memory to keep it in. The request `id` is then answered with an error.
+  bool Add(std::string answer, std::shared_ptr<AnswerRoom> counts, std::string_view id = "null") {
+    if (answer.size() < 64 << 10) answer.shrink_to_fit();  // a long one is where memory was set aside for it, and has taken none that it does not use
+    const bool room = answer.empty() || counts->Hold(static_cast<int64_t>(answer.size()) + 1).ok();
     if (!room) {
-      refused = std::format(
+      answer = std::format(
           R"({{"jsonrpc":"2.0","id":{},"error":{{"code":-32000,"message":"The answers of this batch take more memory than the server allows. What the call )"
           R"(may have changed stays, but its answer is lost: the call may have run, so check before you send it again, and send calls one per message"}}}})",
           id);
-      answer = refused;
+      (void)counts->Hold(0);
     }
-    if (!answer.empty()) (answers_ += answers_.empty() ? '[' : ',') += answer;
-    if (--missing_ == 0 && !answers_.empty()) output_.Send(std::move(answers_ += ']'));
+    const std::lock_guard lock(mutex_);
+    if (!answer.empty()) {
+      answers_.push_back(std::move(answer));
+      counts_.push_back(std::move(counts));
+    }
+    if (--missing_ == 0) output_.SendAll(std::move(answers_));
     return room;
   }
 
@@ -4793,8 +5082,8 @@ class BatchAnswers {
   Output& output_;
   std::mutex mutex_;
   int64_t missing_;
-  std::string answers_;
-  const std::shared_ptr<mcp::results::Account> account_ = BudgetPool::Instance()->Open();
+  std::vector<std::shared_ptr<AnswerRoom>> counts_;
+  std::vector<std::string> answers_;
 };
 
 /// Reads newline-delimited messages, until the client closes the stream or a signal says to stop.
@@ -5434,10 +5723,11 @@ int Run(const Config& config) {
   // Tool calls run side by side; everything else is answered in the order it arrives, so that a
   // handshake is always finished before the calls that follow it.
   // `room` is what a call takes of `requests` for its message of `bytes`; the calls of a batch share it.
-  // `made` is given the handle that the answer names, if the call makes one.
+  // `made` is given the handle that the answer names, if the call makes one, and `counts` counts the answer until it is sent.
   Requests requests;
   const auto answer = [&](const std::shared_ptr<const Message>& message, const std::function<void(std::string)>& send, std::shared_ptr<const void>& room,
-                          int64_t bytes, bool single, const std::shared_ptr<std::string>& made = std::make_shared<std::string>()) {
+                          int64_t bytes, bool single, const std::shared_ptr<std::string>& made = std::make_shared<std::string>(),
+                          const std::shared_ptr<AnswerRoom>& counts = std::make_shared<AnswerRoom>()) {
     if (std::string id = Server::Cancels(*message); !id.empty()) {
       calls.Stop(std::move(id));
       return send({});
@@ -5449,8 +5739,8 @@ int Run(const Config& config) {
           R"({{"jsonrpc":"2.0","id":{},"error":{{"code":-32000,"message":"Too much is waiting to be answered. This call did not run: send it again when earlier ones have been answered"}}}})",
           Server::IdOf(*message)));
     }
-    const auto call = [&server, message, made, room, named = server.Named(*message)](const std::stop_token& stop) {
-      std::string text = stop.stop_requested() ? std::string() : server.Dispatch(*message, stop, named, made.get());
+    const auto call = [&server, message, made, counts, room, named = server.Named(*message)](const std::stop_token& stop) {
+      std::string text = stop.stop_requested() ? std::string() : server.Dispatch(*message, stop, named, made.get(), counts.get());
       if (stop.stop_requested()) {  // who cancels a request does not wait for its answer, and never learns of its handle
         text.clear();
         if (!made->empty()) server.Forget(*made);
@@ -5487,10 +5777,12 @@ int Run(const Config& config) {
     for (const dom::element part : parts) {
       const auto one = std::make_shared<const Message>(message, part);
       const auto made = std::make_shared<std::string>();
-      const auto keep = [&server, answers, made, id = Server::IdOf(*one)](const std::string& text) {
-        if (!answers->Add(text, id.empty() ? std::string_view("null") : std::string_view(id)) && !made->empty()) server.Forget(*made);
+      const auto counts = std::make_shared<AnswerRoom>();
+      const auto keep = [&server, answers, made, counts, id = Server::IdOf(*one)](std::string text) {
+        const auto named = made->empty() ? nullptr : server.Use(*made);  // it must not go to make room for the answer that names it
+        if (!answers->Add(std::move(text), counts, id.empty() ? std::string_view("null") : std::string_view(id)) && !made->empty()) server.Forget(*made);
       };
-      answer(one, keep, room, bytes, false, made);
+      answer(one, keep, room, bytes, false, made, counts);
     }
   }
 

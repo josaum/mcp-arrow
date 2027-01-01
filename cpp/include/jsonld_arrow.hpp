@@ -117,6 +117,8 @@ inline constexpr int64_t kMaxSafeInteger = (int64_t{1} << 53) - 1;
 class FastJsonWriter {
  public:
   explicit FastJsonWriter(size_t reserve = 256) { out_.reserve(reserve); }
+  /// Goes on after `written`, in the same memory.
+  explicit FastJsonWriter(std::string written) : out_(std::move(written)) {}
 
   void WriteRaw(std::string_view json) { out_.append(json); }
   void WriteByte(char c) { out_.push_back(c); }
@@ -190,6 +192,7 @@ class FastJsonWriter {
   }
 
   [[nodiscard]] size_t size() const noexcept { return out_.size(); }
+  void Reserve(size_t size) { out_.reserve(size); }
   /// Takes back everything written after the first `size` bytes.
   void Truncate(size_t size) { out_.resize(std::min(size, out_.size())); }
   [[nodiscard]] std::string Finish() { return std::move(out_); }

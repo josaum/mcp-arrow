@@ -16,6 +16,7 @@ import threading
 import time
 
 import pyarrow as pa
+import pyarrow.csv
 import pyarrow.flight as flight
 import pyarrow.ipc
 import pyarrow.parquet
@@ -420,6 +421,66 @@ def test_scans_that_do_not_fit_side_by_side_take_turns(start, tmp_path):
     assert {result["structuredContent"]["rowCount"] for result in got.values()} == {table.num_rows}
 
 
+def test_csv_files_that_do_not_fit_side_by_side_take_turns(start, tmp_path):
+    """Arrow's CSV parser ends the process when it is refused memory. Here there is not enough for all of these at once, in the middle of a file."""
+    rows = 600_000
+    table = pa.table({"n": pa.array(range(rows), pa.int64()), "text": pa.array([f"row {n}" for n in range(rows)])})  # 11 MB as text, and 18 as Arrow
+    (tmp_path / "many").mkdir()
+    pa.csv.write_csv(table, tmp_path / "one.csv")
+    for part in range(4):
+        pa.csv.write_csv(table.slice(part * 150_000, 150_000), tmp_path / "many" / f"{part}.csv")
+    server = start("--max-result-bytes", 20_000_000, "--max-held-bytes", 20_000_000)
+    calls = [server.post("tools/call", {"name": "scan_object_storage", "arguments": {"uri": str(tmp_path / name), "format": "csv", "previewRows": 0}}) for name in ("one.csv", "many") * 8]
+    got = answers_to(server, calls)
+    assert [text_of(result) for result in got.values() if result.get("isError")] == []
+    assert {result["structuredContent"]["rowCount"] for result in got.values()} == {rows}
+    # Where there is not enough for one, it is refused, and the server is still there.
+    small = start("--max-result-bytes", 2_000_000, "--max-held-bytes", 2_000_000)
+    assert "more memory than the server allows (4.0 MB" in small.refused("scan_object_storage", {"uri": str(tmp_path / "one.csv")})
+    assert small.ok("query_database", {"uri": "sqlite://", "sql": "select 1 as one"})
+
+
+WORDY = "with recursive n(i) as (select 0 union all select i + 1 from n limit 50000) select i as {} from n"
+NO_WAY = {EXT: {"version": "1.0.0", "transports": []}}  # a client that gets rows in the message or not at all
+
+
+def test_rows_in_a_message_count_until_it_is_sent(start, tmp_path):
+    """A table can be a hundred times as large in JSON as it is in Arrow, and a client may be slow to read it."""
+    reading, writing = os.pipe()
+    trace = tmp_path / "memory.trace"
+    server = start("--max-result-bytes", 30_000_000, "--max-held-bytes", 30_000_000, env={"ARROW_MCP_MEMORY_TRACE": str(trace)}, stdout=writing)
+    os.close(writing)
+    count = lambda: int(trace.read_text().split("\n")[-2].split("pool=")[1].split()[0]) if trace.exists() and "\n" in trace.read_text() else 0  # noqa: E731
+    for _ in range(3):
+        server.post("tools/call", {"name": "query_database", "arguments": {"uri": "sqlite://", "sql": WORDY.format("x" * 200), "previewRows": 0}}, meta=NO_WAY)
+    until(lambda: count() > 30_000_000)  # three answers of 10.5 MB
+    with os.fdopen(reading, "rb") as lines:
+        answers = [json.loads(lines.readline()) for _ in range(3)]
+        for answer in answers:
+            rows = answer["result"]["structuredContent"]["rows"]
+            assert len(rows) == 50_000 and rows[0] == {"x" * 200: 0} and rows[-1] == {"x" * 200: 49_999}
+        until(lambda: 0 < count() < 3_000_000)  # what is left are the handles
+
+
+def test_rows_that_there_is_no_memory_for_in_a_message(start, tmp_path):
+    """A question is then refused. A statement that has changed data is not said to have failed."""
+    file = f"sqlite:///{tmp_path}/t.db"
+    server = start("--max-result-bytes", 4_000_000, "--max-held-bytes", 4_000_000)
+    wordy = WORDY.format("x" * 200)
+    said = server.refused("query_database", {"uri": "sqlite://", "sql": wordy}, meta=NO_WAY)
+    assert "more memory than the server allows (8.0 MB" in said
+    assert server.ok("query_database", {"uri": file, "sql": "create table t (i integer)"})
+    changed = server.ok("query_database", {"uri": file, "sql": wordy.replace("select i as", "insert into t select i from n where true returning i as").removesuffix(" from n")}, meta=NO_WAY)
+    assert "not in this message, because the memory of this server is full" in text_of(changed) and "rows" not in changed["structuredContent"]
+    assert changed["structuredContent"]["rowCount"] == 50_000
+    assert '{"c":50000}' in text_of(server.ok("query_database", {"uri": file, "sql": "select count(*) as c from t"}))
+    # With another way to get the rows, they do not have to be in the message.
+    assert server.ok("query_database", {"uri": "sqlite://", "sql": wordy}, meta={EXT: {"version": "1.0.0", "transports": ["flight-uds", "flight-grpc"], "inlineThresholdBytes": 1 << 21}})
+    # And one row can be most of a message.
+    long = server.ok("query_database", {"uri": "sqlite://", "sql": "select hex(zeroblob(1500000)) as x"}, meta=NO_WAY)
+    assert long["structuredContent"]["rows"] == [{"x": "0" * 3_000_000}]
+
+
 def test_a_result_that_ends_for_want_of_memory(start, warehouse):
     """A question is refused when there is no memory for its rows, as a scan is. To show the first ones would depend on what else the server holds."""
     source = warehouse(1)
@@ -535,6 +596,31 @@ def test_a_table_that_is_being_fetched_is_not_dropped_for_a_scan(start, tmp_path
     assert server.ok("scan_object_storage", {"uri": str(tmp_path / "whole.arrow"), "maxRows": 1, "previewRows": 0})  # takes more than is free
     assert "Unknown or expired" in server.error("io.github.josaum/arrow/extendLease", {"handleId": other["handleId"]})["message"]
     assert server.result("io.github.josaum/arrow/extendLease", {"handleId": fetched["handleId"]}) and reader.read_all().num_rows == 31
+
+
+def test_a_table_that_is_being_fetched_is_the_last_to_go(start, tmp_path):
+    """New results push out the oldest handles, but first those that nobody is fetching. Who is fetching one that has to go gets all of it."""
+    table = pa.table({"x": pa.array([b"x" * (1 << 20)] * 20)})
+    with pa.ipc.new_file(tmp_path / "t.arrow", table.schema) as writer:
+        writer.write_table(table.combine_chunks(), max_chunksize=1)
+    server = start("--max-result-bytes", 60 << 20, "--max-held-bytes", 45 << 20)  # two of them
+    make = lambda: server.ok("scan_object_storage", {"uri": str(tmp_path / "t.arrow")})["structuredContent"]  # noqa: E731
+    there = lambda made: "error" not in server.request("io.github.josaum/arrow/extendLease", {"handleId": made["handleId"]})  # noqa: E731
+
+    def begin(made):  # with a window that does not grow, so that the rest stays with the server
+        client = flight.connect(made["flightLocation"], generic_options=[("grpc.http2.bdp_probe", 0), ("grpc.http2.lookahead_bytes", 1 << 16)])
+        reader = client.do_get(flight.Ticket(made["handleId"].encode()))
+        assert reader.read_chunk().data.num_rows == 1
+        return reader
+
+    first, second = make(), make()
+    reader = begin(first)
+    third = make()
+    assert [there(made) for made in (first, second, third)] == [True, False, True]
+    other = begin(third)
+    fourth = make()  # both are being fetched, so the older goes
+    assert [there(made) for made in (first, third, fourth)] == [False, True, True]
+    assert reader.read_all().num_rows == other.read_all().num_rows == 19
 
 
 def test_a_client_that_has_stopped_fetching(start, tmp_path):

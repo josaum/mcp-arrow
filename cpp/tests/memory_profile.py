@@ -257,6 +257,8 @@ class Data:
         with pa.ipc.new_file(self.ipc, table.schema) as writer:
             writer.write_table(table, max_chunksize=250_000)
         pa.csv.write_csv(table, self.csv)
+        self.wordy = folder / "wordy.parquet"  # 140 kB as Arrow, and nearly 16 MB as JSON, which has the name in every row
+        pa.parquet.write_table(pa.table({"n" * 100: pc.bit_wise_and(ids, 63).cast(pa.int8())[:140_000]}), self.wordy)
         self.bytes = sum(path.stat().st_size for path in (self.parquet, self.ipc, self.csv))
         self.warehouse = None
         try:
@@ -275,6 +277,9 @@ class Data:
 
 
 SHM = {EXT: {"version": "1.0.0", "transports": ["shm-memfd"]}}  # what a client on this machine says that can map shared memory
+
+
+ROWS = {EXT: {"version": "1.0.0", "transports": []}}  # and one that has no other way to get rows than in the message
 
 
 def map_shared(result: dict) -> int:
@@ -347,6 +352,18 @@ def ten(call_of, meta=None):
     return run
 
 
+def full(then):
+    """The same on a server that has loaded its drivers and is full of handles."""
+
+    def run(probe, data):
+        drivers(probe, data)
+        for _ in range(4):
+            probe.call(*parquet(data))
+        then(probe, data)
+
+    return run
+
+
 def while_fetched(call_of):
     """Four results are on their way to clients that have stopped reading while five more are made."""
 
@@ -373,6 +390,14 @@ def sorts(data):
 
 def parquet(data):
     return data.scan(data.parquet)
+
+
+def csv(data):
+    return data.scan(data.csv)
+
+
+def wordy(data):
+    return data.scan(data.wordy)
 
 
 def filtered(data):
@@ -403,6 +428,9 @@ SCENARIOS = [
     ("10 at once parquet", ten(parquet), FILES, False),
     ("filtered x5", five(filtered), ONE, False),
     ("10 at once filtered", ten(filtered), ONE, False),
+    ("10 at once csv", ten(csv), ONE, False),
+    ("full, 10 at once csv", full(ten(csv)), ONE, False),
+    ("full, 10 long answers", full(ten(wordy, ROWS)), ONE, False),
     ("10 at once sqlite", ten(sqlite), BOTH, False),
     ("10 at once duckdb", ten(duckdb), BOTH, False),
     ("shm parquet x5", five(parquet, map_shared, SHM), FILES, False),

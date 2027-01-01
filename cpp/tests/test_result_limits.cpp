@@ -631,6 +631,42 @@ void TestTakingOver() {
     CHECK(fetched.rows == 1 && fetched.batches[0]->Equals(*batch->Slice(0, 1)));
     CHECK(BufferLedger().Add(*fetched.batches[0], [&](const arrow::Buffer& buffer) { return mcp::results::IsForeign(buffer, &pool); }) == 0);
   }
+  {  // also when a dictionary is empty, and keeps all of the driver's batch all the same
+    const auto numbers = Numbers(0, 4);
+    const auto empty = arrow::MakeArray(arrow::ArrayData::Make(arrow::int64(), 0, {nullptr, arrow::SliceBuffer(numbers->column_data(0)->buffers[1], 0, 0)}, 0));
+    const auto coded = MUST(arrow::DictionaryArray::FromArrays(arrow::dictionary(arrow::int8(), arrow::int64()), MUST(arrow::json::ArrayFromJSONString(arrow::int8(), "[null, null, null, null]")), empty));
+    auto batch = Foreign(*arrow::RecordBatch::Make(arrow::schema({arrow::field("n", arrow::int64()), arrow::field("d", coded->type())}), 4, {numbers->column(0), coded}));
+    const auto first = batch->Slice(0, 2);
+    CHECK(batch->column_data(1)->dictionary->buffers[1] != nullptr && is_foreign(*batch->column_data(1)->dictionary->buffers[1]));
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    Collector collector({2, kNoLimit}, &pool, Origin::kDriver, std::make_shared<Counted>());
+    CHECK(!collector.Add(batch) && collector.failure().ok());
+    const Fetched fetched = collector.Finish(nullptr);
+    CHECK(fetched.rows == 2 && fetched.batches[0]->Equals(*first) && fetched.batches[0]->ValidateFull().ok());
+    for (const auto& buffer : fetched.batches[0]->column_data(1)->dictionary->buffers) CHECK(buffer == nullptr || !mcp::results::IsForeign(*buffer, &pool));
+  }
+  {  // what somebody else has counted is handed over, and nobody is asked for room that is taken already
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    const auto batch = Foreign(*OneColumn("d", coded_as("[0, 1]")));
+    const int64_t bytes = BufferLedger(true).Add(*batch, is_foreign);
+    struct Given final : Account {
+      int64_t bytes = 0, grown = 0;
+      arrow::Status Grow(int64_t more) override { return bytes += more, grown += more, arrow::Status::OK(); }
+      void Shrink(int64_t less) override { bytes -= less; }
+      arrow::Status Give(Account& other, int64_t count) override { return bytes -= count, static_cast<Given&>(other).bytes += count, arrow::Status::OK(); }
+    } reader;
+    reader.bytes = bytes + 100;
+    const auto account = std::make_shared<Given>();
+    Collector collector({kNoLimit, kNoLimit}, &pool, Origin::kArrow, account);
+    Collector::Counted counted{reader, bytes + 100};
+    CHECK(collector.Add(batch, &counted) && counted.bytes == 100 && reader.bytes == 100 && account->bytes == bytes && account->grown == 0);
+    Counted plain;  // one that knows nothing of the other
+    const auto other = std::make_shared<Counted>();
+    plain.bytes = bytes;
+    Collector second({kNoLimit, kNoLimit}, &pool, Origin::kArrow, other);
+    Collector::Counted all{plain, bytes};
+    CHECK(second.Add(batch, &all) && all.bytes == 0 && plain.bytes == 0 && other->bytes == bytes);
+  }
   for (const int64_t rows : {2, 3}) {  // no room for a later partition is no matter when the result is complete without it
     arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
     const auto none = std::make_shared<Counted>();
