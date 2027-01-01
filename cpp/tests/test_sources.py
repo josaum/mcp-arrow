@@ -930,6 +930,56 @@ def test_only_the_names_of_directories_are_wanted(start, tmp_path):
     assert found["year"].to_pylist() == [2023] * 8000 + [2024] * 8000
 
 
+def test_parquet_says_what_a_uuid_is(server, tmp_path):
+    """A file that Arrow did not write says it in Parquet's own words. The columns are UUID and JSON all the same, and not bytes and text."""
+    duckdb = pytest.importorskip("duckdb")
+    path = tmp_path / "ids.parquet"
+    duckdb.sql(f"""copy (select '0189a3c4-0000-7000-8000-000000000001'::uuid as id, '{{"a": 1}}'::json as doc) to '{path}' (format parquet)""")
+    want = pa.parquet.read_table(path)
+    assert [str(kind) for kind in want.schema.types] == ["extension<arrow.uuid>", "extension<arrow.json>"]
+    found = server.ok("scan_object_storage", {"uri": str(path)})
+    assert fetch(found).equals(want) and rows_of(found) == [{"id": "0189a3c4-0000-7000-8000-000000000001", "doc": '{"a": 1}'}]
+
+
+def test_runs_inside_other_columns(server, tmp_path):
+    """Rows stored as runs, inside a list or a struct: with a record batch that has no rows, and beside a file that has no such column."""
+    runs = pa.RunEndEncodedArray.from_arrays(pa.array([1, 4], pa.int32()), pa.array([7, -1]))
+    columns = {"l": pa.ListArray.from_arrays(pa.array([0, 1, 1, 3, 4], pa.int32()), runs), "s": pa.StructArray.from_arrays([runs], ["a"]), "r": runs}
+    for name, column in columns.items():
+        (tmp_path / name).mkdir()
+        schema = pa.schema([(name, column.type)])
+        with pa.ipc.new_file(tmp_path / name / "a.arrow", schema) as writer:
+            for part in (column, column.slice(0, 0), column.slice(1, 2)):
+                writer.write_batch(pa.RecordBatch.from_arrays([part], schema=schema))
+        with pa.ipc.new_file(tmp_path / name / "b.arrow", pa.schema([("id", pa.int64())])) as writer:
+            writer.write_table(pa.table({"id": [5, 6]}))
+        plain = pa.array(column.to_pylist() + column.slice(1, 2).to_pylist())
+        assert fetch(server.ok("scan_object_storage", {"uri": str(tmp_path / name / "a.arrow")}))[name].to_pylist() == plain.to_pylist(), name
+        both = fetch(server.ok("scan_object_storage", {"uri": str(tmp_path / name), "format": "ipc"}))
+        assert both[name].to_pylist() == plain.to_pylist() + [None, None] and both["id"].to_pylist() == [None] * 6 + [5, 6], name
+
+
+def test_a_parquet_file_without_rows(server, tmp_path):
+    """A row group can have no rows. Nothing is read of it, whatever its columns are: Arrow ends the process over some."""
+    places = pa.ExtensionArray.from_storage(pa.opaque(pa.binary(), "geometry", "postgis"), pa.array([b"\x01", b"\x02"]))
+    coded = pa.DictionaryArray.from_arrays(pa.array([1, None, 0, 1], pa.int8()), places)
+    pa.parquet.write_table(pa.table({"g": coded, "n": [1, 2, 3, 4]}).slice(0, 0), tmp_path / "none.parquet")
+    assert pa.parquet.ParquetFile(tmp_path / "none.parquet").metadata.num_row_groups == 1
+    found = server.ok("scan_object_storage", {"uri": str(tmp_path / "none.parquet")})["structuredContent"]
+    assert found["rowCount"] == 0 and [column["name"] for column in found["columns"]] == ["g", "n"]
+    assert server.ok("query_database", {"uri": "sqlite://", "sql": "select 1 as alive"})
+
+
+def test_a_csv_row_of_more_than_a_megabyte(server, tmp_path, need):
+    """It cannot be read here. The answer says so, and how to read the file, and not what option of Arrow to set."""
+    need("duckdb")
+    (tmp_path / "long.csv").write_text("id,text\n1," + "x" * (5 << 19) + "\n2,short\n")
+    said = server.refused("scan_object_storage", {"uri": str(tmp_path / "long.csv")})
+    assert "A row of long.csv is longer than the megabyte" in said and "block size" not in said, said
+    read = server.ok("query_database", {"uri": "duckdb://", "sql": said[said.index("select * from read_csv"):].replace("select *", "select id, length(text) as n")})
+    assert rows_of(read) == [{"id": 1, "n": 5 << 19}, {"id": 2, "n": 5}]
+
+
 def test_a_scan_that_runs_out_of_memory_is_not_cut_there(start, tmp_path):
     """The record batch fits, and a copy of its first 10 MB does not fit beside it. To return what was copied up to then, as if it ended at a limit, would be wrong."""
     table = pa.table({"n": pa.array(range(1_500_000), pa.int64())})  # 12 MB
@@ -1068,6 +1118,62 @@ def test_duckdb_in_memory_reads_no_file_that_nobody_listed(tmp_path, need):
         wide.stop()
 
 
+def test_a_listed_source_as_an_operator_writes_it(start, tmp_path, monkeypatch, need):
+    """A path from where the server is started, and a database with a parameter that stays in it."""
+    need("duckdb")
+    (tmp_path / "in" / "sub").mkdir(parents=True)
+    (tmp_path / "out").mkdir()
+    for place in ("in/a.parquet", "in/sub/b.parquet", "out/o.parquet"):
+        pa.parquet.write_table(pa.table({"n": [1]}), tmp_path / place)
+    duck = f"duckdb://{tmp_path}/in/x.duckdb"
+    monkeypatch.chdir(tmp_path)
+    for entry in ("in/", "./in/", "./in/./"):
+        server = start("--allow", entry, "--allow", duck)
+        for inside in ("in/a.parquet", "in/sub/b.parquet"):
+            assert fetch(server.ok("scan_object_storage", {"uri": str(tmp_path / inside)})).num_rows == 1, (entry, inside)
+        assert "not one of them" in server.refused("scan_object_storage", {"uri": str(tmp_path / "out/o.parquet")}), entry
+        server.ok("query_database", {"uri": duck, "sql": "create table if not exists t as select 1 as n"})
+        assert rows_of(server.ok("query_database", {"uri": duck + "?access_mode=read_only", "sql": "select n from t"})) == [{"n": 1}]
+        assert "not one of them" in server.refused("query_database", {"uri": duck + "?temp_directory=/tmp", "sql": "select 1"})
+    # Without "/" at its end an entry is one place, also where "." is what ends it.
+    for entry in (".", "in", "./in/sub/."):
+        server = start("--allow", entry)
+        for inside in ("in/a.parquet", "in/sub/b.parquet"):
+            assert "not one of them" in server.refused("scan_object_storage", {"uri": str(tmp_path / inside)}), (entry, inside)
+    server = start("--allow", "./in/a.parquet")
+    assert fetch(server.ok("scan_object_storage", {"uri": str(tmp_path / "in/a.parquet")})).num_rows == 1
+    assert "not one of them" in server.refused("scan_object_storage", {"uri": str(tmp_path / "in/sub/b.parquet")})
+    assert fetch(start("--allow", "./").ok("scan_object_storage", {"uri": str(tmp_path / "in/sub/b.parquet")})).num_rows == 1  # as it says
+
+    def refused_at_start(entry, cwd) -> str:
+        failed = subprocess.run([str(BINARY), "--allow", entry], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        assert failed.returncode == 2, (entry, failed.stderr)
+        return failed.stderr
+
+    # ".." is taken out of a path as written, and the file system takes it out of where a link leads: "link/../a.parquet"
+    # would be the file beside the link here, and the one beside what the link points to there. So it is not accepted.
+    os.symlink(tmp_path / "in" / "sub", tmp_path / "link")
+    for entry in ("link/../a.parquet", "in/sub/..", "in/sub/../", "..", "../"):
+        assert f"--allow {entry} has '..' in it" in refused_at_start(entry, tmp_path)
+    assert "--allow . is the root of the file system from here" in refused_at_start(".", "/")  # which is everything, and nobody has said so
+
+
+def test_an_exact_directory_does_not_allow_its_files(start, tmp_path, monkeypatch):
+    (tmp_path / "nested").mkdir()
+    pa.parquet.write_table(pa.table({"n": [1]}), tmp_path / "nested" / "one.parquet")
+    monkeypatch.chdir(tmp_path)
+    for entry in (".", str(tmp_path), f"file://{tmp_path}"):
+        server = start("--allow", entry)
+        for uri in (str(tmp_path), f"{tmp_path}/", f"file://{tmp_path}"):
+            assert "scanning this directory needs a recursive grant" in server.refused("scan_object_storage", {"uri": uri}), (entry, uri)
+    assert fetch(start("--allow", "./").ok("scan_object_storage", {"uri": str(tmp_path)})).num_rows == 1
+    assert fetch(start("--allow", "./nested/one.parquet").ok("scan_object_storage", {"uri": str(tmp_path / "nested" / "one.parquet")})).num_rows == 1
+    odd = tmp_path / "v1..v2"
+    odd.mkdir()
+    pa.parquet.write_table(pa.table({"n": [2]}), odd / "one.parquet")
+    assert fetch(start("--allow", f"{odd}/").ok("scan_object_storage", {"uri": f"{odd}/"})).num_rows == 1
+
+
 def test_only_listed_sources(start, tmp_path):
     """With --allow, the server opens what the operator listed and nothing else, whatever a prompt says."""
     inside, outside = tmp_path / "inside", tmp_path / "outside"
@@ -1113,6 +1219,8 @@ def test_a_bucket_is_listed_with_or_without_its_slash(start, s3):
         assert fetch(server.ok("scan_object_storage", {"uri": uri})).equals(SALES), uri
     for elsewhere in ("s3://lake", "s3://lake/", "s3://lake/listed-too/one.parquet", s3("listed/one.parquet")):
         assert "sources" in server.refused("scan_object_storage", {"uri": elsewhere}), elsewhere
+    exact = start("--allow", "s3://lake/listed", env={"AWS_ENDPOINT_URL": f"http://{address}", "AWS_ACCESS_KEY_ID": "AKIDEXAMPLE", "AWS_SECRET_ACCESS_KEY": "sekret-key-value"})
+    assert "scanning this directory needs a recursive grant" in exact.refused("scan_object_storage", {"uri": "s3://lake/listed"})
 
 
 def test_a_list_of_sources_is_not_left_by_other_ways(start, tmp_path, need):
@@ -1148,6 +1256,11 @@ def test_a_list_of_sources_is_not_left_by_other_ways(start, tmp_path, need):
         assert "could lead to another one" in server.refused("ingest_arrow_handle", {"handleId": "hdl_" + "0" * 26, "uri": f"{db}x?{parameter}", "table": "t"}), parameter
     assert "sources" not in server.refused("query_database", {"uri": f"{db}x?application_name=probe&connect_timeout=2", "sql": "select 1"})  # it tried to connect
     assert "sources" not in server.refused("scan_object_storage", {"uri": "s3://exact/one.parquet?endpoint_override=127.0.0.1:1&scheme=http"})  # as the operator wrote it
+    # Who is asking may be said of a single listed place as well, and nothing else may.
+    one = start("--allow", "abfss://one@acct.invalid/exact.parquet")
+    assert "sources" not in one.refused("scan_object_storage", {"uri": "abfss://one@acct.invalid/exact.parquet?sv=2024-08-04&sp=r&sig=abc"})  # it tried to connect
+    for other in ("exact.parquet?dfs_storage_authority=127.0.0.1:1", "exact.parquet?sig=abc&enable_tls=false", "other.parquet?sig=abc"):
+        assert "not one of them" in one.refused("scan_object_storage", {"uri": f"abfss://one@acct.invalid/{other}"}), other
 
     assert server.ok("scan_object_storage", {"uri": f"{inside}/same.parquet"})["structuredContent"]["rowCount"] == SALES.num_rows
     for path in ("link.parquet", "more/one.parquet"):

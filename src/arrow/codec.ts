@@ -12,7 +12,7 @@
  * This is an experimental mapping. MCP itself specifies JSON-RPC text on the wire.
  */
 import {
-  Bool, DataType, Dictionary, Field, Float64, Int32, IntervalUnit, RecordBatchStreamWriter,
+  Bool, DataType, DateUnit, Dictionary, Field, Float64, Int32, IntervalUnit, RecordBatchStreamWriter, TimeUnit,
   Schema, Struct, Table, UnionMode, Utf8, Utf8View, Vector, makeData, RecordBatch, tableFromIPC, vectorFromArray,
 } from 'apache-arrow';
 import { CompressedStreamWriter, type Compression } from './compression';
@@ -233,17 +233,25 @@ function keyText(type: DataType): (key: unknown) => string {
   };
 }
 
-/** Whether a type has a union somewhere in it. */
-function hasUnion(type: DataType): boolean {
-  return DataType.isUnion(type) || (type.children ?? []).some((field) => hasUnion(field.type));
+/**
+ * Whether the values of a type have to be read by their places. A value of a union does not say which of its types it
+ * has. A timestamp or a date comes from Arrow as a double, rounded: the last nanosecond of a day would be the next day.
+ * And a dictionary whose indices are 64 bits wide cannot be read as a value at all.
+ */
+function readByPlace(type: DataType): boolean {
+  if (DataType.isUnion(type) || DataType.isTimestamp(type) || DataType.isDate(type)) return true;
+  if (DataType.isDictionary(type)) return true;
+  return (type.children ?? []).some((field) => readByPlace(field.type));
 }
 
-/**
- * The values of a column in JSON form. A value of a union does not say which of its types it has, and a decimal or a
- * timestamp cannot be read without that. So what has a union in it is read by the places of its values.
- */
+/** How many of a timestamp's units are a millisecond, or how many milliseconds one of them is. */
+function perMillisecond(unit: TimeUnit): [bigint, bigint] {
+  return unit === TimeUnit.SECOND ? [1n, 1000n] : unit === TimeUnit.MILLISECOND ? [1n, 1n] : unit === TimeUnit.MICROSECOND ? [1000n, 1n] : [1000000n, 1n];
+}
+
+/** The values of a column in JSON form. What readByPlace names is read from the buffers, and the rest as Arrow hands it out. */
 function cellsOf(vector: Vector, type: DataType, spend: (text: number) => void): unknown[] {
-  if (!hasUnion(type)) {
+  if (!readByPlace(type)) {
     const plain = plainFor(type);
     return Array.from(vector, (v) => {
       spend(v?.length ?? 0);
@@ -253,8 +261,50 @@ function cellsOf(vector: Vector, type: DataType, spend: (text: number) => void):
   const out: unknown[] = [];
   for (const data of vector.data) {
     if (data.length === 0) continue; // and its children may be nothing that can be read
-    const children = data.children.map((child, k) => cellsOf(new Vector([child]), type.children[k].type, spend));
+    if (DataType.isTimestamp(type) || DataType.isDate(type)) {
+      // Whole milliseconds since 1970, rounded down as Python does, and as text where a double cannot hold them.
+      const [divide, multiply] = DataType.isTimestamp(type) ? perMillisecond(type.unit) : type.unit === DateUnit.DAY ? [1n, 86400000n] : [1n, 1n];
+      const values = data.values as ArrayLike<number | bigint>;
+      for (let i = 0; i < data.length; i++) {
+        if (!data.getValid(i)) {
+          out.push(null);
+          continue;
+        }
+        const value = BigInt(values[i]) * multiply;
+        out.push(plainValue(value / divide - (value % divide < 0n ? 1n : 0n)));
+      }
+      continue;
+    }
+    if (DataType.isDictionary(type)) {
+      // Only the entries that rows name are read, each once, and each costs what it has whenever a row names it:
+      // an entry that no row names is in no row.
+      const entries = new Map<number, [unknown, number]>();
+      const indices = data.values as ArrayLike<number | bigint>;
+      for (let i = 0; i < data.length; i++) {
+        const at = Number(indices[i]);
+        if (!data.getValid(i) || !data.dictionary || at < 0 || at >= data.dictionary.length) {
+          out.push(null);
+          continue;
+        }
+        let entry = entries.get(at);
+        if (!entry) {
+          let cost = 0;
+          entry = [cellsOf(data.dictionary.slice(at, at + 1), type.dictionary, (text) => { cost += text; })[0] ?? null, 0];
+          entry[1] = cost;
+          entries.set(at, entry);
+        }
+        spend(entry[1]);
+        out.push(entry[0]);
+      }
+      continue;
+    }
     const offsets = data.valueOffsets as ArrayLike<number | bigint>;
+    // Of a list, only the items that its rows name: a slice of a column, and one entry of a dictionary, keep the items of
+    // all the rows there were.
+    const ranged = DataType.isList(type) || DataType.isMap(type);
+    const first = ranged ? Number(offsets[0]) : 0;
+    const children = data.children.map((child, k) =>
+      cellsOf(ranged ? new Vector([child]).slice(first, Number(offsets[data.length])) : new Vector([child]), type.children[k].type, spend));
     for (let i = 0; i < data.length; i++) {
       if (DataType.isUnion(type)) {
         const of = children[type.typeIdToChildIndex[data.typeIds[i]]];
@@ -266,7 +316,7 @@ function cellsOf(vector: Vector, type: DataType, spend: (text: number) => void):
       } else if (DataType.isFixedSizeList(type)) {
         out.push(children[0].slice(i * type.listSize, (i + 1) * type.listSize));
       } else { // a list or a map: its items are among those of all rows
-        const items = children[0].slice(Number(offsets[i]), Number(offsets[i + 1]));
+        const items = children[0].slice(Number(offsets[i]) - first, Number(offsets[i + 1]) - first);
         if (!DataType.isMap(type)) {
           out.push(items);
           continue;

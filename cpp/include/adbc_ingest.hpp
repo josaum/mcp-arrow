@@ -1130,13 +1130,16 @@ class IngestStreamAdapter final : public arrow::RecordBatchReader {
     plan.layouts = LayoutsFor(dialect);
     plan.validate = validate;
     plan.pool = pool;
+    // A join gives two columns one name, and an answer shows them apart: "id" and "id_2". Those are their names here, too,
+    // for `columns`, for `rename` and in the table.
+    const std::vector<std::string> shown = mcp::jsonld_arrow::UniqueFieldNames(source.fields());
     if (options.columns.empty()) {
       for (int i = 0; i < source.num_fields(); ++i) plan.columns.push_back(i);
     } else {
       for (const auto& name : options.columns) {
-        const int index = source.GetFieldIndex(name);
-        if (index < 0) return arrow::Status::Invalid("The source has no single column named '", name, "'");
-        plan.columns.push_back(index);
+        const auto at = std::find(shown.begin(), shown.end(), name);
+        if (at == shown.end()) return arrow::Status::Invalid("The source has no column named '", name, "'");
+        plan.columns.push_back(static_cast<int>(at - shown.begin()));
       }
     }
     if (plan.columns.empty()) return arrow::Status::Invalid("The source has no columns to write");
@@ -1144,9 +1147,9 @@ class IngestStreamAdapter final : public arrow::RecordBatchReader {
     std::unordered_set<std::string> names;
     std::vector<bool> renamed(options.rename.size(), false);
     for (const int index : plan.columns) {
-      auto field = source.field(index);
+      auto field = source.field(index)->WithName(shown[static_cast<size_t>(index)]);
       for (size_t r = 0; r < options.rename.size(); ++r) {
-        if (options.rename[r].first != source.field(index)->name()) continue;
+        if (options.rename[r].first != shown[static_cast<size_t>(index)]) continue;
         if (options.rename[r].second.empty()) return arrow::Status::Invalid("A column cannot be renamed to nothing");
         field = field->WithName(options.rename[r].second);
         renamed[r] = true;
@@ -1684,8 +1687,13 @@ inline arrow::Result<IngestOutcome> IngestStream(const Target& target, std::shar
     }
     if (!status.ok()) {
       const bool undone = transaction && AdbcConnectionRollback(main.get(), problem.slot()) == ADBC_STATUS_OK;
+      // A database that refuses a commit, over a key that another load has taken meanwhile, has ended the transaction by
+      // that: there is nothing left to roll back, and the connection still answers.
+      // An engine in this process has no connection that could have broken and come back: what answers is what refused.
+      const bool refused = committing && !undone && (dialect == Dialect::kDuckDb || dialect == Dialect::kSqlite) && main.TextOf("select '1'") == "1";
       return failed(status, !outcome.transactional ? "there was no transaction to undo: rows written before the failure stay there"
                             : undone               ? "the transaction was rolled back: nothing was written"
+                            : refused              ? "the database refused the commit: nothing was written"
                             : committing           ? "the connection broke during the commit: whether the rows are there is not known"
                                                    : "the connection broke before the commit, and a database drops an unfinished transaction: nothing was written");
     }

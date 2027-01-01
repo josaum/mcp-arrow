@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { Client } from '@modelcontextprotocol/client';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
-import { decodeFrame, encodeMessage, encodeWithTable, frameTable, type JsonRpc } from '../src/arrow/codec';
+import { decodeFrame, encodeMessage, encodeWithTable, frameTable, rowsFromTable, type JsonRpc } from '../src/arrow/codec';
 import { FrameReader } from '../src/arrow/frames';
 import { inspectFrame } from '../src/arrow/inspect';
 import { portChannel } from '../src/arrow/channels';
@@ -12,7 +12,7 @@ import { COLUMN_TOOLS, createDemoServer, makeOrders, ordersTable } from '../src/
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { callToolWithColumns, columnsOut } from '../src/arrow/columns';
-import { Float64, Int64, makeData, Null, Table, Vector, tableFromArrays, Timestamp, TimeUnit, vectorFromArray } from 'apache-arrow';
+import { Dictionary, Field, Float64, Int32, Int64, List, makeData, Null, Table, Utf8, Vector, tableFromArrays, Timestamp, TimeUnit, vectorFromArray } from 'apache-arrow';
 import * as z from 'zod';
 
 const result = (structuredContent: unknown): JsonRpc => ({ jsonrpc: '2.0', id: 1, result: { content: [], structuredContent } });
@@ -216,4 +216,36 @@ it('falls back to rows over plain HTTP, even if the client forges the column mar
   const forged = await client.callTool({ name: 'query_orders', arguments: { rows: 5 }, _meta: { 'mcp-arrow/columns': { result: true, via: 'guess' } } });
   expect((forged.structuredContent as any).orders).toHaveLength(5);
   await client.close();
+});
+
+describe('rows of coded values', () => {
+  const type = new Dictionary(new Utf8(), new Int32());
+  const entries = vectorFromArray(['short', 'x'.repeat(1 << 20)], new Utf8());
+  const column = (index: number, chunks: number) =>
+    new Table({ d: new Vector(Array.from({ length: chunks }, () => makeData({ type, length: 1, nullCount: 0, data: Int32Array.of(index), dictionary: entries }))) });
+
+  it('cost what the rows have, and not what their dictionary has', () => {
+    // 300 chunks share a dictionary with a megabyte that none of them names.
+    const rows = rowsFromTable(column(0, 300));
+    expect(rows).toHaveLength(300);
+    expect(new Set(rows.map((row) => row.d))).toEqual(new Set(['short']));
+  });
+
+  it('read of a list only the items that its rows name', () => {
+    // 20000 lists of one time each, and every row names another: a list's items are not read again for each of them.
+    const lists = vectorFromArray(Array.from({ length: 20000 }, (_, i) => [new Date(i * 1000)]), new List(new Field('item', new Timestamp(TimeUnit.MILLISECOND))));
+    const coded = new Dictionary(lists.type, new Int32());
+    const table = new Table({ d: new Vector([makeData({ type: coded, length: 20000, nullCount: 0, data: Int32Array.from({ length: 20000 }, (_, i) => i), dictionary: lists })]) });
+    const started = performance.now();
+    const rows = rowsFromTable(table);
+    expect(rows[19999].d).toEqual([19999000]);
+    expect(performance.now() - started).toBeLessThan(2000);
+    // A slice of a column of lists has the rows of the slice.
+    expect(rowsFromTable(new Table({ l: lists.slice(19998, 20000) })).map((row) => row.l)).toEqual([[19998000], [19999000]]);
+  });
+
+  it('cost it for every row that names it', () => {
+    expect(rowsFromTable(column(1, 200))).toHaveLength(200);
+    expect(() => rowsFromTable(column(1, 300))).toThrow('too large to turn into rows');
+  });
 });

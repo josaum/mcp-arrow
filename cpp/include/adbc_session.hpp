@@ -184,8 +184,8 @@ inline std::string SqliteNamePart(std::string_view part) {
   return out;
 }
 
-/// Whether a name that SQLite is given is a database in memory: ":memory:" itself, or a "file:" name whose path is that,
-/// or whose last "mode" is memory, or which asks for the file system that is one. The name is read as SQLite reads it,
+/// Whether a name that SQLite is given is a database that is gone with its connection: ":memory:" itself, or a "file:"
+/// name whose path is that or is empty, or whose last "mode" is memory, or which asks for the file system that is one. The name is read as SQLite reads it,
 /// escapes and all. One that only has those letters somewhere in it is a file on disk: "file:/data/x.db?notmode=memory",
 /// "file::memory:tail", "file:/data/x.db#mode=memory".
 inline bool IsSqliteMemory(std::string_view name) {
@@ -194,19 +194,22 @@ inline bool IsSqliteMemory(std::string_view name) {
   name.remove_prefix(5);
   name = name.substr(0, name.find('#'));  // what follows is for nobody
   const size_t question = name.find('?');
-  if (SqliteNamePart(name.substr(0, question)) == ":memory:") return true;
+  std::string_view path = name.substr(0, question);
+  if (path.starts_with("//")) path.remove_prefix(std::min(path.find('/', 2), path.size()));  // "//localhost", or nothing, before the path
+  // Without a path SQLite makes a database of its own for the connection, and removes it at the end.
+  if (const std::string file = SqliteNamePart(path); file.empty() || file == ":memory:") return true;
   std::string_view parameters = question == std::string_view::npos ? std::string_view() : name.substr(question + 1);
-  bool memory = false;
+  bool memory = false, memory_files = false;
   while (!parameters.empty()) {
     const std::string_view parameter = parameters.substr(0, parameters.find('&'));
     const size_t equals = parameter.find('=');
     const std::string key = SqliteNamePart(parameter.substr(0, equals));
     const std::string value = equals == std::string_view::npos ? std::string() : SqliteNamePart(parameter.substr(equals + 1));
-    if (key == "mode") memory = value == "memory";  // the last one counts
-    if (key == "vfs" && value == "memdb") return true;
+    if (key == "mode") memory = value == "memory";  // the last one counts, of each
+    if (key == "vfs") memory_files = value == "memdb";
     parameters.remove_prefix(std::min(parameters.size(), parameter.size() + 1));
   }
-  return memory;
+  return memory || memory_files;
 }
 
 /// Whether a statement may change something. Everything that is not plainly a question is taken for a change. A SELECT that

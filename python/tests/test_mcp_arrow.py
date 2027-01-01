@@ -183,6 +183,14 @@ def wide_table() -> pa.Table:
         "in both": pa.StructArray.from_arrays([both, prices], ["value", "price"], mask=pa.array([False, True, False])),
         "by either": pa.MapArray.from_arrays(pa.array([0, 2, 2, 3], pa.int32()), pa.array([0.5, 1.0, 2.0]), both),
         "pairs": pa.FixedSizeListArray.from_arrays(pa.concat_arrays([both, both]), 2),
+        # Arrow for JavaScript hands out a time as a double, rounded: the last nanosecond of a day would be the next day.
+        "at_last": pa.array([1798761599_999_999_999, -1, None], pa.timestamp("ns", "UTC")),
+        "at_far": pa.array([dt.datetime(9999, 12, 31, 23, 59, 59, 999999), dt.datetime(1600, 1, 1, 0, 0, 0, 999), None], pa.timestamp("us")),
+        "at_end": pa.array([2**63 - 1, -(2**63), 0], pa.timestamp("ms")),
+        "days": pa.array([2**31 - 1, -(2**31), None], pa.date32()),
+        "day_ms": pa.array([2**62, -1, None], pa.date64()),
+        "times": pa.array([[1798761599_999_999_999, None], [], None], pa.list_(pa.timestamp("ns"))),
+        "wide codes": pa.DictionaryArray.from_arrays(pa.array([1, None, 0], pa.int64()), pa.array(["x", "y"])),
         "coded": pa.StructArray.from_arrays([pa.DictionaryArray.from_arrays(pa.array([2, None, 0], pa.int8()), prices)], ["price"]),
         "nothing": pa.nulls(3),
     })

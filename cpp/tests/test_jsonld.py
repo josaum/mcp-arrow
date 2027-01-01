@@ -6,6 +6,7 @@ import decimal
 import hashlib
 import json
 import math
+import os
 import sqlite3
 import urllib.parse
 import urllib.request
@@ -328,6 +329,13 @@ def test_a_row_is_named_by_an_absolute_iri(server, tmp_path):
                                ({"jsonldSubjectTemplate": "people/{n}", "jsonldContext": {"@base": "https://example.org/", "@vocab": "urn:x:"}}, "https://example.org/people/7")):
         found = triples(json.loads(text_of(subjects(**description))))
         assert (first, "7") in {(subject, thing) for _, subject, _, thing, _ in found} and len(found) == 4, found
+    # A base that a later context takes back is none: the description is not taken, and the answer says why.
+    cleared_base = server.ok("query_database", {"uri": "sqlite://", "sql": rows, "jsonldSubjectTemplate": "people/{n}", "jsonldContext": [{"@base": "https://example.org/"}, {"@base": None}]})
+    assert "jsonldSubjectTemplate cannot give an absolute IRI" in text_of(cleared_base), text_of(cleared_base)
+    for context, base in (([{"@base": "https://first.example/", "@vocab": "urn:x:"}, {"@base": "https://last.example/"}], "https://last.example/"),
+                          ([{"@base": "https://first.example/"}, None, {"@base": "https://last.example/", "@vocab": "urn:x:"}], "https://last.example/")):
+        found = triples(json.loads(text_of(subjects(jsonldSubjectTemplate="people/{n}", jsonldContext=context))))
+        assert (base + "people/7", "7") in {(subject, thing) for _, subject, _, thing, _ in found}, found
     # Without a column in it a template is right for one row, or for many about one thing. Of many the answer says so.
     one = {"jsonldSubjectTemplate": "https://example.org/article/7"}
     assert "names no column, so all rows are about one thing" in text_of(server.ok("query_database", {"uri": "sqlite://", "sql": rows, **one}))
@@ -591,3 +599,128 @@ def test_a_list_is_no_part_of_an_iri(server, need):
     held = server.ok("query_database", {"uri": "duckdb://", "sql": "select [1, 2] as id, 'x' as name", "jsonldSubjectTemplate": "https://example.org/{id}"})
     assert "uses 'id', and a value of type list<" in text_of(held) and "has no text for an IRI" in text_of(held)
     assert "It is held without the JSON-LD description" in text_of(held) and held["structuredContent"]["rowCount"] == 1
+
+
+def test_a_context_that_makes_a_keyword_of_a_column(server, tmp_path):
+    """Contexts like schema.org's call @id "id". Over a table with a column id, its values would name the rows, and a reader gives up on a number there."""
+    context = {"@vocab": "http://schema.org/", "id": "@id", "kind": {"@id": "@type"}}
+    for sql, column in (("select 1 as id, 'Ada' as name", "id"), ("select 'x y' as kind, 'Ada' as name", "kind")):
+        held = server.ok("query_database", {"uri": "sqlite://", "sql": sql, "jsonldContext": context})
+        assert f"It is held without the JSON-LD description, which does not fit it: The context calls column '{column}' @" in text_of(held), text_of(held)
+        assert jsonld.to_rdf(export(server, held["structuredContent"]["handleId"]))  # as a table without one
+    fine = server.ok("query_database", {"uri": "sqlite://", "sql": "select 1 as n, 'Ada' as name", "jsonldContext": context, "jsonldSubjectTemplate": "https://example.org/p/{n}"})
+    assert "description" not in text_of(fine) and len(triples(export(server, fine["structuredContent"]["handleId"]))) == 2
+    # A null among several contexts takes back what those before it said: "id" is an ordinary word after it.
+    again = server.ok("query_database", {"uri": "sqlite://", "sql": "select 1 as id, 'Ada' as name", "jsonldContext": [{"id": "@id"}, None, {"@vocab": "http://schema.org/"}]})
+    assert "description" not in text_of(again) and {p for _, _, p, _, _ in triples(export(server, again["structuredContent"]["handleId"]))} == {"http://schema.org/id", "http://schema.org/name"}
+    # A word for a word for a keyword is one as well, in whatever order they are written.
+    for chained in ({"id": "identifier", "identifier": "@id"}, [{"identifier": {"@id": "@id"}}, {"id": "identifier", "@vocab": "http://schema.org/"}]):
+        held = server.ok("query_database", {"uri": "sqlite://", "sql": "select 1 as id, 'Ada' as name", "jsonldContext": chained})
+        assert "The context calls column 'id' @id" in text_of(held), text_of(held)
+    # A context settles its words when it is read: "b" stays what "a" was then, whatever a later context makes of "a".
+    settled = [{"a": "https://example.org/a", "b": "a"}, {"a": "@id", "id": "b", "@vocab": "http://schema.org/"}]
+    kept = server.ok("query_database", {"uri": "sqlite://", "sql": "select 1 as id, 'Ada' as name", "jsonldContext": settled, "jsonldSubjectTemplate": "https://example.org/p/{id}"})
+    assert "description" not in text_of(kept), text_of(kept)
+    # And it means inside a struct what it means in a row.
+    inside = pa.table({"author": [{"id": 1, "name": "Ada"}], "title": ["Notes"]}).replace_schema_metadata({"jsonld:context": json.dumps(context)})
+    assert "The context calls field 'id' @id" in server.refused("export_handle_jsonld", {"handleId": hold(server, tmp_path / "inside.arrow", inside)})
+    # Not inside a value that the context reads as JSON as it is: nothing in there is a word of the context.
+    literal = {**context, "author": {"@type": "@json"}}
+    as_json = export(server, hold(server, tmp_path / "literal.arrow", inside.replace_schema_metadata({"jsonld:context": json.dumps(literal)})))
+    assert any('"id":1' in o for _, _, p, o, _ in triples(as_json) if p.endswith("/author")), triples(as_json)
+    # Nor inside a value that has a context of its own, where "id" is what that one says.
+    scoped = {**context, "author": {"@id": "http://schema.org/author", "@context": {"id": "http://schema.org/identifier"}}}
+    own = export(server, hold(server, tmp_path / "scoped.arrow", inside.replace_schema_metadata({"jsonld:context": json.dumps(scoped)})))
+    assert any(p == "http://schema.org/identifier" and o == "1" for _, _, p, o, _ in triples(own)), triples(own)
+    # Nor the keys of a map by language, which are no words of the context: "id" is Indonesian.
+    by_language = {**context, "labels": {"@container": "@language"}}
+    labelled = pa.table({"labels": [{"id": "Nama", "en": "Name"}], "title": ["Notes"]}).replace_schema_metadata({"jsonld:context": json.dumps(by_language)})
+    assert {(o, lang) for _, _, p, o, lang in triples(export(server, hold(server, tmp_path / "labels.arrow", labelled))) if p.endswith("/labels")} == {("Nama", "id"), ("Name", "en")}
+    # A file can say the same of itself. Its export is refused, and says why.
+    table = pa.table({"id": [1], "name": ["Ada"]}).replace_schema_metadata({"jsonld:context": json.dumps(context)})
+    assert "The context calls column 'id' @id" in server.refused("export_handle_jsonld", {"handleId": hold(server, tmp_path / "own.arrow", table)})
+
+
+def test_a_column_that_its_context_reads_as_iris(server, tmp_path):
+    """{"@type": "@id"} says that the values of a column name things. A reader drops the statement of one that names nothing, so that is said."""
+    context = json.dumps({"@vocab": "https://example.org/", "homepage": {"@type": "@id"}, "friends": {"@type": "@id"}})
+    def held(homepages, friends):
+        table = pa.table({"name": ["Ada", "Bob"][:len(homepages)], "homepage": homepages, "friends": friends})
+        return hold(server, tmp_path / f"{len(os.listdir(tmp_path))}.arrow", table.replace_schema_metadata({"jsonld:context": context}))
+
+    good = export(server, held(["https://ada.example/", None], [["https://example.org/p/2", "_:b7"], []]))
+    links = sorted((p, o) for _, _, p, o, _ in triples(good) if "name" not in p)  # a reader gives blank nodes names of its own
+    assert links[1:] == [("https://example.org/friends", "https://example.org/p/2"), ("https://example.org/homepage", "https://ada.example/")]
+    assert links[0][0] == "https://example.org/friends" and links[0][1].startswith("_:") and len(links) == 3
+    # That is said of texts. A struct is a node of its own, and a number stays a number.
+    nodes = pa.table({"homepage": pa.array([{"name": "Ada's page"}]), "friends": pa.array([[{"name": "Bob"}]]), "n": [7]})
+    nested = export(server, hold(server, tmp_path / "nodes.arrow", nodes.replace_schema_metadata({"jsonld:context": json.dumps({"@vocab": "https://example.org/", "homepage": {"@type": "@id"}, "friends": {"@type": "@id"}, "n": {"@type": "@id"}})})))
+    assert {o for _, _, p, o, _ in triples(nested) if p.endswith("/name")} == {"Ada's page", "Bob"} and any(o == "7" for _, _, _, o, _ in triples(nested))
+    # A term may have a context of its own with a base: then a relative value names something.
+    scoped = json.dumps({"@vocab": "https://example.org/", "homepage": {"@type": "@id", "@context": {"@base": "https://example.org/"}}})
+    relative = pa.table({"homepage": ["people/7"]}).replace_schema_metadata({"jsonld:context": scoped})
+    assert export(server, hold(server, tmp_path / "scoped-base.arrow", relative))["@graph"][0]["homepage"] == "people/7"
+    # A date is written as a text, so it is read as an IRI, which it is not.
+    dated = pa.table({"homepage": [dt.date(2024, 5, 1)]}).replace_schema_metadata({"jsonld:context": context})
+    assert "has '2024-05-01' in column 'homepage'" in server.refused("export_handle_jsonld", {"handleId": hold(server, tmp_path / "dated.arrow", dated)})
+    # Bytes are written as a text as well. Those that a document has no room for are not written out to be looked at.
+    heavy = pa.table({"homepage": pa.array([b"\x00" * (8 << 20)], pa.large_binary())}).replace_schema_metadata({"jsonld:context": context})
+    assert "The first row alone does not fit" in server.refused("export_handle_jsonld", {"handleId": hold(server, tmp_path / "heavy.arrow", heavy)})
+    # A list may say that it has more items than a document has bytes for. It is refused as any such list, and not gone through.
+    endless = pa.table({"friends": pa.LargeListArray.from_arrays(pa.array([0, 2**31 - 1], pa.int64()), pa.nulls(2**31 - 1))}).replace_schema_metadata({"jsonld:context": context})
+    assert "The first row alone does not fit" in server.refused("export_handle_jsonld", {"handleId": hold(server, tmp_path / "endless.arrow", endless)}, timeout=30)
+    said = server.refused("export_handle_jsonld", {"handleId": held(["https://ada.example/", "not a link"], [[], []])})
+    assert "Row 1 of the table has 'not a link' in column 'homepage', which the context reads as an IRI" in said, said
+    assert "has 'bob' in column 'friends'" in server.refused("export_handle_jsonld", {"handleId": held(["https://ada.example/"], [["_:b1", "bob"]])})
+
+
+def test_nested_fields_read_as_iris(server, tmp_path):
+    context = {"@vocab": "https://example.org/", "homepage": {"@type": "@id"}, "friends": {"@type": "@id"}}
+    def held(name, values, ctx=context):
+        table = pa.table(values).replace_schema_metadata({"jsonld:context": json.dumps(ctx)})
+        return hold(server, tmp_path / name, table)
+
+    good = held("nested-good.arrow", {"author": [{"homepage": "https://example.org/a", "friends": ["_:b1", "https://example.org/b"]}]})
+    assert {o for _, _, p, o, _ in triples(export(server, good)) if p.endswith("/homepage")} == {"https://example.org/a"}
+    for name, value, field in (
+        ("bad-struct.arrow", {"author": [{"homepage": "not a link"}]}, "homepage"),
+        ("bad-list.arrow", {"authors": [[{"friends": ["_:b1", "bob"]}]]}, "friends"),
+        ("bad-date.arrow", {"author": [{"homepage": dt.date(2024, 5, 1)}]}, "homepage"),
+    ):
+        said = server.refused("export_handle_jsonld", {"handleId": held(name, value)})
+        assert f"in field '{field}', which the context reads as an IRI" in said, said
+    # Numbers and nulls are not strings, even when their property is IRI-coerced.
+    export(server, held("nested-number.arrow", {"author": [{"homepage": 7, "friends": None}]}))
+
+
+def test_nested_iri_context_scope_and_budget(server, tmp_path):
+    def held(name, context, values):
+        table = pa.table(values).replace_schema_metadata({"jsonld:context": json.dumps(context)})
+        return hold(server, tmp_path / name, table)
+
+    context = {"@vocab": "https://example.org/", "homepage": {"@type": "@id"}}
+    values = {"author": [{"homepage": "relative"}]}
+    literal = {**context, "author": {"@type": "@json"}}
+    assert export(server, held("nested-json.arrow", literal, values))["@graph"][0]["author"] == {"homepage": "relative"}
+    ordinary = {**context, "author": {"@context": {"homepage": "https://example.org/homepage"}}}
+    export(server, held("nested-ordinary.arrow", ordinary, values))
+    reset = {**context, "author": {"@context": [None, {"@vocab": "https://example.org/"}]}}
+    export(server, held("nested-reset.arrow", reset, values))
+    introduced = {"@vocab": "https://example.org/", "author": {"@context": {"homepage": {"@type": "@id"}}}}
+    assert "in field 'homepage'" in server.refused("export_handle_jsonld", {"handleId": held("nested-scoped.arrow", introduced, values)})
+    relative = {**context, "author": {"@context": {"@base": "https://example.org/"}}}
+    export(server, held("nested-base.arrow", relative, values))
+    cleared = {**context, "@base": "https://example.org/", "author": {"@context": {"@base": None}}}
+    assert "in field 'homepage'" in server.refused("export_handle_jsonld", {"handleId": held("nested-cleared.arrow", cleared, values)})
+    heavy = {"author": pa.array([{"homepage": b"\x00" * (8 << 20)}], pa.struct([("homepage", pa.large_binary())]))}
+    assert "The first row alone does not fit" in server.refused("export_handle_jsonld", {"handleId": held("nested-heavy.arrow", context, heavy)})
+
+
+def test_nested_iri_validation_counts_nonfinite_once(server, tmp_path):
+    context = {"@vocab": "https://example.org/", "homepage": {"@type": "@id"}, "metadata": {"@type": "@json"}}
+    values = {"authors": [[None, {"homepage": "https://example.org/a", "score": float("nan"), "metadata": {"homepage": "not an iri"}}], None]}
+    table = pa.table(values).replace_schema_metadata({"jsonld:context": json.dumps(context)})
+    handle = hold(server, tmp_path / "nested-nonfinite.arrow", table)
+    answer = server.ok("export_handle_jsonld", {"handleId": handle})
+    assert [block["text"] for block in answer["content"][1:]] == [
+        "1 of the numbers in lists, structs and maps is NaN or infinite. JSON has no such numbers, and the document has null there."]
