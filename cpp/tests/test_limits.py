@@ -248,6 +248,57 @@ def test_memory_of_handles_that_are_gone_goes_back(start, tmp_path, source, endi
         print(f"resident MB: idle {idle:.0f}, with the handles {full:.0f}, after them {min(seen):.0f} (may be {most:.0f})")
 
 
+@pytest.mark.parametrize("quotation", ['"""', "'''"])
+def test_profile_multiline_values_are_not_duckdb_options(start, tmp_path, need, quotation):
+    need("duckdb")
+    (tmp_path / "lake.toml").write_text(
+        'profile_version = 1\ndriver = "duckdb"\n'
+        f'note = {quotation}\nmemory_limit = "3GiB"\ntemp_directory = "/not-an-option"\n{quotation}\n'
+        '[Options]\npath = ":memory:"\n'
+    )
+    server = start("--max-result-bytes", 100_000_000, env={"ADBC_PROFILE_PATH": str(tmp_path)})
+    settings = "select name || '=' || value as setting from duckdb_settings() where name in ('memory_limit', 'temp_directory') order by name"
+    assert '{"setting":"memory_limit=95.3 MiB"}\n{"setting":"temp_directory="}' in text_of(
+        server.ok("query_database", {"uri": "profile://lake", "sql": settings})
+    )
+
+
+@pytest.mark.parametrize("locked", [False, True])
+@pytest.mark.parametrize("memory_option", ["memory_limit", "max_memory"])
+def test_inline_profile_options_are_preserved(start, tmp_path, need, locked, memory_option):
+    need("duckdb")
+    lock = ", lock_configuration = 'true'" if locked else ""
+    (tmp_path / "lake.toml").write_text(
+        f"profile_version = 1\ndriver = 'duckdb'\nOptions = {{ path = ':memory:', {memory_option} = '100MB', temp_directory = ''{lock} }}\n"
+    )
+    server = start("--max-result-bytes", 200_000_000, env={"ADBC_PROFILE_PATH": str(tmp_path)})
+    settings = "select name || '=' || value as setting from duckdb_settings() where name in ('memory_limit', 'temp_directory') order by name"
+    assert '{"setting":"memory_limit=95.3 MiB"}\n{"setting":"temp_directory="}' in text_of(
+        server.ok("query_database", {"uri": "profile://lake", "sql": settings})
+    )
+
+
+def test_concurrent_profiles_keep_their_own_options(start, tmp_path, need):
+    need("duckdb")
+    (tmp_path / "small.toml").write_text(
+        "profile_version = 1\ndriver = 'duckdb'\nOptions = { path = ':memory:', memory_limit = '100MB', temp_directory = '' }\n"
+    )
+    (tmp_path / "default.toml").write_text(
+        "profile_version = 1\ndriver = 'duckdb'\nnote = '''\nmemory_limit = '100MB'\ntemp_directory = ''\n'''\n[Options]\npath = ':memory:'\n"
+    )
+    server = start("--max-result-bytes", 200_000_000, "--max-held-bytes", 2_000_000_000, env={"ADBC_PROFILE_PATH": str(tmp_path)})
+    sql = "select name || '=' || value as setting from duckdb_settings() where name in ('memory_limit', 'temp_directory') order by name"
+    for name in ("small", "default"):
+        server.ok("query_database", {"uri": f"profile://{name}", "sql": sql})  # learn each profile before concurrent opens
+    requests = {
+        server.post("tools/call", {"name": "query_database", "arguments": {"uri": f"profile://{name}", "sql": sql}}): name
+        for name in ("small", "default", "small", "default")
+    }
+    for request, answer in answers_to(server, requests).items():
+        expected = "95.3 MiB" if requests[request] == "small" else "190.7 MiB"
+        assert f'{{"setting":"memory_limit={expected}"}}\n{{"setting":"temp_directory="}}' in text_of(answer)
+
+
 def test_duckdb_has_a_share_of_the_memory_and_no_more(start, tmp_path, need, monkeypatch):
     """DuckDB runs in this process. Left to itself it takes four fifths of the machine's memory, and then writes what does not fit into a directory .tmp where the server was started."""
     need("duckdb")

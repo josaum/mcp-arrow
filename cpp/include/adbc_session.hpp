@@ -544,20 +544,65 @@ inline std::string DriverOfProfile(const std::string& text) {
   return {};
 }
 
-/// Whether a profile has an option of that name on a line of its own. What a comment or another value says does not count.
-inline bool ProfileSets(const std::string& text, std::string_view option) {
-  std::istringstream lines(text);
-  for (std::string line; std::getline(lines, line);) {
-    const size_t equals = line.find('=');
-    if (equals == std::string::npos) continue;
-    std::string key;
-    for (const char c : std::string_view(line).substr(0, equals)) {
-      if (std::isspace(static_cast<unsigned char>(c)) == 0 && c != '"' && c != '\'') key += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+struct ProfileSettings {
+  std::string_view name;
+  bool loaded = false;
+  bool memory = false;
+  bool directory = false;
+};
+
+// The provider has no context argument. DatabaseInit calls it while this thread has its destination in scope;
+// if a manager invokes it on another thread, fail closed rather than use another profile's settings.
+inline thread_local ProfileSettings* active_profile_settings = nullptr;
+
+inline AdbcStatusCode CaptureProfile(const char* name, const char* paths, AdbcConnectionProfile* profile, AdbcError* error) {
+  if (!active_profile_settings || !name || active_profile_settings->name != name) return ADBC_STATUS_INVALID_STATE;
+  AdbcStatusCode status = AdbcProfileProviderFilesystem(name, paths, profile, error);
+  if (status != ADBC_STATUS_OK) return status;
+
+  ProfileSettings settings;
+  const auto collect = [&settings](const char** keys, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+      const std::string key = Lower(keys[i]);
+      settings.memory = settings.memory || key == "memory_limit" || key == "max_memory";
+      settings.directory = settings.directory || key == "temp_directory";
     }
-    if (!key.starts_with('#') && (key == option || key.ends_with("." + std::string(option)))) return true;
+  };
+  const char** keys = nullptr;
+  const char** values = nullptr;
+  const int64_t* integers = nullptr;
+  const double* doubles = nullptr;
+  size_t count = 0;
+  status = profile->GetOptions(profile, &keys, &values, &count, error);
+  if (status == ADBC_STATUS_OK) {
+    collect(keys, count);
+    status = profile->GetIntOptions(profile, &keys, &integers, &count, error);
   }
-  return false;
+  if (status == ADBC_STATUS_OK) {
+    collect(keys, count);
+    status = profile->GetDoubleOptions(profile, &keys, &doubles, &count, error);
+  }
+  if (status == ADBC_STATUS_OK) {
+    collect(keys, count);
+    settings.name = active_profile_settings->name;
+    settings.loaded = true;
+    *active_profile_settings = settings;
+  } else {
+    profile->release(profile);
+  }
+  return status;
 }
+
+class CaptureProfileScope {
+ public:
+  explicit CaptureProfileScope(ProfileSettings* settings) : previous_(active_profile_settings) { active_profile_settings = settings; }
+  ~CaptureProfileScope() { active_profile_settings = previous_; }
+  CaptureProfileScope(const CaptureProfileScope&) = delete;
+  CaptureProfileScope& operator=(const CaptureProfileScope&) = delete;
+
+ private:
+  ProfileSettings* previous_;
+};
 
 /// Whether a SQL text may change how much memory a database in this process takes, or where DuckDB writes what does not fit.
 ///
@@ -798,12 +843,25 @@ class Database {
     for (const auto& [name, value] : target.options) {
       ARROW_RETURN_NOT_OK(problem.ToStatus(AdbcDatabaseSetOption(&database_, name.c_str(), value.c_str(), problem.slot()), "Could not set the source"));
     }
-    const AdbcStatusCode code = AdbcDatabaseInit(&database_, problem.slot());
+    if (!profile_.empty()) {
+      ARROW_RETURN_NOT_OK(problem.ToStatus(AdbcDriverManagerDatabaseSetProfileProvider(&database_, CaptureProfile, problem.slot()), "Could not set the profile provider"));
+    }
+    AdbcStatusCode code;
+    if (profile_.empty()) {
+      code = AdbcDatabaseInit(&database_, problem.slot());
+    } else {
+      profile_settings_.name = std::string_view(profile_).substr(std::string_view("profile://").size());
+      CaptureProfileScope capture(&profile_settings_);
+      code = AdbcDatabaseInit(&database_, problem.slot());
+    }
     // The driver manager loads the driver here. Any failure but a missing driver is the database's: most
     // drivers connect here, or open the file.
     *driver_missing = DriverIsMissing(problem, code);
     if (*driver_missing && driver != nullptr) {
       return problem.ToStatus(code, "There is no '" + *driver + "' driver on this machine (`dbc install " + *driver + "` gets one)");
+    }
+    if (code == ADBC_STATUS_OK && !profile_.empty() && !profile_settings_.loaded) {
+      return arrow::Status::Invalid("Could not verify the settings of ", profile_);
     }
     return Told(problem, code, "Could not open the database");
   }
@@ -816,6 +874,7 @@ class Database {
   std::optional<Dialect> dialect_;  // known from the first connection on
   std::string driver_;
   std::string profile_;
+  ProfileSettings profile_settings_;
   std::function<arrow::Result<std::pair<int64_t, std::shared_ptr<const void>>>(std::string_view)> reserve_engine_;
   int64_t engine_bytes_ = 0;
 };
@@ -953,10 +1012,9 @@ class Connection {
   arrow::Status Limit(int64_t bytes, const std::string& profile) {
     if (dialect() == Dialect::kSqlite) Execute(("PRAGMA hard_heap_limit = " + std::to_string(bytes)).c_str());
     if (dialect() != Dialect::kDuckDb || profile.empty()) return arrow::Status::OK();
-    const std::string text = TextOfProfile(profile);
-    bool told = ProfileSets(text, "memory_limit") || ProfileSets(text, "max_memory") || Execute(("SET memory_limit = '" + DuckDbMemory(bytes) + "'").c_str());
+    bool told = database_->profile_settings_.memory || Execute(("SET memory_limit = '" + DuckDbMemory(bytes) + "'").c_str());
     // With enable_external_access = false the directory stays as it is, and nothing may be written to it.
-    told = told && (ProfileSets(text, "temp_directory") || Execute("SET temp_directory = ''") || Execute("SET max_temp_directory_size = '0KB'"));
+    told = told && (database_->profile_settings_.directory || Execute("SET temp_directory = ''") || Execute("SET max_temp_directory_size = '0KB'"));
     if (told) return arrow::Status::OK();
     return arrow::Status::Invalid("The settings of ", profile, " keep this server from limiting the memory of DuckDB, or from telling it to write nothing to a temporary directory. Whoever runs this server can put both into ",
                                   "the [Options] of the profile, for example memory_limit = \"1GB\" and temp_directory = \"\"");
