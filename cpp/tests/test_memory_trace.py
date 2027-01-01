@@ -105,7 +105,7 @@ def test_small_shared_memory_counts_a_whole_page(start, tmp_path, values):
     until(lambda: last(trace)["pool"] == 0)
 
 
-@pytest.mark.parametrize("form", ["csv", "parquet", "arrow"])
+@pytest.mark.parametrize("form", ["csv", "parquet", "arrow", "arrows"])
 def test_rows_count_once_whoever_allocates_them(start, tmp_path, form):
     """Arrow's CSV reader, the filter of a scan and the conversion of a column allocate outside the server's pool, and the other readers inside. All of it counts, and none of it twice."""
     trace = tmp_path / "memory.trace"
@@ -118,13 +118,14 @@ def test_rows_count_once_whoever_allocates_them(start, tmp_path, form):
         elif form == "parquet":
             pa.parquet.write_table(table, tmp_path / name)
         else:
-            with pa.ipc.new_file(tmp_path / name, table.schema) as writer:
+            with (pa.ipc.new_stream if form == "arrows" else pa.ipc.new_file)(tmp_path / name, table.schema) as writer:
                 writer.write_table(table)
 
     write(f"one.{form}", pa.table({"kind": [n % 2 for n in range(400_000)], "n": range(400_000)}))
     write(f"two/1.{form}", pa.table({"n": range(400_000)}))
     write(f"two/2.{form}", pa.table({"n": [n + 0.5 for n in range(400_000)]}))  # so the numbers of the first are converted
-    for arguments in ({"uri": f"{tmp_path}/one.{form}"}, {"uri": f"{tmp_path}/one.{form}", "filter": {"kind": 1}}, {"uri": f"{tmp_path}/two/", "format": {"arrow": "ipc"}.get(form, form)}):
+    # With one column of two as well: a batch of a stream is one piece of memory, which the column that is wanted would keep whole.
+    for arguments in ({"uri": f"{tmp_path}/one.{form}"}, {"uri": f"{tmp_path}/one.{form}", "filter": {"kind": 1}}, {"uri": f"{tmp_path}/one.{form}", "columns": ["n"]}, {"uri": f"{tmp_path}/two/", "format": {"arrow": "ipc", "arrows": "ipc"}.get(form, form)}):
         made = server.ok("scan_object_storage", {"previewRows": 0, **arguments})["structuredContent"]
         until(lambda: last(trace)["handles"] == 1)
         time.sleep(0.05)

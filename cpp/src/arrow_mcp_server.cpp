@@ -2435,6 +2435,12 @@ class ScanTurns {
 };
 
 /// How the files of one scan are read.
+/// What the readers of a scan found that its answer has to say. They may be several threads.
+struct ScanNotes {
+  std::mutex mutex;
+  std::set<std::string> cut;  // the Arrow streams that have no end
+};
+
 struct Reading {
   std::shared_ptr<arrow::Schema> schema;                 // of the dataset: what the columns of every file become
   std::shared_ptr<arrow::Schema> result;                 // the columns that are wanted, as clients get them
@@ -2445,7 +2451,81 @@ struct Reading {
   bool remote;
   ScanTurns::Turn* turn;
   std::stop_token stop;
+  std::shared_ptr<ScanNotes> notes;                      // what the readers found that the answer has to say
 };
+
+/// An Arrow file, or an Arrow stream, open. A stream has the same batches as a file, one after the other, and no footer
+/// that says where each of them is: it is what a program writes that cannot go back in what it has written.
+struct OpenArrow {
+  std::shared_ptr<arrow::io::RandomAccessFile> raw;
+  std::shared_ptr<arrow::ipc::RecordBatchFileReader> file;  // one of these two
+  std::shared_ptr<arrow::RecordBatchReader> stream;
+
+  [[nodiscard]] std::shared_ptr<arrow::Schema> schema() const { return file != nullptr ? file->schema() : stream->schema(); }
+
+  /// Opens what is at `source`. It is tried as a file first, which costs a file nothing. What does not begin as a file
+  /// does is read as a stream, through `buffer_bytes` of `options.memory_pool`: a stream is read in many small steps, and
+  /// each would be a request to a store.
+  static Result<OpenArrow> Open(const arrow::dataset::FileSource& source, const arrow::ipc::IpcReadOptions& options, int64_t buffer_bytes = 64 << 10) {
+    OpenArrow open;
+    ARROW_ASSIGN_OR_RAISE(open.raw, source.Open());
+    auto file = arrow::ipc::RecordBatchFileReader::Open(open.raw, options);
+    if (file.ok()) {
+      open.file = std::move(*file);
+      return open;
+    }
+    if (file.status().IsOutOfMemory()) return file.status();
+    const std::string name = std::filesystem::path(source.path()).filename().string();
+    const auto start = open.raw->ReadAt(0, 6);
+    if (start.ok() && (*start)->size() == 0) return Status::Invalid("'", name, "' is empty");
+    if (start.ok() && std::string_view(**start) == "ARROW1") {
+      const std::string& said = file.status().message();  // Arrow's advice is for a stream, which this is not
+      return Status::Invalid("'", name, "' begins as an Arrow file does, and cannot be read as one (", said.substr(0, said.find(". If this is")),
+                             "). It may have been cut short, or is still being written");
+    }
+    ARROW_RETURN_NOT_OK(open.raw->Seek(0));
+    ARROW_ASSIGN_OR_RAISE(const auto buffered, arrow::io::BufferedInputStream::Create(buffer_bytes, options.memory_pool, open.raw));
+    auto stream = arrow::ipc::RecordBatchStreamReader::Open(buffered, options);
+    if (stream.status().IsOutOfMemory()) return stream.status();
+    if (!stream.ok()) return Status::Invalid("'", name, "' is neither an Arrow file nor an Arrow stream (read as a stream: ", stream.status().message(), ")");
+    open.stream = std::move(*stream);
+    return open;
+  }
+
+  /// Whether a stream that has been read to its end ends as a writer ends one. A stream that was cut between two of its
+  /// messages reads like a whole one.
+  [[nodiscard]] bool HasEnd() const {
+    static constexpr std::string_view kEnd("\xFF\xFF\xFF\xFF\0\0\0\0", 8);
+    const auto size = raw->GetSize();
+    if (!size.ok() || *size < static_cast<int64_t>(kEnd.size())) return !size.ok();
+    const auto end = raw->ReadAt(*size - static_cast<int64_t>(kEnd.size()), static_cast<int64_t>(kEnd.size()));
+    return !end.ok() || std::string_view(**end) == kEnd;  // what cannot be looked at is not said to be cut
+  }
+};
+
+/// Arrow's format for files, which reads streams as well. The dataset layer of Arrow (27.0.0) knows files only.
+class ArrowFileOrStream final : public arrow::dataset::IpcFileFormat {
+ public:
+  Result<std::shared_ptr<arrow::Schema>> Inspect(const arrow::dataset::FileSource& source) const override {
+    arrow::ipc::IpcReadOptions options;
+    options.memory_pool = BudgetPool::Instance();
+    ARROW_ASSIGN_OR_RAISE(const auto open, OpenArrow::Open(source, options));
+    return open.schema();
+  }
+  Result<bool> IsSupported(const arrow::dataset::FileSource& source) const override { return Inspect(source).ok(); }
+};
+
+/// The same rows in memory of their own. The batches of a stream are pieces of the message that they came in, and keep
+/// all of it: also the columns that nobody asked for.
+Result<std::shared_ptr<arrow::RecordBatch>> Detached(const arrow::RecordBatch& batch, arrow::MemoryPool* pool) {
+  arrow::ArrayVector columns;
+  columns.reserve(static_cast<size_t>(batch.num_columns()));
+  for (const auto& column : batch.columns()) {
+    ARROW_ASSIGN_OR_RAISE(auto copy, arrow::Concatenate({column}, pool));
+    columns.push_back(std::move(copy));
+  }
+  return arrow::RecordBatch::Make(batch.schema(), batch.num_rows(), std::move(columns));
+}
 
 /// A part of a dataset that one thread reads: a row group of a Parquet file, or a whole file.
 struct Piece {
@@ -2581,7 +2661,7 @@ class ParquetRows {
   std::shared_ptr<arrow::RecordBatch> last_;        // if it has dictionaries
 };
 
-/// The record batches of an Arrow file, checked. Such a file is taken at its word otherwise: its buffers become the
+/// The record batches of an Arrow file or stream, checked. Such a file is taken at its word otherwise: its buffers become the
 /// table's as they are, and columns that have other types than those of the dataset are converted before this program
 /// sees them. Columns that are not Selectable are converted here, because the scanner cannot do that for all of them.
 ///
@@ -2592,13 +2672,33 @@ class ArrowRows {
 
   /// The next record batch, or null at the end.
   Result<std::shared_ptr<arrow::RecordBatch>> Next() {
-    if (next_ == nullptr) ARROW_RETURN_NOT_OK(Open());
-    for (; unread_ > 0 && coming_.size() <= ahead_; --unread_) coming_.push_back(next_());
-    if (coming_.empty()) return nullptr;
-    const auto read = std::move(coming_.front());
-    coming_.pop_front();
-    ARROW_ASSIGN_OR_RAISE(auto batch, read.result());
-    ARROW_RETURN_NOT_OK(CheckBatch(*batch));
+    if (ended_) return nullptr;
+    if (next_ == nullptr && open_.stream == nullptr) ARROW_RETURN_NOT_OK(Open());
+    std::shared_ptr<arrow::RecordBatch> batch;
+    if (open_.stream != nullptr) {
+      const std::string name = std::filesystem::path(file_->source().path()).filename().string();
+      if (const Status read = open_.stream->ReadNext(&batch); !read.ok()) {
+        if (read.IsOutOfMemory() || read.IsCancelled()) return read;
+        return read.WithMessage("The Arrow stream '", name, "' could not be read to its end (", read.message(), "). It may have been cut short, or is still being written");
+      }
+      if (batch == nullptr) {
+        ended_ = true;
+        if (!open_.HasEnd()) {
+          const std::lock_guard lock(reading_.notes->mutex);
+          reading_.notes->cut.insert(name);
+        }
+        return nullptr;
+      }
+      ARROW_RETURN_NOT_OK(CheckBatch(*batch));
+      if (partial_) ARROW_ASSIGN_OR_RAISE(batch, Detached(*batch, reading_.options->pool));
+    } else {
+      for (; unread_ > 0 && coming_.size() <= ahead_; --unread_) coming_.push_back(next_());
+      if (coming_.empty()) return nullptr;
+      const auto read = std::move(coming_.front());
+      coming_.pop_front();
+      ARROW_ASSIGN_OR_RAISE(batch, read.result());
+      ARROW_RETURN_NOT_OK(CheckBatch(*batch));
+    }
     for (int i = 0; i < batch->num_columns(); ++i) {
       const auto type = batch->column(i)->type();
       const auto field = reading_.schema->GetFieldByName(batch->column_name(i));
@@ -2628,8 +2728,12 @@ class ArrowRows {
       for (int i = 1; i < schema->num_fields(); ++i) narrowest = width(i) < width(narrowest) ? i : narrowest;
       options.included_fields.push_back(narrowest);
     }
-    ARROW_ASSIGN_OR_RAISE(const auto file, file_->source().Open());
-    ARROW_ASSIGN_OR_RAISE(const auto reader, arrow::ipc::RecordBatchFileReader::Open(file, options));
+    partial_ = std::ssize(options.included_fields) < schema->num_fields();
+    // A store is asked for a stream a few megabytes at a time, and not for every message and its length.
+    const int64_t buffer = reading_.remote ? std::clamp<int64_t>(reading_.room, 64 << 10, 8 << 20) : 64 << 10;
+    ARROW_ASSIGN_OR_RAISE(open_, OpenArrow::Open(file_->source(), options, buffer));
+    if (open_.stream != nullptr) return Status::OK();  // it is read message by message, in its order
+    const auto& reader = open_.file;
     unread_ = reader->num_record_batches();
     if (reading_.remote && reading_.batch.max_rows >= kBatchRows) {  // each is a request, and to wait for them one by one takes long
       const int64_t batch_bytes = 2 * file_->source().Size() / std::max(unread_, 1) + 1;  // as it is in the file, and decompressed
@@ -2641,10 +2745,13 @@ class ArrowRows {
 
   const Reading& reading_;
   const std::shared_ptr<arrow::dataset::FileFragment> file_;
-  arrow::RecordBatchGenerator next_;
+  OpenArrow open_;
+  arrow::RecordBatchGenerator next_;  // of a file
   std::deque<arrow::Future<std::shared_ptr<arrow::RecordBatch>>> coming_;  // that have been asked for
   int unread_ = 0;
   size_t ahead_ = 0;
+  bool partial_ = false;  // some columns are not wanted
+  bool ended_ = false;    // a stream has been read to its end
 };
 
 /// What a CSV file is read through: a stream whose bytes come from the pool they are to count in, and which goes no
@@ -3169,12 +3276,12 @@ Result<Fetched> ScanFiles(std::string uri, std::string_view format_name, const s
   std::string kind(format_name);
   if (kind.empty()) {
     const std::string name = NameOf(path).first;
-    kind = name.ends_with(".csv") || name.ends_with(".tsv") ? "csv" : name.ends_with(".arrow") || name.ends_with(".feather") || name.ends_with(".ipc") ? "ipc" : "parquet";
+    kind = name.ends_with(".csv") || name.ends_with(".tsv") ? "csv" : name.ends_with(".arrow") || name.ends_with(".arrows") || name.ends_with(".feather") || name.ends_with(".ipc") ? "ipc" : "parquet";
   }
   std::shared_ptr<arrow::dataset::FileFormat> format;
   const auto csv = std::make_shared<arrow::dataset::CsvFileFormat>();
   if (kind == "ipc") {
-    format = std::make_shared<arrow::dataset::IpcFileFormat>();
+    format = std::make_shared<ArrowFileOrStream>();
   } else if (kind == "csv") {
     format = csv;
   } else if (kind == "parquet") {
@@ -3291,6 +3398,7 @@ Result<Fetched> ScanFiles(std::string uri, std::string_view format_name, const s
       .remote = remote,
       .turn = turn,
       .stop = stop,
+      .notes = std::make_shared<ScanNotes>(),
   };
   // Where a few rows are wanted, the first pieces have them. Otherwise memory says how many are read side by side.
   const size_t readers = turn->alone || (few && !remote) ? 1 : !remote ? at_once : few ? kFewFiles : kManyFiles;
@@ -3312,6 +3420,14 @@ Result<Fetched> ScanFiles(std::string uri, std::string_view format_name, const s
   if (const std::string& name = first->num_fields() == 1 ? first->field(0)->name() : std::string(); kind == "csv" && name.find_first_of(";|\t") != std::string::npos) {
     remark += " There is one column, and its name looks like several: these values are not separated by commas. A .tsv file is read with tabs" +
               OrInSql(*all.front(), "read_csv") + ".";
+  }
+  if (const std::lock_guard lock(reading.notes->mutex); !reading.notes->cut.empty()) {
+    const auto& cut = reading.notes->cut;
+    std::string names;
+    for (auto name = cut.begin(); name != cut.end() && std::distance(cut.begin(), name) < 3; ++name) names += (names.empty() ? "" : ", ") + *name;
+    if (cut.size() > 3) names += std::format(" and {} more", cut.size() - 3);
+    remark += std::format(" {} no end marker, so {} may have been cut short and lack rows: {}.", cut.size() == 1 ? "An Arrow stream has" : "Some Arrow streams have",
+                          cut.size() == 1 ? "it" : "they", names);
   }
   fetched->remark = std::move(remark);
   return fetched;
@@ -3530,7 +3646,7 @@ constexpr std::string_view kTools = R"json([
   {
     "name": "scan_object_storage",
     "title": "Read files from object storage",
-    "description": "Reads Parquet, Arrow IPC or CSV into an Arrow table behind a handle: one file, or every file under a prefix as one dataset with the columns of all of them, where key=value directories become columns. Works on Amazon S3 and compatible stores (s3://bucket/prefix), Azure Blob Storage and ADLS Gen2 (abfss://container@account.dfs.core.windows.net/path, or azure://), and local files (file:///path or /path). Name the 'columns' you need, and in 'filter' the values you want: what cannot match is not read. The answer has the schema, the first rows and a handleId.",
+    "description": "Reads Parquet, Arrow IPC (files and streams) or CSV into an Arrow table behind a handle: one file, or every file under a prefix as one dataset with the columns of all of them, where key=value directories become columns. Works on Amazon S3 and compatible stores (s3://bucket/prefix), Azure Blob Storage and ADLS Gen2 (abfss://container@account.dfs.core.windows.net/path, or azure://), and local files (file:///path or /path). Name the 'columns' you need, and in 'filter' the values you want: what cannot match is not read. The answer has the schema, the first rows and a handleId.",
     "annotations": {"readOnlyHint": true, "openWorldHint": true},
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -3539,7 +3655,7 @@ constexpr std::string_view kTools = R"json([
       "required": ["uri"],
       "properties": {
         "uri": {"type": "string", "description": "A file or a prefix. Options go in the query, for example ?region=us-east-1. In a URI, percent-encode spaces, %, #, ? and letters outside ASCII in names. A local path is taken as it is."},
-        "format": {"type": "string", "enum": ["parquet", "ipc", "csv"], "description": "Defaults to what the file name says, and to parquet for a prefix. csv means commas, or tabs in a .tsv file, and a first line with the names."},
+        "format": {"type": "string", "enum": ["parquet", "ipc", "csv"], "description": "Defaults to what the file name says, and to parquet for a prefix. ipc reads Arrow files and Arrow streams (.arrow, .arrows, .feather, .ipc). csv means commas, or tabs in a .tsv file, and a first line with the names."},
         "columns": {"type": "array", "items": {"type": "string"}, "description": "Read only these columns"},
         "filter": {"type": "object", "additionalProperties": {"type": ["string", "number", "boolean", "null", "array"], "items": {"type": ["string", "number", "boolean", "null"]}}, "description": "Keep only the rows where every column named here has the value given for it, or one of a list of values: {\"year\": 2024, \"region\": [\"eu\", \"us\"]}. null stands for a missing value. Dates, times and decimals are text, as an answer shows them: \"2024-01-31\". NaN and infinity, which answers show as null, are \"NaN\", \"inf\" and \"-inf\". key=value directories and parts of Parquet files that cannot have such a row are not read."},
         "maxRows": {"type": "integer", "minimum": 1, "default": 5000000, "description": "Keep at most this many rows. The answer says when the result was cut."},

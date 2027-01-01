@@ -191,13 +191,14 @@ def test_a_result_holds_no_more_than_it_may(start, tmp_path, warehouse):
     server = start("--max-result-bytes", limit)
 
     table = pa.table({"id": pa.array(range(2_000_000), pa.int64())})  # 16 MB in one batch
-    with pa.ipc.new_file(tmp_path / "one.arrow", table.schema) as writer:
-        writer.write_table(table)
-    scanned = server.ok("scan_object_storage", {"uri": str(tmp_path / "one.arrow"), "format": "ipc"})
-    said = scanned["structuredContent"]
-    assert said["rowCount"] == limit // 8 and said["byteSize"] == limit and said["truncated"] is True
-    assert "cut at this server's limit of 4.2 MB" in text_of(scanned)
-    assert fetch(scanned)["id"].to_pylist() == list(range(limit // 8))
+    for name, write in (("one.arrow", pa.ipc.new_file), ("one.arrows", pa.ipc.new_stream)):
+        with write(tmp_path / name, table.schema) as writer:
+            writer.write_table(table)
+        scanned = server.ok("scan_object_storage", {"uri": str(tmp_path / name), "format": "ipc"})
+        said = scanned["structuredContent"]
+        assert said["rowCount"] == limit // 8 and said["byteSize"] == limit and said["truncated"] is True
+        assert "cut at this server's limit of 4.2 MB" in text_of(scanned)
+        assert fetch(scanned)["id"].to_pylist() == list(range(limit // 8))
 
     one_batch = warehouse(1, rows=1_000_000)  # 12 MB, sent as one batch
     queried = server.ok("query_database", {"uri": f"flightsql://127.0.0.1:{one_batch.port}", "sql": "select * from big"})
@@ -350,6 +351,87 @@ def test_files(server, tmp_path):
     assert table.num_rows == 12_000 and pa.types.is_dictionary(table.schema.field("label").type)
     assert sorted(set(table["label"].to_pylist()) - {None}) == sorted(f"label {n}" for n in range(41))
     assert sorted(zip(table["n"].to_pylist(), map(str, table["label"].to_pylist()))) == sorted((n, str(label)) for n in range(40) for label in [f"label {n}", f"label {n + 1}", None] * 100)
+
+
+def stream_of(table: pa.Table, rows: int | None = None, **options) -> bytes:
+    """`table` as an Arrow stream, in batches of so many rows."""
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema, options=pa.ipc.IpcWriteOptions(**options)) as writer:
+        writer.write_table(table, max_chunksize=rows)
+    return sink.getvalue().to_pybytes()
+
+
+def test_arrow_streams(server, tmp_path):
+    """What a program writes that cannot go back in its output: the batches of an Arrow file one after the other, without the footer that says where they are."""
+    rows = 3000
+    table = pa.table({
+        "id": pa.array(range(rows), pa.int64()), "name": [None if n % 7 == 0 else f"row {n}" for n in range(rows)], "kind": pa.array(["a", "b", "c"] * (rows // 3)).dictionary_encode(),
+        "parts": pa.array([[n, n + 1] if n % 2 else [] for n in range(rows)], pa.list_(pa.int32())), "vector": pa.array([[0.5] * 64] * rows, pa.list_(pa.float32())),
+    })
+    scan = lambda name, **more: server.ok("scan_object_storage", {"uri": str(tmp_path / name), **more})  # noqa: E731
+    # By its own ending, under the ending of a file, compressed, and under any name when the format is given.
+    for name, options, more in (("one.arrows", {}, {}), ("named.arrow", {}, {}), ("z.arrows", {"compression": "zstd"}, {}), ("l.arrows", {"compression": "lz4"}, {}), ("data.bin", {}, {"format": "ipc"})):
+        (tmp_path / name).write_bytes(stream_of(table, 1000, **options))
+        found = scan(name, **more)
+        assert fetch(found).equals(table), name
+        assert found["structuredContent"]["truncated"] is False and "end marker" not in text_of(found)
+    assert "Parquet magic bytes not found" in server.refused("scan_object_storage", {"uri": str(tmp_path / "data.bin")})
+
+    # Columns, a filter and a limit, as for any other source. A stream cannot be asked for its last batch, so it is read in its order.
+    some = scan("one.arrows", columns=["kind", "id"], filter={"kind": "b"})
+    assert fetch(some).column_names == ["kind", "id"] and fetch(some)["id"].to_pylist() == list(range(1, rows, 3))
+    cut = scan("one.arrows", columns=["id"], maxRows=1500)
+    assert fetch(cut)["id"].to_pylist() == list(range(1500)) and "cut at maxRows=1500" in text_of(cut)
+    # The columns that are left out are not kept: each batch of a stream is one piece of memory with all of them.
+    assert scan("one.arrows", columns=["id"])["structuredContent"]["byteSize"] == 8 * rows
+
+    # A directory can have files and streams, and the directories above them are columns.
+    for year, write in ((2024, pa.ipc.new_file), (2025, pa.ipc.new_stream)):
+        (tmp_path / "years" / f"year={year}").mkdir(parents=True)
+        with write(tmp_path / "years" / f"year={year}" / "part.arrow", table.schema) as writer:
+            writer.write_table(table.slice(0, 10))
+    both = fetch(scan("years", format="ipc", columns=["id", "year"]))
+    assert sorted(both.to_pylist(), key=lambda row: (row["year"], row["id"])) == [{"id": n, "year": year} for year in (2024, 2025) for n in range(10)]
+
+    # A stream without rows has its columns all the same.
+    (tmp_path / "none.arrows").write_bytes(stream_of(table.slice(0, 0)))
+    none = scan("none.arrows")
+    assert none["structuredContent"]["rowCount"] == 0 and [column["name"] for column in none["structuredContent"]["columns"]] == table.column_names
+
+
+def test_an_arrow_stream_that_was_cut(server, tmp_path):
+    """A stream that ends between two batches reads like a whole one, so the answer says that its end is missing. One that ends in a batch is refused."""
+    table = pa.table({"id": pa.array(range(2000), pa.int64()), "name": [f"row {n}" for n in range(2000)]})
+    whole, first = stream_of(table, 1000), stream_of(table.slice(0, 1000), 1000)
+    assert whole.endswith(b"\xff\xff\xff\xff\0\0\0\0") and whole.startswith(first[:-8])
+    scan = lambda name, **more: server.tool("scan_object_storage", {"uri": str(tmp_path / name), **more})  # noqa: E731
+    for name, data in (("no-end.arrows", whole[:-8]), ("half.arrows", first[:-8]), ("in-a-batch.arrows", whole[: len(first) + 5000]), ("in-its-columns.arrows", whole[:100]),
+                       ("empty.arrows", b""), ("text.arrows", b"id,name\n1,x\n" * 40)):
+        (tmp_path / name).write_bytes(data)
+    with pa.ipc.new_file(tmp_path / "file.arrow", table.schema) as writer:
+        writer.write_table(table)
+    (tmp_path / "cut-file.arrow").write_bytes((tmp_path / "file.arrow").read_bytes()[:-40])
+
+    for name, rows in (("no-end.arrows", 2000), ("half.arrows", 1000)):
+        found = scan(name)
+        assert found["structuredContent"]["rowCount"] == rows, name
+        assert f"An Arrow stream has no end marker, so it may have been cut short and lack rows: {name}." in text_of(found)
+    said = text_of(scan("in-a-batch.arrows"))
+    assert "The Arrow stream 'in-a-batch.arrows' could not be read to its end" in said and "It may have been cut short, or is still being written" in said
+    assert "neither an Arrow file nor an Arrow stream" in text_of(scan("in-its-columns.arrows"))
+    assert text_of(scan("empty.arrows")) == "'empty.arrows' is empty"
+    assert "'text.arrows' is neither an Arrow file nor an Arrow stream" in text_of(scan("text.arrows"))
+    said = text_of(scan("cut-file.arrow"))
+    assert "'cut-file.arrow' begins as an Arrow file does, and cannot be read as one (Not an Arrow file)" in said and "IPC stream reader" not in said
+    # What was wanted came before the end: then it was not looked for.
+    assert "end marker" not in text_of(scan("in-a-batch.arrows", maxRows=10))
+    # Of several, each is named.
+    (tmp_path / "two").mkdir()
+    for name in ("a.arrows", "b.arrows"):
+        (tmp_path / "two" / name).write_bytes(first[:-8])
+    (tmp_path / "two" / "c.arrows").write_bytes(first)
+    found = scan("two", format="ipc")
+    assert found["structuredContent"]["rowCount"] == 3000 and "Some Arrow streams have no end marker, so they may have been cut short and lack rows: a.arrows, b.arrows." in text_of(found)
 
 
 def test_s3(server, s3):
@@ -565,6 +647,19 @@ def test_a_store_is_asked_for_the_columns_of_some_files(server, s3, watch):
     assert "no single column named 'other' there. The columns are: n, added. The columns are those of 64" in server.refused("scan_object_storage", {"uri": s3("hundred"), "columns": ["other"], "maxRows": 1})
     whole = fetch(server.ok("scan_object_storage", {"uri": s3("hundred")}))
     assert whole["n"].to_pylist() == list(range(100)) and whole["added"].to_pylist() == [None] * 99 + ["x"]
+
+
+def test_a_store_is_asked_for_a_stream_in_large_steps(server, s3, watch):
+    """A stream is read message by message, and each has its length before it. Asked for one by one, these hundred batches would be some three hundred requests."""
+    many = pa.table({"id": pa.array(range(50_000), pa.int64()), "name": [f"row {n}" for n in range(50_000)]})
+    for name, data in (("one.arrows", stream_of(SALES)), ("many.arrows", stream_of(many, 500))):
+        with s3.files.open_output_stream(f"lake/streams/{name}") as sink:
+            sink.write(data)
+    assert fetch(server.ok("scan_object_storage", {"uri": s3("streams/one.arrows")})).equals(SALES)
+    requests = watch("streams")
+    found = server.ok("scan_object_storage", {"uri": s3("streams/many.arrows"), "columns": ["name", "id"]})
+    assert fetch(found).equals(many.select(["name", "id"])) and "end marker" not in text_of(found)
+    assert len(requests.paths) <= 12, len(requests.paths)
 
 
 def test_a_place_without_anything_to_read(server, tmp_path):
