@@ -329,6 +329,12 @@ def test_a_row_is_named_by_an_absolute_iri(server, tmp_path):
                                ({"jsonldSubjectTemplate": "people/{n}", "jsonldContext": {"@base": "https://example.org/", "@vocab": "urn:x:"}}, "https://example.org/people/7")):
         found = triples(json.loads(text_of(subjects(**description))))
         assert (first, "7") in {(subject, thing) for _, subject, _, thing, _ in found} and len(found) == 4, found
+    cleared_base = subjects(jsonldSubjectTemplate="people/{n}", jsonldContext=[{"@base": "https://example.org/"}, {"@base": None}])
+    assert "Row 0 of the table has 'people/7' as an @id, where an absolute IRI" in text_of(cleared_base)
+    for context, base in (([{"@base": "https://first.example/", "@vocab": "urn:x:"}, {"@base": "https://last.example/"}], "https://last.example/"),
+                          ([{"@base": "https://first.example/"}, None, {"@base": "https://last.example/", "@vocab": "urn:x:"}], "https://last.example/")):
+        found = triples(json.loads(text_of(subjects(jsonldSubjectTemplate="people/{n}", jsonldContext=context))))
+        assert (base + "people/7", "7") in {(subject, thing) for _, subject, _, thing, _ in found}, found
     # Without a column in it a template is right for one row, or for many about one thing. Of many the answer says so.
     one = {"jsonldSubjectTemplate": "https://example.org/article/7"}
     assert "names no column, so all rows are about one thing" in text_of(server.ok("query_database", {"uri": "sqlite://", "sql": rows, **one}))
@@ -653,3 +659,55 @@ def test_a_column_that_its_context_reads_as_iris(server, tmp_path):
     said = server.refused("export_handle_jsonld", {"handleId": held(["https://ada.example/", "not a link"], [[], []])})
     assert "Row 1 of the table has 'not a link' in column 'homepage', which the context reads as an IRI" in said, said
     assert "has 'bob' in column 'friends'" in server.refused("export_handle_jsonld", {"handleId": held(["https://ada.example/"], [["_:b1", "bob"]])})
+
+
+def test_nested_fields_read_as_iris(server, tmp_path):
+    context = {"@vocab": "https://example.org/", "homepage": {"@type": "@id"}, "friends": {"@type": "@id"}}
+    def held(name, values, ctx=context):
+        table = pa.table(values).replace_schema_metadata({"jsonld:context": json.dumps(ctx)})
+        return hold(server, tmp_path / name, table)
+
+    good = held("nested-good.arrow", {"author": [{"homepage": "https://example.org/a", "friends": ["_:b1", "https://example.org/b"]}]})
+    assert {o for _, _, p, o, _ in triples(export(server, good)) if p.endswith("/homepage")} == {"https://example.org/a"}
+    for name, value, field in (
+        ("bad-struct.arrow", {"author": [{"homepage": "not a link"}]}, "homepage"),
+        ("bad-list.arrow", {"authors": [[{"friends": ["_:b1", "bob"]}]]}, "friends"),
+        ("bad-date.arrow", {"author": [{"homepage": dt.date(2024, 5, 1)}]}, "homepage"),
+    ):
+        said = server.refused("export_handle_jsonld", {"handleId": held(name, value)})
+        assert f"in field '{field}', which the context reads as an IRI" in said, said
+    # Numbers and nulls are not strings, even when their property is IRI-coerced.
+    export(server, held("nested-number.arrow", {"author": [{"homepage": 7, "friends": None}]}))
+
+
+def test_nested_iri_context_scope_and_budget(server, tmp_path):
+    def held(name, context, values):
+        table = pa.table(values).replace_schema_metadata({"jsonld:context": json.dumps(context)})
+        return hold(server, tmp_path / name, table)
+
+    context = {"@vocab": "https://example.org/", "homepage": {"@type": "@id"}}
+    values = {"author": [{"homepage": "relative"}]}
+    literal = {**context, "author": {"@type": "@json"}}
+    assert export(server, held("nested-json.arrow", literal, values))["@graph"][0]["author"] == {"homepage": "relative"}
+    ordinary = {**context, "author": {"@context": {"homepage": "https://example.org/homepage"}}}
+    export(server, held("nested-ordinary.arrow", ordinary, values))
+    reset = {**context, "author": {"@context": [None, {"@vocab": "https://example.org/"}]}}
+    export(server, held("nested-reset.arrow", reset, values))
+    introduced = {"@vocab": "https://example.org/", "author": {"@context": {"homepage": {"@type": "@id"}}}}
+    assert "in field 'homepage'" in server.refused("export_handle_jsonld", {"handleId": held("nested-scoped.arrow", introduced, values)})
+    relative = {**context, "author": {"@context": {"@base": "https://example.org/"}}}
+    export(server, held("nested-base.arrow", relative, values))
+    cleared = {**context, "@base": "https://example.org/", "author": {"@context": {"@base": None}}}
+    assert "in field 'homepage'" in server.refused("export_handle_jsonld", {"handleId": held("nested-cleared.arrow", cleared, values)})
+    heavy = {"author": pa.array([{"homepage": b"\x00" * (8 << 20)}], pa.struct([("homepage", pa.large_binary())]))}
+    assert "The first row alone does not fit" in server.refused("export_handle_jsonld", {"handleId": held("nested-heavy.arrow", context, heavy)})
+
+
+def test_nested_iri_validation_counts_nonfinite_once(server, tmp_path):
+    context = {"@vocab": "https://example.org/", "homepage": {"@type": "@id"}, "metadata": {"@type": "@json"}}
+    values = {"authors": [[None, {"homepage": "https://example.org/a", "score": float("nan"), "metadata": {"homepage": "not an iri"}}], None]}
+    table = pa.table(values).replace_schema_metadata({"jsonld:context": json.dumps(context)})
+    handle = hold(server, tmp_path / "nested-nonfinite.arrow", table)
+    answer = server.ok("export_handle_jsonld", {"handleId": handle})
+    assert [block["text"] for block in answer["content"][1:]] == [
+        "1 of the numbers in lists, structs and maps is NaN or infinite. JSON has no such numbers, and the document has null there."]

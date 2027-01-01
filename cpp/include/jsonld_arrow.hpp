@@ -1289,8 +1289,28 @@ inline arrow::Result<VerifiedContext> VerifyContext(std::string_view context_jso
   return verified;
 }
 
-/// Whether a context says what a relative @id is relative to.
-inline bool HasBase(const VerifiedContext& context) { return context.json.find(R"("@base":")") != std::string::npos; }
+/// Whether the effective context says what a relative @id is relative to.
+inline bool HasBase(const VerifiedContext& context) {
+  using simdjson::dom::element_type;
+  simdjson::dom::parser parser;
+  simdjson::dom::element document;
+  const simdjson::padded_string padded(context.json);
+  if (parser.parse(padded).get(document) != simdjson::SUCCESS) return false;
+
+  bool has_base = false;
+  const auto apply = [&](const auto& self, simdjson::dom::element one) -> void {
+    if (one.is_null()) {
+      has_base = false;
+    } else if (one.type() == element_type::ARRAY) {
+      for (const auto item : simdjson::dom::array(one)) self(self, item);
+    } else if (one.type() == element_type::OBJECT) {
+      simdjson::dom::element base;
+      if (one.at_key("@base").get(base) == simdjson::SUCCESS) has_base = base.type() == element_type::STRING;
+    }
+  };
+  apply(apply, document);
+  return has_base;
+}
 
 /// What a table's own context makes of its columns, as far as the context itself shows: for each name the keyword that it
 /// is another word for ("id": "@id"), or "@id" in `iris` if its values are read as IRIs ({"@type": "@id"}).
@@ -1400,6 +1420,13 @@ inline std::vector<std::string> JsonLiteralTerms(const VerifiedContext& context)
 inline std::vector<std::string> FieldNamesInside(const arrow::Schema& schema, const std::vector<std::string>& literal = {}) {
   std::vector<std::string> names;
   const auto is_literal = [&](const std::string& name) { return std::find(literal.begin(), literal.end(), name) != literal.end(); };
+  const auto written_names = [](const arrow::FieldVector& fields) {
+    std::vector<std::string> out = UniqueFieldNames(fields);
+    for (auto& name : out) {
+      if (LooksLikeKeyword(name)) name.insert(name.begin(), '_');
+    }
+    return out;
+  };
   const auto collect = [&](const auto& self, const arrow::DataType& type) -> void {
     switch (type.id()) {
       case arrow::Type::DICTIONARY: return self(self, *static_cast<const arrow::DictionaryType&>(type).value_type());
@@ -1408,13 +1435,18 @@ inline std::vector<std::string> FieldNamesInside(const arrow::Schema& schema, co
       case arrow::Type::MAP: return self(self, *static_cast<const arrow::MapType&>(type).item_type());  // its keys are values
       default: break;
     }
-    for (const auto& field : type.fields()) {
-      if (type.id() == arrow::Type::STRUCT && std::find(names.begin(), names.end(), field->name()) == names.end()) names.push_back(field->name());
-      if (type.id() != arrow::Type::STRUCT || !is_literal(field->name())) self(self, *field->type());
+    const auto& fields = type.fields();
+    const std::vector<std::string> fields_written = type.id() == arrow::Type::STRUCT ? written_names(fields) : std::vector<std::string>();
+    for (size_t i = 0; i < fields.size(); ++i) {
+      const auto& field = fields[i];
+      const std::string& name = type.id() == arrow::Type::STRUCT ? fields_written[i] : field->name();
+      if (type.id() == arrow::Type::STRUCT && std::find(names.begin(), names.end(), name) == names.end()) names.push_back(name);
+      if (type.id() != arrow::Type::STRUCT || !is_literal(name)) self(self, *field->type());
     }
   };
-  for (const auto& field : schema.fields()) {
-    if (!is_literal(field->name())) collect(collect, *field->type());
+  const std::vector<std::string> columns_written = written_names(schema.fields());
+  for (int i = 0; i < schema.num_fields(); ++i) {
+    if (!is_literal(columns_written[static_cast<size_t>(i)])) collect(collect, *schema.field(i)->type());
   }
   return names;
 }
@@ -1619,6 +1651,7 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
   }
   ColumnTerms terms{std::vector<std::string>(keys.size()), std::vector<bool>(keys.size(), false)};
   if (context) terms = TermsOfColumns(*context, keys);
+  const bool has_base = context && HasBase(*context);
   ARROW_RETURN_NOT_OK(NoColumnIsAKeyword(terms, keys));
   if (const std::vector<std::string> inside = context ? FieldNamesInside(schema, JsonLiteralTerms(*context)) : std::vector<std::string>(); !inside.empty()) {
     ARROW_RETURN_NOT_OK(NoColumnIsAKeyword(TermsOfColumns(*context, inside), inside, "field"));
@@ -1648,9 +1681,100 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
   std::string iri, scratch;
   std::vector<std::string> scratches(subject_columns.size());
   std::vector<std::string_view> values(subject_columns.size());
+  // Keep the definitions for nested objects, including property-scoped contexts. The elements refer to
+  // context_parser's document, which lives until the export is finished.
+  struct NestedTerm {
+    bool iri = false;
+    bool json = false;
+    std::optional<simdjson::dom::element> scoped;
+  };
+  struct NestedContext {
+    std::map<std::string, NestedTerm, std::less<>> terms;
+    bool base = false;
+    const NestedContext* parent = nullptr;
+  };
+  simdjson::dom::parser context_parser;
+  simdjson::dom::element context_document;
+  NestedContext nested_context;
+  const auto apply_context = [&](const auto& self, NestedContext& active, simdjson::dom::element node) -> void {
+    using simdjson::dom::element_type;
+    if (node.is_null()) {
+      active = {};
+    } else if (node.type() == element_type::ARRAY) {
+      for (const auto part : simdjson::dom::array(node)) self(self, active, part);
+    } else if (node.type() == element_type::OBJECT) {
+      for (const auto member : simdjson::dom::object(node)) {
+        if (member.key == "@base") {
+          active.base = member.value.type() == element_type::STRING;
+        } else if (!member.key.starts_with('@')) {
+          NestedTerm term;
+          if (member.value.type() == element_type::OBJECT) {
+            std::string_view type;
+            if (member.value.at_key("@type").get_string().get(type) == simdjson::SUCCESS) {
+              term.iri = type == "@id";
+              term.json = type == "@json";
+            }
+            simdjson::dom::element scoped;
+            if (member.value.at_key("@context").get(scoped) == simdjson::SUCCESS) term.scoped = scoped;
+          }
+          active.terms.insert_or_assign(std::string(member.key), term);
+        }
+      }
+    }
+  };
+  if (context) {
+    const simdjson::padded_string padded(context->json);
+    ARROW_RETURN_NOT_OK(detail::ParseJson(context_parser, padded, "The JSON-LD context", &context_document));
+    apply_context(apply_context, nested_context, context_document);
+  }
+  const auto find_term = [](const NestedContext& active, std::string_view name) -> const NestedTerm* {
+    for (const NestedContext* current = &active; current != nullptr; current = current->parent) {
+      const auto found = current->terms.find(name);
+      if (found != current->terms.end()) return &found->second;
+    }
+    return nullptr;
+  };
+  std::map<std::pair<const NestedContext*, const NestedTerm*>, NestedContext> scoped_contexts;
+  const auto scoped_context = [&](const NestedContext& active, const NestedTerm& term) -> const NestedContext& {
+    auto [found, inserted] = scoped_contexts.try_emplace({&active, &term});
+    if (inserted) {
+      found->second.parent = &active;
+      found->second.base = active.base;
+      apply_context(apply_context, found->second, *term.scoped);
+    }
+    return found->second;
+  };
+  const auto validate_nested = [&](const auto& self, simdjson::dom::element node, const NestedContext& active,
+                                   bool iri_value, std::string_view field) -> arrow::Status {
+    using simdjson::dom::element_type;
+    if (node.type() == element_type::STRING && iri_value && !active.base) {
+      const std::string_view text(node);
+      if (!detail::IsNodeName(text)) {
+        return arrow::Status::Invalid("Row ", written, " of the table has '", text.substr(0, 64), "' in field '", field,
+                                      "', which the context reads as an IRI (\"@type\": \"@id\"): an absolute IRI (https://example.org/7) or a blank node label (_:b0) belongs there");
+      }
+    } else if (node.type() == element_type::ARRAY) {
+      for (const auto item : simdjson::dom::array(node)) ARROW_RETURN_NOT_OK(self(self, item, active, iri_value, field));
+    } else if (node.type() == element_type::OBJECT) {
+      for (const auto member : simdjson::dom::object(node)) {
+        const auto* term = find_term(active, member.key);
+        if (term == nullptr) {
+          ARROW_RETURN_NOT_OK(self(self, member.value, active, false, member.key));
+          continue;
+        }
+        if (term->json) continue;
+        if (term->scoped) {
+          ARROW_RETURN_NOT_OK(self(self, member.value, scoped_context(active, *term), term->iri, member.key));
+        } else {
+          ARROW_RETURN_NOT_OK(self(self, member.value, active, term->iri, member.key));
+        }
+      }
+    }
+    return arrow::Status::OK();
+  };
   // Writes the IRI that a template gave, if it can name something.
   const auto write_iri = [&]() -> arrow::Status {
-    if (!detail::IsNodeName(iri) && !(context && HasBase(*context))) {
+    if (!detail::IsNodeName(iri) && !has_base) {
       return arrow::Status::Invalid("Row ", written, " of the table has '", iri.substr(0, 64),
                                     "' as an @id, where an absolute IRI (https://example.org/7) or a blank node label (_:b0) belongs");
     }
@@ -1706,7 +1830,7 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
       next();
       w.WriteRaw(headers[static_cast<size_t>(c)]);
       const auto& reference = references[static_cast<size_t>(c)];
-      if (!reference && terms.iris[static_cast<size_t>(c)] && !HasBase(*context)) {
+      if (!reference && terms.iris[static_cast<size_t>(c)] && !has_base) {
         // The context reads these values as IRIs. A reader drops the statement of one that is none, and says nothing.
         // That is said of what is written as a text: a struct is a node of its own, and a number stays a number.
         const auto items = detail::ListItems(*cell.array, cell.row);
@@ -1752,7 +1876,30 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
           w.WriteRaw(",\"@value\":");
         }
         if (not_finite_text.empty()) {
-          ARROW_RETURN_NOT_OK(WriteJsonValue(*cell.array, cell.row, w, cells));
+          if (context && arrow::is_nested(cell.array->type()->id())) {
+            if (!detail::HasRoom(w, cells.max_bytes, 0)) return detail::NoRoom(cells.max_bytes);
+            JsonValueOptions remaining = cells;
+            remaining.max_bytes -= w.size();
+            FastJsonWriter value(32);
+            ARROW_RETURN_NOT_OK(WriteJsonValue(*cell.array, cell.row, value, remaining));
+            if (!detail::HasRoom(value, remaining.max_bytes, 0)) return detail::NoRoom(cells.max_bytes);
+            const std::string json = value.Finish();
+            const auto* term = find_term(nested_context, keys[static_cast<size_t>(c)]);
+            if (term == nullptr || !term->json) {
+              simdjson::dom::parser value_parser;
+              simdjson::dom::element document;
+              const simdjson::padded_string padded(json);
+              ARROW_RETURN_NOT_OK(detail::ParseJson(value_parser, padded, "The JSON value", &document));
+              if (term != nullptr && term->scoped) {
+                ARROW_RETURN_NOT_OK(validate_nested(validate_nested, document, scoped_context(nested_context, *term), false, {}));
+              } else {
+                ARROW_RETURN_NOT_OK(validate_nested(validate_nested, document, nested_context, false, {}));
+              }
+            }
+            w.WriteRaw(json);
+          } else {
+            ARROW_RETURN_NOT_OK(WriteJsonValue(*cell.array, cell.row, w, cells));
+          }
         } else {
           w.WriteJsonString(not_finite_text);
         }
