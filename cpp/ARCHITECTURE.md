@@ -80,7 +80,7 @@ Almost everything is in one translation unit, `src/arrow_mcp_server.cpp`, divide
 7. **Answer.** The model gets the summary text; `structuredContent` carries the same as JSON-LD; the extension's envelope in `_meta` tells the client how to fetch.
 8. **Fetch.** The client claims the memfd or calls Flight `DoGet` with the handle id. Neither path goes through the stdio loop.
 
-`ingest_arrow_handle` runs the other way: it resolves a handle (its own, or another server's, which it claims or fetches and validates in full), plans the types, and binds the stream inside a transaction where the database has one.
+`ingest_arrow_handle` runs the other way: it resolves a handle (its own, or another server's, which it claims or fetches and validates in full), plans the types, and binds the stream. With one connection, the default, that is one transaction where the database has one; with `parallelConnections` it is several writers and no single transaction.
 
 ## Decisions and their costs
 
@@ -115,7 +115,7 @@ The causes found were DuckDB's own working memory, Arrow's allocator (huge pages
 
 ## Cancellation and shutdown
 
-- **A cancelled call** has its statement cancelled in the database and its load rolled back. It keeps no handle, whenever the cancellation arrives.
+- **A cancelled call** has its statement cancelled in the database, and keeps no handle, whenever the cancellation arrives. A load on one connection, the default, is one transaction and is rolled back; what was already committed by then stays. A load over `parallelConnections` is not one transaction, and the rows it has written stay. So a cancelled load is not proof that nothing was written: stderr says what became of it, and the README's "Stopping a call" has the details.
 - **End of input:** running calls are answered, clients finish fetching, exit code 0. Calls still running after `--drain-seconds` are stopped and the exit code is 1. Calls the client had already cancelled are not waited for.
 - **SIGTERM or SIGINT:** calls are stopped at once; sockets are removed in every case.
 
