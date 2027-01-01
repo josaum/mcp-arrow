@@ -606,6 +606,13 @@ def test_a_context_that_makes_a_keyword_of_a_column(server, tmp_path):
     # A null among several contexts takes back what those before it said: "id" is an ordinary word after it.
     again = server.ok("query_database", {"uri": "sqlite://", "sql": "select 1 as id, 'Ada' as name", "jsonldContext": [{"id": "@id"}, None, {"@vocab": "http://schema.org/"}]})
     assert "description" not in text_of(again) and {p for _, _, p, _, _ in triples(export(server, again["structuredContent"]["handleId"]))} == {"http://schema.org/id", "http://schema.org/name"}
+    # A word for a word for a keyword is one as well, in whatever order they are written.
+    for chained in ({"id": "identifier", "identifier": "@id"}, [{"identifier": {"@id": "@id"}}, {"id": "identifier", "@vocab": "http://schema.org/"}]):
+        held = server.ok("query_database", {"uri": "sqlite://", "sql": "select 1 as id, 'Ada' as name", "jsonldContext": chained})
+        assert "The context calls column 'id' @id" in text_of(held), text_of(held)
+    # And it means inside a struct what it means in a row.
+    inside = pa.table({"author": [{"id": 1, "name": "Ada"}], "title": ["Notes"]}).replace_schema_metadata({"jsonld:context": json.dumps(context)})
+    assert "The context calls field 'id' @id" in server.refused("export_handle_jsonld", {"handleId": hold(server, tmp_path / "inside.arrow", inside)})
     # A file can say the same of itself. Its export is refused, and says why.
     table = pa.table({"id": [1], "name": ["Ada"]}).replace_schema_metadata({"jsonld:context": json.dumps(context)})
     assert "The context calls column 'id' @id" in server.refused("export_handle_jsonld", {"handleId": hold(server, tmp_path / "own.arrow", table)})
@@ -626,6 +633,12 @@ def test_a_column_that_its_context_reads_as_iris(server, tmp_path):
     nodes = pa.table({"homepage": pa.array([{"name": "Ada's page"}]), "friends": pa.array([[{"name": "Bob"}]]), "n": [7]})
     nested = export(server, hold(server, tmp_path / "nodes.arrow", nodes.replace_schema_metadata({"jsonld:context": json.dumps({"@vocab": "https://example.org/", "homepage": {"@type": "@id"}, "friends": {"@type": "@id"}, "n": {"@type": "@id"}})})))
     assert {o for _, _, p, o, _ in triples(nested) if p.endswith("/name")} == {"Ada's page", "Bob"} and any(o == "7" for _, _, _, o, _ in triples(nested))
+    # A date is written as a text, so it is read as an IRI, which it is not.
+    dated = pa.table({"homepage": [dt.date(2024, 5, 1)]}).replace_schema_metadata({"jsonld:context": context})
+    assert "has '2024-05-01' in column 'homepage'" in server.refused("export_handle_jsonld", {"handleId": hold(server, tmp_path / "dated.arrow", dated)})
+    # A list may say that it has more items than a document has bytes for. It is refused as any such list, and not gone through.
+    endless = pa.table({"friends": pa.LargeListArray.from_arrays(pa.array([0, 2**31 - 1], pa.int64()), pa.nulls(2**31 - 1))}).replace_schema_metadata({"jsonld:context": context})
+    assert "The first row alone does not fit" in server.refused("export_handle_jsonld", {"handleId": hold(server, tmp_path / "endless.arrow", endless)}, timeout=30)
     said = server.refused("export_handle_jsonld", {"handleId": held(["https://ada.example/", "not a link"], [[], []])})
     assert "Row 1 of the table has 'not a link' in column 'homepage', which the context reads as an IRI" in said, said
     assert "has 'bob' in column 'friends'" in server.refused("export_handle_jsonld", {"handleId": held(["https://ada.example/"], [["_:b1", "bob"]])})

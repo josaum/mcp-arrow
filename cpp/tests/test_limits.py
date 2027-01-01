@@ -733,8 +733,13 @@ def test_a_table_of_small_batches_is_sent_as_it_is(server, tmp_path):
     wide = pa.record_batch({"x": pa.array([b"x" * (1 << 20)] * 24)})  # 24 MB in one
     with pa.ipc.new_file(tmp_path / "wide.arrow", wide.schema) as writer:
         writer.write_batch(wide)
-    for name, rows, most in (("small", 50_000, 500), ("wide", 24, 24)):
+    both = pa.schema([("x", pa.binary())])
+    with pa.ipc.new_file(tmp_path / "both.arrow", both) as writer:  # wide rows after many small ones are cut all the same
+        for part in [batch] * 500 + [wide]:
+            writer.write_batch(part)
+    for name, rows, most in (("small", 50_000, 500), ("wide", 24, 24), ("both", 50_024, 524)):
         held = server.ok("scan_object_storage", {"uri": str(tmp_path / f"{name}.arrow"), "previewRows": 0})["structuredContent"]
         sizes = [chunk.data.num_rows for chunk in flight.connect(held["flightLocation"]).do_get(flight.Ticket(held["handleId"].encode()))]
         assert sum(sizes) == rows and len(sizes) <= most, (name, len(sizes))
-        assert name == "small" or max(sizes) <= 4, sizes  # about 4 MB at a time
+        assert name == "small" or max(sizes[500:] if name == "both" else sizes) <= 4, sizes  # about 4 MB at a time
+        assert name == "wide" or sizes[:500] == [100] * 500, sizes[:5]

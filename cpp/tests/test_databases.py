@@ -1051,6 +1051,10 @@ def test_sqlite_whole_numbers_beside_real_ones(server, tmp_path):
     late = "select amount from (select 1e300 as amount, 0 as o union all select 9007199254740993, 1) order by o"
     assert '{"amount":1e+300}' in text_of(server.ok("query_database", {"uri": uri, "sql": late, "maxRows": 1}))
     assert "whole numbers beyond 2^53" in text_of(ask(late))
+    # A question that answers differently when it is asked again shows nothing, and the answer says what is not known.
+    said = text_of(server.ok("query_database", {"uri": uri, "sql": "select 1e20 + abs(random()) * 0 as far"}))
+    assert "Column far has numbers beyond 2^53 as doubles. If they were whole numbers, their last digits may be wrong." in said, said
+    assert "beyond 2^53" not in text_of(server.ok("query_database", {"uri": uri, "sql": "select 1e20 as far"}))
 
 
 def test_two_columns_of_one_name_are_told_apart(server, tmp_path):

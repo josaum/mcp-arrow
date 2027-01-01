@@ -39,6 +39,7 @@
 
 #include <algorithm>
 #include <array>
+#include <map>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -1308,8 +1309,28 @@ inline ColumnTerms TermsOfColumns(const VerifiedContext& context, const std::vec
   simdjson::dom::element document;
   const simdjson::padded_string padded(context.json);
   if (parser.parse(padded).get(document) != simdjson::SUCCESS) return terms;
+  // What each word of the contexts so far stands for, as far as that is one more word: "id" may be called "identifier",
+  // and that "@id".
+  std::map<std::string, std::string, std::less<>> stands_for;
+  const auto keyword_of = [&](std::string_view text) {
+    for (int step = 0; step < 8 && !text.starts_with('@'); ++step) {
+      const auto next = stands_for.find(text);
+      if (next == stands_for.end()) return std::string();
+      text = next->second;
+    }
+    return text.starts_with('@') ? std::string(text) : std::string();
+  };
+  const auto id_of = [](simdjson::dom::element value, std::string_view* text) {
+    if (value.get_string().get(*text) == simdjson::SUCCESS) return true;
+    return value.type() == element_type::OBJECT && value.at_key("@id").get_string().get(*text) == simdjson::SUCCESS;
+  };
   const auto read = [&](simdjson::dom::element one) {
     if (one.type() != element_type::OBJECT) return;
+    for (const auto member : simdjson::dom::object(one)) {  // all of them first: the order in a context says nothing
+      std::string_view text;
+      stands_for.erase(std::string(member.key));
+      if (id_of(member.value, &text)) stands_for.emplace(std::string(member.key), std::string(text));
+    }
     for (const auto member : simdjson::dom::object(one)) {
       const auto name = std::find(names.begin(), names.end(), member.key);
       if (name == names.end()) continue;
@@ -1317,18 +1338,17 @@ inline ColumnTerms TermsOfColumns(const VerifiedContext& context, const std::vec
       terms.keywords[at].clear();  // a later definition takes the place of an earlier one
       terms.iris[at] = false;
       std::string_view text;
-      if (member.value.get_string().get(text) == simdjson::SUCCESS) {
-        if (text.starts_with('@')) terms.keywords[at] = std::string(text);
-      } else if (member.value.type() == element_type::OBJECT) {
-        if (member.value.at_key("@id").get_string().get(text) == simdjson::SUCCESS && text.starts_with('@')) terms.keywords[at] = std::string(text);
-        if (member.value.at_key("@type").get_string().get(text) == simdjson::SUCCESS && text == "@id") terms.iris[at] = true;
-      }
+      if (id_of(member.value, &text)) terms.keywords[at] = keyword_of(text);
+      if (member.value.type() == element_type::OBJECT && member.value.at_key("@type").get_string().get(text) == simdjson::SUCCESS && text == "@id") terms.iris[at] = true;
     }
   };
   if (document.type() == element_type::ARRAY) {
     for (const auto one : simdjson::dom::array(document)) {
       // A null among the contexts takes back all that the ones before it have said.
-      if (one.is_null()) terms = ColumnTerms{std::vector<std::string>(names.size()), std::vector<bool>(names.size(), false)};
+      if (one.is_null()) {
+        terms = ColumnTerms{std::vector<std::string>(names.size()), std::vector<bool>(names.size(), false)};
+        stands_for.clear();
+      }
       read(one);
     }
   } else {
@@ -1337,14 +1357,35 @@ inline ColumnTerms TermsOfColumns(const VerifiedContext& context, const std::vec
   return terms;
 }
 
-/// Refuses a context that makes a keyword of a column.
-inline arrow::Status NoColumnIsAKeyword(const ColumnTerms& terms, const std::vector<std::string>& names) {
+/// Refuses a context that makes a keyword of a column, or of a field inside one.
+inline arrow::Status NoColumnIsAKeyword(const ColumnTerms& terms, const std::vector<std::string>& names, std::string_view what = "column") {
   for (size_t c = 0; c < names.size(); ++c) {
     if (terms.keywords[c].empty()) continue;
-    return arrow::Status::Invalid("The context calls column '", names[c], "' ", terms.keywords[c], ", so its values would not be values of the rows any more. ",
-                                  "Leave that term out of the context, or give the column another name; a subject template names the rows");
+    return arrow::Status::Invalid("The context calls ", what, " '", names[c], "' ", terms.keywords[c], ", so its values would not be values of the rows any more. ",
+                                  "Leave that term out of the context, or give the ", what, " another name; a subject template names the rows");
   }
   return arrow::Status::OK();
+}
+
+/// The names of the fields of structs inside the columns, each once. A context says of them what it says of columns: a
+/// struct is written as an object of its own, and a word of the context means in it what it means anywhere.
+inline std::vector<std::string> FieldNamesInside(const arrow::Schema& schema) {
+  std::vector<std::string> names;
+  const auto collect = [&](const auto& self, const arrow::DataType& type) -> void {
+    switch (type.id()) {
+      case arrow::Type::DICTIONARY: return self(self, *static_cast<const arrow::DictionaryType&>(type).value_type());
+      case arrow::Type::EXTENSION: return self(self, *static_cast<const arrow::ExtensionType&>(type).storage_type());
+      case arrow::Type::RUN_END_ENCODED: return self(self, *static_cast<const arrow::RunEndEncodedType&>(type).value_type());
+      case arrow::Type::MAP: return self(self, *static_cast<const arrow::MapType&>(type).item_type());  // its keys are values
+      default: break;
+    }
+    for (const auto& field : type.fields()) {
+      if (type.id() == arrow::Type::STRUCT && std::find(names.begin(), names.end(), field->name()) == names.end()) names.push_back(field->name());
+      self(self, *field->type());
+    }
+  };
+  for (const auto& field : schema.fields()) collect(collect, *field->type());
+  return names;
 }
 
 /// The checked context of a table, from its schema metadata. Nothing when the table has none.
@@ -1548,6 +1589,9 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
   ColumnTerms terms{std::vector<std::string>(keys.size()), std::vector<bool>(keys.size(), false)};
   if (context) terms = TermsOfColumns(*context, keys);
   ARROW_RETURN_NOT_OK(NoColumnIsAKeyword(terms, keys));
+  if (const std::vector<std::string> inside = FieldNamesInside(schema); context && !inside.empty()) {
+    ARROW_RETURN_NOT_OK(NoColumnIsAKeyword(TermsOfColumns(*context, inside), inside, "field"));
+  }
   std::vector<std::string> types(keys.size());  // which the context written here gives the columns
   FastJsonWriter w(4096);
   w.WriteRaw("{\"@context\":");
@@ -1633,21 +1677,28 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
       const auto& reference = references[static_cast<size_t>(c)];
       if (!reference && terms.iris[static_cast<size_t>(c)] && !HasBase(*context)) {
         // The context reads these values as IRIs. A reader drops the statement of one that is none, and says nothing.
-        // That is said of texts only: a struct is a node of its own, and a number stays a number.
+        // That is said of what is written as a text: a struct is a node of its own, and a number stays a number.
         const auto items = detail::ListItems(*cell.array, cell.row);
-        const auto is_text = [](const arrow::DataType& type) {
-          const arrow::DataType* inner = &type;
-          while (inner->id() == arrow::Type::DICTIONARY || inner->id() == arrow::Type::RUN_END_ENCODED || inner->id() == arrow::Type::EXTENSION) {
-            inner = inner->id() == arrow::Type::DICTIONARY        ? static_cast<const arrow::DictionaryType&>(*inner).value_type().get()
-                    : inner->id() == arrow::Type::RUN_END_ENCODED ? static_cast<const arrow::RunEndEncodedType&>(*inner).value_type().get()
-                                                                  : static_cast<const arrow::ExtensionType&>(*inner).storage_type().get();
+        // A list can say that it has more items than there are bytes for, at no cost to itself. The writer refuses such a
+        // one below, and nothing is looked at here that it would not write.
+        if (items && !detail::HasRoom(w, cells.max_bytes, static_cast<size_t>(items->length()))) return detail::NoRoom(cells.max_bytes);
+        for (int64_t k = 0; k < (items ? items->length() : 1); ++k) {
+          const auto one = items ? detail::Resolve(*items, k) : cell;
+          if (one.array == nullptr) continue;
+          std::string_view text;
+          if (detail::IsText(*one.array->type())) {
+            text = detail::TextView(*one.array, one.row);
+          } else if (arrow::is_nested(one.array->type()->id())) {
+            break;  // and so are the other items
+          } else {  // a date or a UUID is written as a text, and a number is not
+            FastJsonWriter value(32);
+            ARROW_RETURN_NOT_OK(WriteJsonValue(*one.array, one.row, value));
+            scratch = value.Finish();
+            if (scratch.size() < 2 || scratch.front() != '"') continue;
+            text = std::string_view(scratch).substr(1, scratch.size() - 2);
           }
-          return arrow::is_base_binary_like(inner->id()) || arrow::is_binary_view_like(inner->id());
-        };
-        for (int64_t k = 0; k < (items ? items->length() : 1) && is_text(items ? *items->type() : *cell.array->type()); ++k) {
-          ARROW_ASSIGN_OR_RAISE(const auto text, items ? detail::CellText(*items, k, scratch) : detail::CellText(*cell.array, cell.row, scratch));
-          if (!text || detail::IsNodeName(*text)) continue;
-          return arrow::Status::Invalid("Row ", written, " of the table has '", text->substr(0, 64), "' in column '", keys[static_cast<size_t>(c)],
+          if (detail::IsNodeName(text)) continue;
+          return arrow::Status::Invalid("Row ", written, " of the table has '", text.substr(0, 64), "' in column '", keys[static_cast<size_t>(c)],
                                         "', which the context reads as an IRI (\"@type\": \"@id\"): an absolute IRI (https://example.org/7) or a blank node label (_:b0) belongs there");
         }
       }

@@ -659,8 +659,13 @@ class SentRows final : public arrow::RecordBatchReader {
     // A few megabytes at a time, so that a client which reads slowly is seen to read: this is asked for the next rows
     // only when gRPC has taken the last ones.
     const auto& whole = handle_->batches[next_];
-    // As many rows as take that much on average. A table of many small batches is sent batch by batch, as it is.
-    const int64_t rows = std::max<int64_t>(1, handle_->rows * kSentAtOnce / std::max<int64_t>(handle_->bytes, 1));
+    // As many rows as take that much on average in this batch: one of wide rows among many small ones is cut all the same.
+    // A table of many small batches is sent batch by batch, as it is.
+    if (sized_ != next_) {
+      sized_ = next_;
+      batch_bytes_ = mcp::results::ReferencedBytes(*whole).ValueOr(handle_->bytes);  // Arrow's own function ends the process over some batches
+    }
+    const int64_t rows = std::max<int64_t>(1, whole->num_rows() * kSentAtOnce / std::max<int64_t>(batch_bytes_, 1));
     *batch = from_ == 0 && rows >= whole->num_rows() ? whole : whole->Slice(from_, rows);
     from_ += rows;
     if (whole->num_rows() == 0) ++next_;
@@ -682,6 +687,8 @@ class SentRows final : public arrow::RecordBatchReader {
   const std::shared_ptr<arrow::Schema> schema_;
   std::mutex mutex_;
   static constexpr int64_t kSentAtOnce = 4 << 20;
+  size_t sized_ = std::numeric_limits<size_t>::max();  // the batch that batch_bytes_ is of
+  int64_t batch_bytes_ = 0;
   std::shared_ptr<const Handle> handle_;
   size_t next_ = 0;   // the batch that is being sent
   int64_t from_ = 0;  // and its first row that was not
@@ -1571,6 +1578,10 @@ Status CheckRounding(mcp::adbc::Connection& connection, const std::string& sql, 
   int64_t kept = 0;
   for (const auto& batch : fetched.batches) kept += batch->num_rows();
   const std::string rows = std::format("(select * from r limit {})", kept);
+  // What is asked again has to answer as it did. A question with one of these in it may not, so nothing is concluded from it.
+  const std::string lower = Lower(sql);
+  const bool same_again = std::ranges::none_of(std::array<std::string_view, 6>{"random", "now", "current_", "changes(", "last_insert_rowid", "julianday("},
+                                               [&](std::string_view word) { return lower.find(word) != std::string::npos; });
   for (int c = 0; c < fetched.schema->num_fields(); ++c) {
     if (fetched.schema->field(c)->type()->id() != arrow::Type::DOUBLE) continue;
     const bool large = std::any_of(fetched.batches.begin(), fetched.batches.end(), [&](const auto& batch) {
@@ -1580,7 +1591,8 @@ Status CheckRounding(mcp::adbc::Connection& connection, const std::string& sql, 
     if (!large) continue;
     const std::string& name = fetched.schema->field(c)->name();
     const std::string what = std::format("select coalesce((select 'whole' from {1} where typeof(c{0}) = 'integer' and (c{0} > 9007199254740992 or c{0} < -9007199254740992) limit 1), 'real')", c, rows);
-    const std::string found = can_ask ? AskAbout(connection, sql, fetched.schema->num_fields(), what) : std::string();
+    std::string found = can_ask ? AskAbout(connection, sql, fetched.schema->num_fields(), what) : std::string();
+    if (found == "real" && !same_again) found.clear();
     if (found == "whole") {
       return Status::Invalid("Column '", name, "' has whole numbers beyond 2^53 next to real numbers, and SQLite's driver makes doubles of all of them, which do not hold ",
                              "such whole numbers exactly. CAST(... AS TEXT) in the SQL gives them whole");
@@ -3369,7 +3381,7 @@ class Server {
       const std::string root = PlaceOf(allowed);
       if (!allowed.ends_with('/')) {  // this source and no other, but it can be written in more than one way
         // with nothing in it but what stays in that source, as "access_mode=read_only" does
-        const bool stays = std::all_of(parameters.begin(), parameters.end(), [](const auto& parameter) { return StaysInSource(parameter.first); });
+        const bool stays = std::all_of(parameters.begin(), parameters.end(), [&](const auto& parameter) { return StaysInSource(parameter.first) || SignsIn(scheme, parameter.first); });
         if (place == root && stays && ParametersOf(allowed).empty()) return Status::OK();
         continue;
       }
@@ -3527,8 +3539,9 @@ class Server {
                              "Start it with one, as in https://example.org/{id}");
     }
     if (context && !quads) {
-      const std::vector<std::string> names = UniqueFieldNames(schema.fields());
+      const std::vector<std::string> names = UniqueFieldNames(schema.fields()), inside = FieldNamesInside(schema);
       ARROW_RETURN_NOT_OK(NoColumnIsAKeyword(TermsOfColumns(*context, names), names));
+      ARROW_RETURN_NOT_OK(NoColumnIsAKeyword(TermsOfColumns(*context, inside), inside, "field"));
     }
     return HasColumnsFor(schema, quads, subject);
   }
@@ -4585,7 +4598,13 @@ Result<Config> ParseArguments(int argc, char** argv) {
         std::error_code failed;
         std::string whole = std::filesystem::absolute(entry, failed).lexically_normal().string();
         if (failed) return Status::Invalid("--allow ", entry, " is a path that cannot be made whole from here");
-        if (entry.ends_with('/') && !whole.ends_with('/')) whole += '/';
+        // "." and ".." leave a "/" at the end, which would make a directory with all that is in it of a single place.
+        while (whole.size() > 1 && whole.ends_with('/')) whole.pop_back();
+        if (entry.ends_with('/')) {
+          if (whole != "/") whole += '/';
+        } else if (whole == "/") {
+          return Status::Invalid("--allow ", entry, " is the root of the file system from here. Write / if everything in it is meant");
+        }
         config.allow.push_back(std::move(whole));
       } else {
         config.allow.emplace_back(value);
