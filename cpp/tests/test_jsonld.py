@@ -636,6 +636,15 @@ def test_a_context_that_makes_a_keyword_of_a_column(server, tmp_path):
     by_language = {**context, "en": {"@type": "@id"}, "labels": {"@container": "@language"}}  # nor is "en" a property there
     labelled = pa.table({"labels": [{"id": "Nama", "en": "Name"}], "title": ["Notes"]}).replace_schema_metadata({"jsonld:context": json.dumps(by_language)})
     assert {(o, lang) for _, _, p, o, lang in triples(export(server, hold(server, tmp_path / "labels.arrow", labelled))) if p.endswith("/labels")} == {("Nama", "id"), ("Name", "en")}
+    # A set or a list is no map: what is in it is read as anywhere. Nor are the keys of a map by index words of the context, and
+    # what is under them is read.
+    linked = {"@vocab": "http://schema.org/", "homepage": {"@type": "@id"}, "authors": {"@container": "@set"}, "byRole": {"@container": "@index"}}
+    for column, cell in (("authors", [{"homepage": "not a link"}]), ("byRole", {"homepage": {"homepage": "not a link"}})):
+        people = pa.table({column: [cell]}).replace_schema_metadata({"jsonld:context": json.dumps(linked)})
+        said = server.refused("export_handle_jsonld", {"handleId": hold(server, tmp_path / f"{column}.arrow", people)})
+        assert "has 'not a link' in field 'homepage'" in said, said
+    indexed = pa.table({"byRole": [{"homepage": {"name": "Ada"}}]}).replace_schema_metadata({"jsonld:context": json.dumps(linked)})
+    assert any(o == "Ada" for _, _, _, o, _ in triples(export(server, hold(server, tmp_path / "indexed.arrow", indexed))))
     # A file can say the same of itself. Its export is refused, and says why.
     table = pa.table({"id": [1], "name": ["Ada"]}).replace_schema_metadata({"jsonld:context": json.dumps(context)})
     assert "The context calls column 'id' @id" in server.refused("export_handle_jsonld", {"handleId": hold(server, tmp_path / "own.arrow", table)})

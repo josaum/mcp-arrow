@@ -1699,7 +1699,8 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
   struct NestedTerm {
     bool iri = false;
     bool json = false;
-    bool keyed = false;  // a map by language, index, id or type: its keys are no words of the context
+    bool by_language = false;  // a map by language: its keys are language tags and its values are texts
+    bool keyed = false;        // a map by index, id or type: its keys are no words of the context, and its values are read
     std::optional<simdjson::dom::element> scoped;
   };
   struct NestedContext {
@@ -1730,7 +1731,20 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
             }
             simdjson::dom::element scoped;
             if (member.value.at_key("@context").get(scoped) == simdjson::SUCCESS) term.scoped = scoped;
-            term.keyed = member.value.at_key("@container").error() == simdjson::SUCCESS;
+            // "@set" and "@list" say how many values there are, and not that they have keys.
+            const auto says = [&](std::string_view kind) {
+              simdjson::dom::element container;
+              if (member.value.at_key("@container").get(container) != simdjson::SUCCESS) return false;
+              std::string_view one;
+              if (container.get_string().get(one) == simdjson::SUCCESS) return one == kind;
+              if (container.type() != element_type::ARRAY) return false;
+              for (const auto part : simdjson::dom::array(container)) {
+                if (part.get_string().get(one) == simdjson::SUCCESS && one == kind) return true;
+              }
+              return false;
+            };
+            term.by_language = says("@language");
+            term.keyed = says("@index") || says("@id") || says("@type");
           }
           active.terms.insert_or_assign(std::string(member.key), term);
         }
@@ -1777,12 +1791,13 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
           ARROW_RETURN_NOT_OK(self(self, member.value, active, false, member.key));
           continue;
         }
-        if (term->json || term->keyed) continue;
-        if (term->scoped) {
-          ARROW_RETURN_NOT_OK(self(self, member.value, scoped_context(active, *term), term->iri, member.key));
-        } else {
-          ARROW_RETURN_NOT_OK(self(self, member.value, active, term->iri, member.key));
+        if (term->json || term->by_language) continue;
+        const NestedContext& inside = term->scoped ? scoped_context(active, *term) : active;
+        if (term->keyed && member.value.type() == element_type::OBJECT) {  // what is under the keys, and not the keys
+          for (const auto entry : simdjson::dom::object(member.value)) ARROW_RETURN_NOT_OK(self(self, entry.value, inside, term->iri, member.key));
+          continue;
         }
+        ARROW_RETURN_NOT_OK(self(self, member.value, inside, term->iri, member.key));
       }
     }
     return arrow::Status::OK();
@@ -1909,15 +1924,16 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
             if (!detail::HasRoom(value, remaining.max_bytes, 0)) return detail::NoRoom(cells.max_bytes);
             const std::string json = value.Finish();
             const auto* term = find_term(nested_context, keys[static_cast<size_t>(c)]);
-            if (term == nullptr || (!term->json && !term->keyed)) {
+            if (term == nullptr || (!term->json && !term->by_language)) {
               simdjson::dom::parser value_parser;
               simdjson::dom::element document;
               const simdjson::padded_string padded(json);
               ARROW_RETURN_NOT_OK(detail::ParseJson(value_parser, padded, "The JSON value", &document));
-              if (term != nullptr && term->scoped) {
-                ARROW_RETURN_NOT_OK(validate_nested(validate_nested, document, scoped_context(nested_context, *term), false, {}));
+              const NestedContext& inside = term != nullptr && term->scoped ? scoped_context(nested_context, *term) : nested_context;
+              if (term != nullptr && term->keyed && document.type() == simdjson::dom::element_type::OBJECT) {
+                for (const auto entry : simdjson::dom::object(document)) ARROW_RETURN_NOT_OK(validate_nested(validate_nested, entry.value, inside, false, {}));
               } else {
-                ARROW_RETURN_NOT_OK(validate_nested(validate_nested, document, nested_context, false, {}));
+                ARROW_RETURN_NOT_OK(validate_nested(validate_nested, document, inside, false, {}));
               }
             }
             w.WriteRaw(json);
