@@ -12,22 +12,25 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
+# Actions are named by the commit that was run and read, with its tag beside it: a tag can be moved to other code.
 jobs:
   typescript:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with: { persist-credentials: false }
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with: { node-version: 22 }
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with: { python-version: "3.13" }
       - run: npm ci
-      - run: pip install "./python[dev]" uvicorn
+      - run: pip install "./python[dev]" uvicorn pytest-cov==7.1.0
       - run: npx vitest run
         env: { PYTHON: python }
-      - run: python -m pytest python/tests
+      # The Python package's tests ran 82% of its lines when this was written. Servers that they start as processes of
+      # their own are not counted.
+      - run: python -m pytest python/tests --cov=mcp_arrow --cov-fail-under=75
       - run: npm run build
 
   cpp-server:
@@ -43,18 +46,21 @@ jobs:
           - { name: cpp-server-coverage, options: "-DARROW_MCP_COVERAGE=ON -DARROW_MCP_WERROR=ON", coverage: true }
           # Another compiler finds other mistakes. It builds and runs the unit tests; the server tests are the same program.
           - { name: cpp-server-clang, options: "-DCMAKE_CXX_COMPILER=clang++-18 -DARROW_MCP_WERROR=ON", build_only: true }
+          # Races between the threads of this program's own code, in the unit tests. Arrow and gRPC are not built for it.
+          - { name: cpp-server-threads, options: "-DARROW_MCP_THREAD_SANITIZE=ON -DARROW_MCP_WERROR=ON", build_only: true }
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       ADBC_DRIVER_PATH: ${{ github.workspace }}/adbc-drivers
       ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
+      TSAN_OPTIONS: halt_on_error=1
       UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with: { persist-credentials: false }
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with: { node-version: 22 }
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with: { python-version: "3.13" }
       - name: Arrow 27 and ADBC 25 from the Apache APT repository
         run: |
@@ -65,9 +71,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build libssl-dev libsimdjson-dev libadbc-driver-manager-dev libarrow-dev libarrow-compute-dev \
             libarrow-dataset-dev libarrow-flight-dev libparquet-dev libarrow-s3-dev libarrow-azure-dev
+      # ThreadSanitizer of GCC 13 cannot lay out its memory with the 32 random bits that this kernel uses for addresses.
+      - run: sudo sysctl vm.mmap_rnd_bits=28
+        if: ${{ contains(matrix.options, 'THREAD_SANITIZE') }}
       - run: cmake -S cpp -B cpp/build -G Ninja ${{ matrix.options }}
       - run: cmake --build cpp/build
       - run: ctest --test-dir cpp/build --output-on-failure
+        if: ${{ !contains(matrix.options, 'THREAD_SANITIZE') }}
+      # Arrow's own allocator is not seen by ThreadSanitizer, which then takes memory that was freed and given out again
+      # for a race (5 of 6 runs here). With malloc it sees both, and 36 runs in a row had no report.
+      - run: ctest --test-dir cpp/build --output-on-failure
+        if: ${{ contains(matrix.options, 'THREAD_SANITIZE') }}
+        env:
+          ARROW_DEFAULT_MEMORY_POOL: system
       - name: ADBC drivers
         if: ${{ !matrix.build_only }}
         run: |
@@ -90,8 +106,9 @@ jobs:
         if: ${{ !matrix.build_only }}
       # The tests start the server as a process, and bring up PostgreSQL and the S3 and Azure emulators themselves.
       # Elsewhere they skip what is not installed. Here everything is, so a skip is a failure. A test that hangs ends the run
-      # after five minutes, and the log says which one it was.
-      - run: python -m pytest cpp/tests -o faulthandler_timeout=300 -o faulthandler_exit_on_timeout=true
+      # after five minutes, and the log says which one it was. Four files are run at a time, each by a process of its own
+      # with its own servers: that takes a third of the time.
+      - run: python -m pytest cpp/tests -n 4 --dist loadfile -o faulthandler_timeout=300 -o faulthandler_exit_on_timeout=true
         if: ${{ !matrix.build_only }}
         env:
           ARROW_MCP_TESTS_NO_SKIPS: "1"
@@ -113,7 +130,7 @@ jobs:
           mkdir coverage
           gcovr --root cpp --object-directory cpp/build --filter cpp/src/ --filter cpp/include/ --merge-mode-functions=merge-use-line-min \
             --fail-under-line 95 --txt --html-details coverage/index.html | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ matrix.coverage && !cancelled() }}
         with:
           name: coverage
@@ -127,7 +144,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with: { persist-credentials: false }
       - run: pipx run cibuildwheel==4.4.0 python --output-dir wheels
         env:
@@ -142,7 +159,7 @@ jobs:
           CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: copy {wheel} {dest_dir}
           CIBW_TEST_EXTRAS: dev
           CIBW_TEST_COMMAND: python -m pytest {package}/tests -k "not typescript and not both_languages"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wheels-${{ matrix.os }}
           path: wheels/*.whl

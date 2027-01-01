@@ -9,4 +9,5 @@ mcp==2.4.1
 moto[server]==5.2.7
 pyld==3.3.0
 pymysql==1.2.4
+pytest-xdist==3.9.0
 pytest==9.2.0
