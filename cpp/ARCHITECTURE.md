@@ -57,7 +57,7 @@ Almost everything is in one translation unit, `src/arrow_mcp_server.cpp`, divide
 |---|---|---|
 | stdio loop | `arrow_mcp_server.cpp`, "stdio" | Reads newline-delimited JSON-RPC, answers handshakes and pings itself, hands tool calls to workers, hears cancellations and signals. |
 | Running calls | `RunningCalls` | Eight worker threads. A cancelled call that a driver will not let go of gets a replacement thread, so others do not wait for it. |
-| Tools | "MCP" section, `class Server` | Argument checking, the source allow-list, the four tools, the text and JSON-LD of an answer. |
+| Tools | "MCP" section, `class Server` | Argument checking, the source allow-list, the five tools, the text and JSON-LD of an answer. |
 | Databases | `include/adbc_session.hpp`, "ADBC" section | Opens connections by driver name or profile, runs a statement, imports the result stream, cancels. |
 | Loading | `include/adbc_ingest.hpp` | Plans how a table's types fit the destination, rewrites what Arrow or a driver cannot carry, binds the stream, commits or rolls back. |
 | Files | "object storage" section | Finds files with Arrow's dataset layer, reads Parquet and IPC batch by batch with Arrow's readers, unifies differing schemas. |
@@ -79,6 +79,8 @@ Almost everything is in one translation unit, `src/arrow_mcp_server.cpp`, divide
 6. **Hold.** The table becomes a handle, and a transport is chosen from what the client accepts and how large the result is. If that is shared memory, the table is copied into a sealed memfd first and the handle points into it. A result small enough to travel in the message names Flight instead, because a memfd costs a file descriptor per handle.
 7. **Answer.** The model gets the summary text; `structuredContent` carries the same as JSON-LD; the extension's envelope in `_meta` tells the client how to fetch.
 8. **Fetch.** The client claims the memfd or calls Flight `DoGet` with the handle id. Neither path goes through the stdio loop.
+
+`query_handles` joins what is behind several handles. It writes each table into a DuckDB in memory with the same code as a load (`IngestStream`), and runs the statement there as any other query. Every opening of a database in memory makes another one, so the call opens it once and passes it on (`Target::opened`). To copy the tables costs memory and a few tenths of a second per hundred megabytes. DuckDB can read Arrow in place, but not through ADBC, which is how this server reaches every database.
 
 `ingest_arrow_handle` runs the other way: it resolves a handle (its own, or another server's, which it claims or fetches and validates in full), plans the types, and binds the stream. With one connection, the default, that is one transaction where the database has one; with `parallelConnections` it is several writers and no single transaction.
 
@@ -117,7 +119,7 @@ When something does not fit, the oldest handles that nobody is fetching are drop
 
 **What is set aside** for the process itself is 256 MiB: 118 MB for the program and three drivers, 64 MB each for SQLite and for the first DuckDB, and what is left for batches on their way.
 
-`cpp/tests/memory_profile.py` measures twenty-five ways to use the server. With a budget of 530 MB (798 MB with what is set aside), before and after this design, on a 4-core Linux machine:
+`cpp/tests/memory_profile.py` measures twenty-six ways to use the server. With a budget of 530 MB (798 MB with what is set aside), before and after this design, on a 4-core Linux machine:
 
 | Situation | Before | Now |
 |---|---|---|

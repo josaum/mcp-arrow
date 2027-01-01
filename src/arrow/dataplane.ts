@@ -182,6 +182,14 @@ export type DataResult = {
   table(): Promise<Table | null>;
 };
 
+/** Every text in the arguments of a tool: a tool can take handles in a list, or by name in an object. */
+function* texts(value: unknown): Generator<string> {
+  if (typeof value === 'string') yield value;
+  else if (Array.isArray(value) || (value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype)) {
+    for (const each of Object.values(value)) yield* texts(each);
+  }
+}
+
 export class DataClient {
   readonly id = EXT;
   readonly offer: Offer;
@@ -205,7 +213,7 @@ export class DataClient {
 
   /**
    * Calls a tool, telling the server what this client can fetch. A handle in the arguments that came from another
-   * server is passed along with its descriptor, so the two servers move the data between themselves.
+   * server, at any depth, is passed along with its descriptor, so the two servers move the data between themselves.
    * `key` is where the result keeps its rows when the server sends them inline.
    */
   async callTool(
@@ -213,9 +221,9 @@ export class DataClient {
     { key = 'rows', input }: { key?: string; input?: { key: string; table: Table } } = {}, options?: Parameters<Client['callTool']>[1],
   ): Promise<DataResult> {
     const foreign: Record<string, Envelope> = {};
-    for (const value of Object.values(params.arguments ?? {})) {
-      const seen = typeof value === 'string' ? this.known.get(value) : undefined;
-      if (seen && seen.client.deref() !== client) foreign[value as string] = seen.envelope;
+    for (const value of texts(params.arguments ?? {})) {
+      const seen = this.known.get(value);
+      if (seen && seen.client.deref() !== client) foreign[value] = seen.envelope;
     }
     const _meta = { ...params._meta, [EXT]: this.offer, ...(Object.keys(foreign).length && { [INPUTS_META]: foreign }) };
     const answer = await callToolWithColumns(client, { ...params, _meta }, { key, input }, options);
