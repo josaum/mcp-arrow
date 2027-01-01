@@ -85,6 +85,43 @@ inline std::shared_ptr<arrow::ArrayData> WithUnionBuffers(const arrow::ArrayData
   return copy;
 }
 
+/// Whether texts or bytes are stored as views somewhere in the rows of a type. To concatenate such a column copies the
+/// views, and leaves what they point at where it is. The values of a dictionary are not rows.
+inline bool HasViews(const arrow::DataType& type) {
+  if (arrow::is_binary_view_like(type.id())) return true;
+  if (type.id() == arrow::Type::DICTIONARY) return false;
+  if (type.id() == arrow::Type::EXTENSION) return HasViews(*static_cast<const arrow::ExtensionType&>(type).storage_type());
+  return std::ranges::any_of(type.fields(), [](const auto& field) { return HasViews(*field->type()); });
+}
+
+/// The same values with the buffers of their rows in memory of their own, and with the dictionaries that they had: a copy
+/// of all that an array points at would have a dictionary once for each batch that shares it. With `pieces_only`, a buffer
+/// that is no piece of a larger one stays where it is, as it keeps nothing else alive. No type needs a builder for this.
+inline arrow::Result<std::shared_ptr<arrow::ArrayData>> OwnBuffers(const arrow::ArrayData& data, arrow::MemoryPool* pool, bool pieces_only = false) {
+  auto own = data.Copy();
+  for (auto& buffer : own->buffers) {
+    if (buffer == nullptr || (pieces_only && buffer->parent() == nullptr)) continue;
+    ARROW_ASSIGN_OR_RAISE(buffer, buffer->CopySlice(0, buffer->size(), pool));
+  }
+  for (auto& child : own->child_data) {
+    ARROW_ASSIGN_OR_RAISE(child, OwnBuffers(*child, pool, pieces_only));
+  }
+  return own;
+}
+
+/// A copy of `rows` in which views have what they point at, and no more than that. Arrow builds it where it has a builder
+/// for the type. Where it has none, as for a type of an extension, all buffers of the rows are copied whole.
+inline arrow::Result<std::shared_ptr<arrow::Array>> WithOwnViews(const std::shared_ptr<arrow::Array>& rows, arrow::MemoryPool* pool) {
+  std::unique_ptr<arrow::ArrayBuilder> builder;
+  std::shared_ptr<arrow::Array> built;
+  if (arrow::MakeBuilder(pool, rows->type(), &builder).ok() && builder->AppendArraySlice(arrow::ArraySpan(*rows->data()), 0, rows->length()).ok() && builder->Finish(&built).ok() &&
+      built->type()->Equals(*rows->type())) {
+    return built;
+  }
+  ARROW_ASSIGN_OR_RAISE(auto own, OwnBuffers(*rows->data(), pool));
+  return arrow::MakeArray(std::move(own));
+}
+
 /// The bytes that the rows of `batch` refer to, which are fewer than its buffers have when it is a slice.
 ///
 /// A union without rows has no buffers when it was read from a file, as in a column of lists that are all empty.
@@ -504,7 +541,13 @@ class Collector {
     arrow::ArrayVector columns;
     columns.reserve(static_cast<size_t>(batch.num_columns()));
     for (const auto& column : batch.columns()) {
-      ARROW_ASSIGN_OR_RAISE(auto copy, arrow::Concatenate({column}, pool_));
+      std::shared_ptr<arrow::Array> copy;
+      if (HasViews(*column->type())) {
+        // To concatenate them would copy the views alone, and the rows would keep all of the batch that they are from.
+        ARROW_ASSIGN_OR_RAISE(copy, WithOwnViews(column, pool_));
+      } else {
+        ARROW_ASSIGN_OR_RAISE(copy, arrow::Concatenate({column}, pool_));
+      }
       if (origin_ == Origin::kDriver) {
         ARROW_ASSIGN_OR_RAISE(auto data, WithOwnDictionaries(*copy->data()));
         copy = arrow::MakeArray(std::move(data));

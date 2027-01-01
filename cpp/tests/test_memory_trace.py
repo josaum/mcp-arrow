@@ -56,8 +56,8 @@ def test_the_server_says_where_its_memory_is(start, tmp_path):
     assert last(trace)["shared"] == shared["byteSize"] and last(trace)["shmem"] > 0 and last(trace)["pool"] >= before + shared["byteSize"]
 
     assert server.result(RELEASE, {"handleIds": [scanned["handleId"], asked["handleId"], shared["handleId"]], "reason": "consumed"})["released"] == 3
-    until(lambda: last(trace)["handles"] == 0)
-    assert last(trace)["pool"] == last(trace)["heap"] == last(trace)["shared"] == 0
+    until(lambda: last(trace)["handles"] == 0 and last(trace)["pool"] == 0)  # what they kept is freed after they are gone from the table
+    assert last(trace)["heap"] == last(trace)["shared"] == 0
 
     # Asked to, it gives back what the allocators keep, and says that it has.
     for done, what in enumerate(("arrow", "arrow-used", "malloc", "all"), 1):
@@ -176,6 +176,27 @@ def test_a_dictionary_of_a_stream_is_there_once(start, tmp_path):
         assert made["rowCount"] == 1000 and made["truncated"] is False and last(trace)["pool"] < 4_000_000, (columns, made["rowCount"], last(trace)["pool"])
         server.result(RELEASE, {"handleIds": [made["handleId"]], "reason": "consumed"})
         until(lambda: last(trace)["handles"] == 0 and last(trace)["pool"] == 0)
+
+
+def test_the_first_rows_of_a_batch_with_views(start, tmp_path):
+    """A result that is cut in a batch keeps a copy of its first rows. Of views that was the views alone, and what they point at kept all of the batch: 21 MB for ten rows."""
+    trace = tmp_path / "memory.trace"
+    rows = 20_000
+    table = pa.table({"i": pa.array(range(rows), pa.int64()), "v": pa.array([f"a text that is too long to be in its view: {n:06}" for n in range(rows)], pa.string_view()),
+                      "nested": pa.array([[f"and one in a list, as long as the other: {n:06}"] for n in range(rows)], pa.list_(pa.string_view())), "pad": pa.array([b"x" * 1000] * rows, pa.binary())})
+    with pa.ipc.new_stream(tmp_path / "views.arrows", table.schema) as writer:
+        writer.write_table(table)
+    with pa.ipc.new_file(tmp_path / "views.arrow", table.schema) as writer:
+        writer.write_table(table)
+    server = start("--max-result-bytes", 4_000_000, env={"ARROW_MCP_MEMORY_TRACE": str(trace)})
+    for name in ("views.arrows", "views.arrow"):
+        for wanted, most in (({"maxRows": 10}, 200_000), ({}, 4_600_000)):  # ten rows, and as many as 4 MB hold
+            made = server.ok("scan_object_storage", {"uri": str(tmp_path / name), "previewRows": 0, **wanted})["structuredContent"]
+            until(lambda: last(trace)["handles"] == 1)
+            time.sleep(0.05)
+            assert made["truncated"] is True and made["rowCount"] == (10 if wanted else made["rowCount"]) and last(trace)["pool"] < most, (name, wanted, made["rowCount"], made["byteSize"], last(trace)["pool"])
+            server.result(RELEASE, {"handleIds": [made["handleId"]], "reason": "consumed"})
+            until(lambda: last(trace)["handles"] == 0 and last(trace)["pool"] == 0)
 
 
 def test_shared_memory_counts_until_it_is_unmapped(start, tmp_path):

@@ -437,6 +437,7 @@ def s3():
         return f"s3://AKIDEXAMPLE:sekret-key-value@lake/{key}?scheme=http&endpoint_override=127.0.0.1:{port}&region=us-east-1"
 
     uri.files = pyarrow.fs.S3FileSystem(access_key="AKIDEXAMPLE", secret_key="sekret-key-value", endpoint_override=f"127.0.0.1:{port}", scheme="http", region="us-east-1")
+    uri.client = client  # for what Arrow's filesystem has no word for, as the class of storage of an object
     try:
         yield uri
     finally:

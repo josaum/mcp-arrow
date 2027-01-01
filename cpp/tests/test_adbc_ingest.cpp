@@ -558,7 +558,11 @@ void TestFitting() {
     const auto type = mcp::adbc::detail::NumericType(*arrow::field("x", arrow::utf8(), true, arrow::key_value_metadata({{"ADBC:postgresql:typname", "numeric"}, {"POSTGRESQL:typmod", modifier}})), dialect);
     return type == nullptr ? std::string("text") : type->ToString();
   };
-  CHECK(numeric("655366", Dialect::kDuckDb) == "decimal128(10, 2)" && numeric("133122", Dialect::kDuckDb) == "decimal128(2, -2)");
+  CHECK(numeric("655366", Dialect::kDuckDb) == "decimal128(10, 2)" && numeric("133122", Dialect::kPostgres) == "decimal128(2, -2)");
+  // What only PostgreSQL has stays text elsewhere: a scale below zero, and one above the precision (196617 is (3, 5)).
+  CHECK(numeric("133122", Dialect::kDuckDb) == "text" && numeric("196617", Dialect::kDuckDb) == "text" && numeric("196617", Dialect::kPostgres) == "decimal128(3, 5)");
+  // A file can declare no digits at all (4 to 65539), which PostgreSQL cannot. That is a numeric without limits, and no decimal of no digits.
+  CHECK(numeric("4", Dialect::kDuckDb) == "text" && numeric("65539", Dialect::kDuckDb) == "text" && numeric("4", Dialect::kPostgres) == "decimal256(76, 38)");
   CHECK(numeric("-1", Dialect::kDuckDb) == "text" && numeric("-1", Dialect::kPostgres) == "decimal256(76, 38)" && numeric("655366", Dialect::kSqlite) == "text");
   CHECK(numeric("3276804", Dialect::kPostgres) == "decimal256(50, 0)" && numeric("3276804", Dialect::kDuckDb) == "text");
 }
