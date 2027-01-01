@@ -1367,7 +1367,8 @@ inline arrow::Status NoColumnIsAKeyword(const ColumnTerms& terms, const std::vec
   return arrow::Status::OK();
 }
 
-/// The words that a context reads as JSON as it is ({"@type": "@json"}). What is inside such a value is not read at all.
+/// The words under which a context says nothing about the words inside: those it reads as JSON as it is ({"@type":
+/// "@json"}), where nothing is read at all, and those that have a context of their own, which says what the words mean there.
 inline std::vector<std::string> JsonLiteralTerms(const VerifiedContext& context) {
   std::vector<std::string> terms;
   simdjson::dom::parser parser;
@@ -1380,9 +1381,9 @@ inline std::vector<std::string> JsonLiteralTerms(const VerifiedContext& context)
     for (const auto member : simdjson::dom::object(one)) {
       std::erase(terms, std::string_view(member.key));  // a later definition takes the place of an earlier one
       std::string_view type;
-      if (member.value.type() == simdjson::dom::element_type::OBJECT && member.value.at_key("@type").get_string().get(type) == simdjson::SUCCESS && type == "@json") {
-        terms.emplace_back(member.key);
-      }
+      if (member.value.type() != simdjson::dom::element_type::OBJECT) continue;
+      const bool as_it_is = member.value.at_key("@type").get_string().get(type) == simdjson::SUCCESS && type == "@json";
+      if (as_it_is || member.value.at_key("@context").error() == simdjson::SUCCESS) terms.emplace_back(member.key);
     }
   };
   if (document.type() == simdjson::dom::element_type::ARRAY) {

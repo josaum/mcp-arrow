@@ -1055,6 +1055,11 @@ def test_sqlite_whole_numbers_beside_real_ones(server, tmp_path):
     said = text_of(server.ok("query_database", {"uri": uri, "sql": "select 1e20 + abs(random()) * 0 as far"}))
     assert "Column far has numbers beyond 2^53 as doubles. If they were whole numbers, their last digits may be wrong." in said, said
     assert "beyond 2^53" not in text_of(server.ok("query_database", {"uri": uri, "sql": "select 1e20 as far"}))
+    # Nor does it show a whole number where none was fetched: the second answer is about other rows.
+    either = "select case when abs(random()) % 2 = 0 then 9007199254740993 else 1e20 end as far"
+    for _ in range(12):
+        said = text_of(server.ok("query_database", {"uri": uri, "sql": either}))
+        assert "If they were whole numbers, their last digits may be wrong." in said or '{"far":"9007199254740993"}' in said, said
 
 
 def test_two_columns_of_one_name_are_told_apart(server, tmp_path):

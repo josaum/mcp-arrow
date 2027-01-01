@@ -617,6 +617,10 @@ def test_a_context_that_makes_a_keyword_of_a_column(server, tmp_path):
     literal = {**context, "author": {"@type": "@json"}}
     as_json = export(server, hold(server, tmp_path / "literal.arrow", inside.replace_schema_metadata({"jsonld:context": json.dumps(literal)})))
     assert any('"id":1' in o for _, _, p, o, _ in triples(as_json) if p.endswith("/author")), triples(as_json)
+    # Nor inside a value that has a context of its own, where "id" is what that one says.
+    scoped = {**context, "author": {"@id": "http://schema.org/author", "@context": {"id": "http://schema.org/identifier"}}}
+    own = export(server, hold(server, tmp_path / "scoped.arrow", inside.replace_schema_metadata({"jsonld:context": json.dumps(scoped)})))
+    assert any(p == "http://schema.org/identifier" and o == "1" for _, _, p, o, _ in triples(own)), triples(own)
     # A file can say the same of itself. Its export is refused, and says why.
     table = pa.table({"id": [1], "name": ["Ada"]}).replace_schema_metadata({"jsonld:context": json.dumps(context)})
     assert "The context calls column 'id' @id" in server.refused("export_handle_jsonld", {"handleId": hold(server, tmp_path / "own.arrow", table)})

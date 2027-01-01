@@ -1592,7 +1592,7 @@ Status CheckRounding(mcp::adbc::Connection& connection, const std::string& sql, 
     const std::string& name = fetched.schema->field(c)->name();
     const std::string what = std::format("select coalesce((select 'whole' from {1} where typeof(c{0}) = 'integer' and (c{0} > 9007199254740992 or c{0} < -9007199254740992) limit 1), 'real')", c, rows);
     std::string found = can_ask ? AskAbout(connection, sql, fetched.schema->num_fields(), what) : std::string();
-    if (found == "real" && !same_again) found.clear();
+    if (!same_again) found.clear();  // whichever it says: it is about other numbers than those that were fetched
     if (found == "whole") {
       return Status::Invalid("Column '", name, "' has whole numbers beyond 2^53 next to real numbers, and SQLite's driver makes doubles of all of them, which do not hold ",
                              "such whole numbers exactly. CAST(... AS TEXT) in the SQL gives them whole");
