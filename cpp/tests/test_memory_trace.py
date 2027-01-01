@@ -158,14 +158,18 @@ def test_a_dictionary_of_a_stream_is_there_once(start, tmp_path):
     trace = tmp_path / "memory.trace"
     server = start("--max-result-bytes", 20 << 20, env={"ARROW_MCP_MEMORY_TRACE": str(trace)})  # room for twenty of them, and not for a hundred
     words = pa.array([f"{n:05} " + "x" * 200 for n in range(5000)], pa.string_view())  # 1 MB
-    schema = pa.schema({"a": pa.int64(), "word": pa.dictionary(pa.int32(), pa.string_view()),
-                        "both": pa.struct({"view": pa.string_view(), "word": pa.dictionary(pa.int32(), pa.string_view())})})
+    word = pa.dictionary(pa.int32(), pa.string_view())
+    both = pa.struct({"view": pa.string_view(), "word": word})
+    schema = pa.schema({"a": pa.int64(), "word": word, "both": both, "listed": pa.list_(both), "plain": pa.struct({"a": pa.int64(), "word": word})})
     with pa.ipc.new_stream(tmp_path / "shared.arrows", schema) as writer:
         for batch in range(100):
             coded = pa.DictionaryArray.from_arrays(pa.array([batch] * 10, pa.int32()), words)
             views = pa.array([f"a text that is too long to be in its view: {batch}"] * 10, pa.string_view())
-            writer.write_batch(pa.record_batch({"a": pa.array([batch] * 10, pa.int64()), "word": coded, "both": pa.StructArray.from_arrays([views, coded], ["view", "word"])}, schema))
-    for columns in (["word"], ["both"]):
+            numbers = pa.array([batch] * 10, pa.int64())
+            pair = pa.StructArray.from_arrays([views, coded], ["view", "word"])
+            listed = pa.ListArray.from_arrays(pa.array(range(11), pa.int32()), pair, type=pa.list_(both))
+            writer.write_batch(pa.record_batch({"a": numbers, "word": coded, "both": pair, "listed": listed, "plain": pa.StructArray.from_arrays([numbers, coded], ["a", "word"])}, schema))
+    for columns in (["word"], ["both"], ["listed"], ["plain"], ["a", "listed"]):
         made = server.ok("scan_object_storage", {"uri": str(tmp_path / "shared.arrows"), "columns": columns, "previewRows": 0})["structuredContent"]
         until(lambda: last(trace)["handles"] == 1)
         time.sleep(0.05)

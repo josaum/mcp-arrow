@@ -2567,24 +2567,15 @@ bool HasViews(const arrow::DataType& type) {
   return std::ranges::any_of(type.fields(), [](const auto& field) { return HasViews(*field->type()); });
 }
 
-/// The same values in memory of their own, with the dictionaries that they had. A copy of every buffer would copy a
-/// dictionary once for each batch, which can be most of a stream. So a column without views is concatenated, which leaves
-/// its dictionary where it is, and a struct is copied part by part. Only what has views is copied buffer by buffer. That
-/// still takes a dictionary along where views and a dictionary are the items of one list or map.
-Result<std::shared_ptr<arrow::Array>> DetachedColumn(const std::shared_ptr<arrow::Array>& column, arrow::MemoryPool* pool) {
-  if (!HasViews(*column->type())) return arrow::Concatenate({column}, pool);
-  if (column->type_id() == arrow::Type::STRUCT && HasDictionary(*column->type())) {
-    const auto& rows = static_cast<const arrow::StructArray&>(*column);
-    arrow::ArrayVector parts;
-    for (int i = 0; i < rows.num_fields(); ++i) {
-      ARROW_ASSIGN_OR_RAISE(auto part, DetachedColumn(rows.field(i), pool));  // as long as the struct, and from where it begins
-      parts.push_back(std::move(part));
-    }
-    std::shared_ptr<arrow::Buffer> valid;
-    if (rows.null_bitmap_data() != nullptr) ARROW_ASSIGN_OR_RAISE(valid, arrow::internal::CopyBitmap(pool, rows.null_bitmap_data(), rows.offset(), rows.length()));
-    return std::make_shared<arrow::StructArray>(rows.type(), rows.length(), std::move(parts), std::move(valid), rows.null_count());
+/// The same values with every buffer of their rows in memory of its own, and with the dictionaries that they had. A
+/// copy of all that an array points at would have a dictionary once for each batch, which can be most of a stream.
+Result<std::shared_ptr<arrow::ArrayData>> OwnBuffers(const arrow::ArrayData& data, arrow::MemoryPool* pool) {
+  auto own = data.Copy();
+  for (auto& buffer : own->buffers) {
+    if (buffer != nullptr) ARROW_ASSIGN_OR_RAISE(buffer, buffer->CopySlice(0, buffer->size(), pool));
   }
-  return column->CopyTo(arrow::CPUDevice::memory_manager(pool));
+  for (auto& child : own->child_data) ARROW_ASSIGN_OR_RAISE(child, OwnBuffers(*child, pool));
+  return own;
 }
 
 /// The same rows in memory of their own. The batches of a stream are pieces of the message that they came in, and keep
@@ -2593,8 +2584,13 @@ Result<std::shared_ptr<arrow::RecordBatch>> Detached(const arrow::RecordBatch& b
   arrow::ArrayVector columns;
   columns.reserve(static_cast<size_t>(batch.num_columns()));
   for (const auto& column : batch.columns()) {
-    ARROW_ASSIGN_OR_RAISE(auto copy, DetachedColumn(column, pool));
-    columns.push_back(std::move(copy));
+    if (HasViews(*column->type())) {
+      ARROW_ASSIGN_OR_RAISE(auto own, OwnBuffers(*column->data(), pool));
+      columns.push_back(arrow::MakeArray(std::move(own)));
+    } else {
+      ARROW_ASSIGN_OR_RAISE(auto copy, arrow::Concatenate({column}, pool));  // which leaves a dictionary where it is
+      columns.push_back(std::move(copy));
+    }
   }
   return arrow::RecordBatch::Make(batch.schema(), batch.num_rows(), std::move(columns));
 }
