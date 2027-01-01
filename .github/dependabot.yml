@@ -20,7 +20,7 @@ updates:
           - "patch"
 
   # Python package (python/)
-  - package-ecosystem: "uv" # Change to "uv" if you use uv.lock
+  - package-ecosystem: "pip"
     directory: "/python"
     schedule:
       interval: "weekly"
