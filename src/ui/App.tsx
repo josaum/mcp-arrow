@@ -1,14 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { exportSession, importSession, Session, type Era, type Question, type Target, type WireRecord } from '../session';
 import { Inspector } from './Inspector';
+import { Architecture, Ecosystem, Hero, NavBar, Quickstart, type Theme } from './Landing';
 import { Sequence } from './Sequence';
 import { SizeLab } from './SizeLab';
 import { fmt } from './format';
 
 const HOSTED = import.meta.env.VITE_HOSTED === '1';
+const REPO = 'https://github.com/josaum/mcp-arrow';
+
+const PRESETS: { label: string; id: string; args: string }[] = [
+  { label: 'Query 60 orders (Table)', id: 'columns:query', args: '{"rows":60}' },
+  { label: 'Query 500 orders', id: 'columns:query', args: '{"rows":500}' },
+  { label: 'Summarize (Columns in)', id: 'columns:summarize', args: '{"rows":200}' },
+  { label: 'Progress (4 shards)', id: 'tool:rebuild_index', args: '{"steps":4}' },
+  { label: 'Elicitation (Refund)', id: 'tool:refund_order', args: '{"order_id":40007}' },
+];
 
 export function App() {
   const [, redraw] = useState(0);
+  const [theme, setTheme] = useState<Theme>('system');
   const [era, setEra] = useState<Era>('modern');
   const [target, setTarget] = useState<Target>({ kind: 'demo', lz4: false });
   const [url, setUrl] = useState('http://localhost:3001/mcp');
@@ -22,6 +33,13 @@ export function App() {
   const [notice, setNotice] = useState('');
   const [note, setNote] = useState('');
   const file = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (theme === 'system') delete document.documentElement.dataset.theme;
+    else document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  const cycleTheme = () => setTheme((t) => (t === 'system' ? 'light' : t === 'light' ? 'dark' : 'system'));
 
   useEffect(() => {
     const s = new Session(target, era, () => redraw((n) => n + 1));
@@ -45,12 +63,15 @@ export function App() {
   const current = session?.actions.find((a) => a.id === action);
   const ready = session?.status === 'ready';
 
-  const send = useCallback(async () => {
+  const runAction = useCallback(async (actionId: string, argsText: string) => {
     if (!session) return;
+    setAction(actionId); setArgs(argsText);
     setBusy(true); setNotice(''); setNote(''); setImported(undefined); setPicked(undefined);
-    try { setNote(await session.run(action, args) || ''); } catch (e) { setNotice((e as Error).message); }
+    try { setNote(await session.run(actionId, argsText) || ''); } catch (e) { setNotice((e as Error).message); }
     setBusy(false);
-  }, [session, action, args]);
+  }, [session]);
+
+  const send = useCallback(() => runAction(action, args), [runAction, action, args]);
 
   const connectHttp = () => {
     try {
@@ -74,61 +95,92 @@ export function App() {
 
   return (
     <>
-      <header className="band">
-        <div>
-          <h1>MCP over Arrow IPC</h1>
-          <p>A real MCP client and server in this page, sending every message as Arrow bytes. Pick a message to take it apart.</p>
-        </div>
-        <p className={`status ${session?.status}`} role="status">
-          {ready ? `Connected to ${session.serverName}, protocol ${session.protocol}` : session?.status === 'failed' ? 'Not connected' : session?.status === 'closed' ? 'Connection closed' : 'Connecting…'}
-        </p>
-      </header>
+      <NavBar theme={theme} onCycleTheme={cycleTheme} />
+      <Hero />
+      <Architecture />
 
-      <form className="run band" onSubmit={(e) => { e.preventDefault(); void send(); }}>
-        <div className="where">
-          {!HOSTED && <label>Server
-            <select id="server" value={choice} onChange={(e) => { const v = e.target.value as 'demo' | 'http'; setChoice(v); if (v === 'demo') setTarget({ kind: 'demo', lz4: false }); }}>
-              <option value="demo">Built-in demo, over Arrow</option><option value="http">HTTP server</option>
-            </select></label>}
-          {choice === 'demo' ? <><label>Table compression
-            <select id="lz4" value={target.kind === 'demo' && target.lz4 ? 'lz4' : 'none'} onChange={(e) => setTarget({ kind: 'demo', lz4: e.target.value === 'lz4' })}>
-              <option value="none">None</option><option value="lz4">LZ4</option>
-            </select></label><label>Protocol
-            <select id="era" value={era} onChange={(e) => setEra(e.target.value as Era)}>
-              <option value="modern">2026-07-28, no handshake</option><option value="legacy">2025, with initialize</option>
-            </select></label></>
-            : <label>Address <span className="join"><input id="url" value={url} onChange={(e) => setUrl(e.target.value)} /><button type="button" onClick={connectHttp}>Connect</button></span></label>}
-        </div>
-        <label>Request
-          <select id="action" value={action} disabled={!ready} onChange={(e) => { setAction(e.target.value); setArgs(session!.actions.find((a) => a.id === e.target.value)!.args); }}>
-            {[...new Set(session?.actions.map((a) => a.group))].map((g) => <optgroup key={g} label={g}>{session!.actions.filter((a) => a.group === g).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</optgroup>)}
-          </select></label>
-        <label className="args">Arguments, as JSON <input id="args" value={args} spellCheck={false} autoCapitalize="off" autoCorrect="off" onChange={(e) => setArgs(e.target.value)} /></label>
-        <button className="go" disabled={!ready || busy}>{busy ? 'Waiting…' : 'Send'}</button>
-        <p className="hint">{current?.hint}</p>
-        {note && <p className="reply" role="status">{note}</p>}
-        {(notice || session?.status === 'failed') && <p className="notice" role="alert">{notice || `Could not connect. ${session!.error}`}</p>}
-      </form>
-
-      {session?.question && <Ask key={session.question.message} q={session.question} />}
-
-      <main className="band">
-        <div>
-          <Sequence records={records} selected={record?.n} onSelect={setPicked} />
-          <div className="tools">
-            <span>{fmt(records.length)} messages, {fmt(records.reduce((n, r) => n + r.bytes.length, 0))} bytes</span>
-            <button onClick={copy} disabled={!records.length}>Copy session</button>
-            {!HOSTED && <button onClick={() => save('session.json', [exportSession(records)], 'application/json')} disabled={!records.length}>Save JSON</button>}
-            {!HOSTED && <button onClick={() => save('session.arrows', records.map((r) => r.bytes as BlobPart), 'application/vnd.apache.arrow.stream')} disabled={!records.length}>Save Arrow</button>}
-            <button onClick={() => file.current?.click()}>Open session</button>
-            <button onClick={() => { setImported(undefined); session?.clear(); }} disabled={!records.length}>Clear</button>
-            <input ref={file} id="session-file" type="file" accept=".json" hidden onChange={(e) => { void load(e.target.files?.[0]); e.target.value = ''; }} />
+      <div id="demo" className="demo-shell">
+        <header className="band demo-head">
+          <div>
+            <p className="demo-kicker">Interactive Live Demo · Running in your browser</p>
+            <h2>Arrow IPC Wire Inspector</h2>
+            <p>A real MCP client and server run inside this page over <code>MessagePort</code>, sending every message as Arrow bytes. Pick a message to dissect its framing, FlatBuffers metadata, buffers, table, and JSON.</p>
           </div>
-        </div>
-        {record ? <Inspector key={`${record.n}-${record.at}-${record.bytes.length}`} record={record} /> : <section className="inspector"><h2>No message selected</h2></section>}
-      </main>
+          <p className={`status ${session?.status}`} role="status">
+            {ready ? `Connected to ${session.serverName}, protocol ${session.protocol}` : session?.status === 'failed' ? 'Not connected' : session?.status === 'closed' ? 'Connection closed' : 'Connecting…'}
+          </p>
+        </header>
+
+        {choice === 'demo' && (
+          <div className="presets band" role="group" aria-label="Quick demo presets">
+            <span className="presets-label">Try one click:</span>
+            {PRESETS.map((p) => (
+              <button key={p.label} type="button" className="preset-chip" disabled={!ready || busy} onClick={() => void runAction(p.id, p.args)}>
+                {p.label}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <form className="run band" onSubmit={(e) => { e.preventDefault(); void send(); }}>
+          <div className="where">
+            {!HOSTED && <label>Server
+              <select id="server" value={choice} onChange={(e) => { const v = e.target.value as 'demo' | 'http'; setChoice(v); if (v === 'demo') setTarget({ kind: 'demo', lz4: false }); }}>
+                <option value="demo">Built-in demo, over Arrow</option><option value="http">HTTP server</option>
+              </select></label>}
+            {choice === 'demo' ? <><label>Table compression
+              <select id="lz4" value={target.kind === 'demo' && target.lz4 ? 'lz4' : 'none'} onChange={(e) => setTarget({ kind: 'demo', lz4: e.target.value === 'lz4' })}>
+                <option value="none">None</option><option value="lz4">LZ4</option>
+              </select></label><label>Protocol
+              <select id="era" value={era} onChange={(e) => setEra(e.target.value as Era)}>
+                <option value="modern">2026-07-28, no handshake</option><option value="legacy">2025, with initialize</option>
+              </select></label></>
+              : <label>Address <span className="join"><input id="url" value={url} onChange={(e) => setUrl(e.target.value)} /><button type="button" onClick={connectHttp}>Connect</button></span></label>}
+          </div>
+          <label>Request
+            <select id="action" value={action} disabled={!ready} onChange={(e) => { setAction(e.target.value); setArgs(session!.actions.find((a) => a.id === e.target.value)!.args); }}>
+              {[...new Set(session?.actions.map((a) => a.group))].map((g) => <optgroup key={g} label={g}>{session!.actions.filter((a) => a.group === g).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</optgroup>)}
+            </select></label>
+          <label className="args">Arguments, as JSON <input id="args" value={args} spellCheck={false} autoCapitalize="off" autoCorrect="off" onChange={(e) => setArgs(e.target.value)} /></label>
+          <button className="go" disabled={!ready || busy}>{busy ? 'Waiting…' : 'Send'}</button>
+          <p className="hint">{current?.hint}</p>
+          {note && <p className="reply" role="status">{note}</p>}
+          {(notice || session?.status === 'failed') && <p className="notice" role="alert">{notice || `Could not connect. ${session!.error}`}</p>}
+        </form>
+
+        {session?.question && <Ask key={session.question.message} q={session.question} />}
+
+        <main className="band">
+          <div>
+            <Sequence records={records} selected={record?.n} onSelect={setPicked} />
+            <div className="tools">
+              <span>{fmt(records.length)} messages, {fmt(records.reduce((n, r) => n + r.bytes.length, 0))} bytes</span>
+              <button onClick={copy} disabled={!records.length}>Copy session</button>
+              {!HOSTED && <button onClick={() => save('session.json', [exportSession(records)], 'application/json')} disabled={!records.length}>Save JSON</button>}
+              {!HOSTED && <button onClick={() => save('session.arrows', records.map((r) => r.bytes as BlobPart), 'application/vnd.apache.arrow.stream')} disabled={!records.length}>Save Arrow</button>}
+              <button onClick={() => file.current?.click()}>Open session</button>
+              <button onClick={() => { setImported(undefined); session?.clear(); }} disabled={!records.length}>Clear</button>
+              <input ref={file} id="session-file" type="file" accept=".json" hidden onChange={(e) => { void load(e.target.files?.[0]); e.target.value = ''; }} />
+            </div>
+          </div>
+          {record ? <Inspector key={`${record.n}-${record.at}-${record.bytes.length}`} record={record} /> : <section className="inspector"><h2>No message selected</h2></section>}
+        </main>
+      </div>
+
       <SizeLab />
-      <footer className="band"><p>MCP specifies JSON-RPC text on the wire. Carrying it as Arrow is this project's experiment, so both ends must agree to it.</p></footer>
+      <Quickstart />
+      <Ecosystem />
+
+      <footer className="band site-footer">
+        <p>MCP specifies JSON-RPC text on the wire. Out-of-band handles keep standard JSON MCP; carrying MCP messages themselves as Arrow IPC is an experiment requiring both ends to agree.</p>
+        <div className="footer-links">
+          <a href={REPO} target="_blank" rel="noreferrer">Repository</a>
+          <a href={`${REPO}/blob/main/docs/data-plane.md`} target="_blank" rel="noreferrer">Data Plane Spec</a>
+          <a href={`${REPO}/blob/main/python/README.md`} target="_blank" rel="noreferrer">Python Docs</a>
+          <a href={`${REPO}/blob/main/cpp/README.md`} target="_blank" rel="noreferrer">C++23 Server</a>
+          <a href={`${REPO}/blob/main/cpp/ARCHITECTURE.md`} target="_blank" rel="noreferrer">Architecture</a>
+        </div>
+      </footer>
     </>
   );
 }

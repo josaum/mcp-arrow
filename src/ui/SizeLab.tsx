@@ -65,7 +65,7 @@ export function SizeLab() {
   }, []);
   const last = points.at(-1);
   return (
-    <section className="lab band">
+    <section id="benchmarks" className="lab band">
       <h2>{cross ? `Arrow pays off from about ${cross} rows` : 'Measuring sizes'}</h2>
       <p className="lede">The demo server's order table, encoded both ways in this browser. Below that point the schema costs more than it saves.
         {last && ` At 10,000 rows Arrow is ${(last.json / last.arrow).toFixed(1)}× smaller, but only ${(last.jsonGz / last.arrowGz).toFixed(1)}× smaller once both are gzipped.`}</p>

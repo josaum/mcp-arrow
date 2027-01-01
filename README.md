@@ -1,21 +1,52 @@
-# MCP over Arrow IPC
+# MCP over Apache Arrow
 
-MCP and Apache Arrow together, in TypeScript and in Python with a C++ core. Two ways to use it:
+[![Build and test](https://github.com/josaum/mcp-arrow/actions/workflows/build.yml/badge.svg)](https://github.com/josaum/mcp-arrow/actions/workflows/build.yml)
+[![Deploy to GitHub Pages](https://github.com/josaum/mcp-arrow/actions/workflows/pages.yml/badge.svg)](https://github.com/josaum/mcp-arrow/actions/workflows/pages.yml)
+[![Live Demo](https://img.shields.io/badge/demo-live%20on%20GitHub%20Pages-0b4f8a?logo=githubpages&logoColor=white)](https://josaum.github.io/mcp-arrow/)
+[![MCP](https://img.shields.io/badge/MCP-2026--07--28%20%7C%202025-10131a)](https://modelcontextprotocol.io/)
+[![Apache Arrow](https://img.shields.io/badge/Apache%20Arrow-27%20%7C%20JS%2021.2-c1121f?logo=apache&logoColor=white)](https://arrow.apache.org/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-Node%2022%2B%20%7C%20Browser-3178c6?logo=typescript&logoColor=white)](#use-the-transport)
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776ab?logo=python&logoColor=white)](python/README.md)
+[![C++23](https://img.shields.io/badge/C%2B%2B-23%20ADBC%20Server-00599c?logo=cplusplus&logoColor=white)](cpp/README.md)
 
-- **Out of band.** MCP stays ordinary JSON. Tools answer with a handle, and the rows wait in sealed shared memory or behind an Arrow Flight ticket. The model sees a summary, never the rows. See [docs/data-plane.md](docs/data-plane.md).
-- **In band.** Every MCP message is an Arrow IPC stream, over stdio, sockets, HTTP or Flight, and tools read and return tables directly.
+**Model Context Protocol (MCP) and Apache Arrow together — in TypeScript, Python (with a C++20 core), and a standalone C++23 ADBC/object-storage server.**
 
-Plus an app that shows you the bytes.
+**[Explore the Landing Page & Live Interactive Demo →](https://josaum.github.io/mcp-arrow/)** · **[Jump straight to the Wire Inspector →](https://josaum.github.io/mcp-arrow/#demo)**
 
-Uses MCP 2026-07-28 (and the 2025 handshake for older peers), the official TypeScript SDK 2.6, and Apache Arrow JS 21.2.
+Two ways to use it:
 
-MCP specifies JSON-RPC text on the wire. Carrying it as Arrow is an experiment, so both ends must use this transport.
+- **Out of band (Data Plane).** MCP stays ordinary JSON. Tools answer with a compact summary and a **handle**; the rows wait in sealed shared memory (`shm-memfd`, `shm-posix`) or behind an Arrow Flight ticket (`flight-uds`, `flight-grpc`). The model sees a summary, never the rows. See [docs/data-plane.md](docs/data-plane.md).
+- **In band (Arrow IPC Transport).** Every MCP message is an Arrow IPC stream, over stdio, sockets, browser `MessagePort`, HTTP, or Arrow Flight, and tools read and return columnar tables directly.
 
-## Run it
+Plus an interactive web app hosted on [GitHub Pages](https://josaum.github.io/mcp-arrow/) that runs a real MCP client and server in your browser, lets you dissect every Arrow IPC byte, and benchmarks Arrow vs JSON on your own device.
+
+Uses MCP **2026-07-28** (and the **2025** handshake for older peers), the official TypeScript SDK **2.6**, Apache Arrow JS **21.2**, and Apache Arrow C++ **27**.
+
+> **Note:** MCP specifies JSON-RPC text on the wire. Out-of-band handles keep standard JSON MCP; carrying MCP messages themselves as Arrow IPC is an experiment, so both ends must use this transport.
+
+## Components
+
+| Package | Stack | What it provides | Docs |
+|---|---|---|---|
+| `src/arrow/` | TypeScript · Node 22+ & Browser | Arrow IPC codec, LZ4/Zstd, `ArrowTransport`, HTTP negotiation, Flight client, Node `DataPlane`, and the interactive wire inspector | [Below](#use-the-transport) |
+| `python/` | Python 3.11+ · C++20 core (PyArrow 27) | `DataPlane`, `DataClient`, `FlightServer`, ASGI HTTP middleware, `columns_in`/`columns_out` for Arrow, Polars, pandas, and DuckDB | [python/README.md](python/README.md) |
+| `cpp/` | C++23 · Linux (`arrow_mcp_server`) | Single-binary MCP server putting ADBC SQL databases (PostgreSQL, DuckDB, SQLite, MySQL, MSSQL, Databricks, Flight SQL) and S3/Azure/local Parquet, IPC & CSV behind Arrow handles | [cpp/README.md](cpp/README.md), [cpp/ARCHITECTURE.md](cpp/ARCHITECTURE.md) |
+| `docs/` | Specification & JSON Schema | Wire format, security checks, lease lifecycle, and measurements for out-of-band handles | [docs/data-plane.md](docs/data-plane.md) |
+
+## Live demo
+
+Visit **[josaum.github.io/mcp-arrow](https://josaum.github.io/mcp-arrow/)** to try the working in-browser demo without installing anything:
+
+- Runs a live MCP **2026-07-28** (or **2025**) client and server in the page over `MessagePort` using real Apache Arrow IPC bytes
+- Toggle **LZ4 table compression**, trigger streaming **progress notifications**, and respond to live **elicitation forms**
+- Inspect every message's FlatBuffers metadata, null bitmaps, offsets, values, Arrow table, and equivalent JSON-RPC
+- Benchmark Arrow vs JSON vs LZ4 vs gzip from 1 to 10,000 rows directly on your device, or paste your own JSON rows to test the columnar planner
+
+## Run it locally
 
 ```bash
 npm install
-npm run dev            # the app
+npm run dev            # landing page + live wire inspector
 npm test               # codec, framing, inspector and full MCP sessions
 npm run build          # one self-contained file: dist/index.html
 ```
@@ -31,10 +62,6 @@ npm run example:http                                     # Arrow and JSON over H
 python python/examples/flight_server.py                  # Arrow Flight, see python/README.md
 PYTHON=python npm test                                   # also tests against the Python package
 ```
-
-The Python package is in [`python/`](python/README.md).
-
-[`cpp/`](cpp/README.md) has a server in C++ that puts databases and object storage behind the same handles: SQL through Arrow ADBC, Parquet, Arrow IPC and CSV from S3, Azure and disk, and writes into database tables. The model gets a summary with a few preview rows, and the rest of a large result stays in the server; a small one is in the answer whole. It opens only the sources it was started with (`--allow`); without any, only databases in memory. How it is put together, and why, is in [`cpp/ARCHITECTURE.md`](cpp/ARCHITECTURE.md).
 
 ## Handles: large tables without large messages
 
@@ -54,7 +81,27 @@ async with Client(server, extensions=[arrow]) as client:
     table = await found.table()                # mapped in place from sealed shared memory, or fetched over Flight
 ```
 
-With 50,000 embeddings (206 MB) on one Linux machine, the model sees 866 characters and the client maps the table in 0.6 ms. The wire format, the checks a reader makes, the limits and the measurements are in [docs/data-plane.md](docs/data-plane.md). `src/arrow/dataplane.ts` has the Node version.
+With 50,000 embeddings (206 MB) on one Linux machine, the model sees **866 characters** and the client maps the table in **0.6 ms**:
+
+| Transport | Tool call | Fetch | The model sees |
+|---|---|---|---|
+| `shm-memfd` | 63 ms | 0.6 ms | 866 characters |
+| `shm-posix` (copied) | 60 ms | 59 ms | 866 characters |
+| `flight-uds` | 1.4 ms | 102 ms | 866 characters |
+| `flight-grpc` | 1.4 ms | 101 ms | 866 characters |
+
+The wire format, the checks a reader makes, the limits, platform support, and full measurements are in [docs/data-plane.md](docs/data-plane.md). `src/arrow/dataplane.ts` has the Node version.
+
+### C++23 ADBC & Object Storage Server (`cpp/`)
+
+[`cpp/`](cpp/README.md) provides `arrow_mcp_server`, a standalone C++23 MCP server that puts databases and object storage behind the same handles:
+
+- **SQL via Arrow ADBC** — PostgreSQL, DuckDB, SQLite, MySQL, MSSQL, Databricks, and Flight SQL
+- **Object storage & local files** — Parquet, Arrow IPC, and CSV from `s3://`, `abfss://`, and local disk
+- **Handle ingestion & JSON-LD** — write handles back into database tables (`ingest_arrow_handle`) or export JSON-LD 1.1 (`export_handle_jsonld`)
+- **Explicit sandboxing & hard memory budget** — opens only sources listed with `--allow` (without any, only in-memory databases) and enforces `--max-held-bytes` / `--max-result-bytes`
+
+See [`cpp/README.md`](cpp/README.md) to build and configure it, and [`cpp/ARCHITECTURE.md`](cpp/ARCHITECTURE.md) for how it is designed and tested.
 
 ## Use the transport
 
@@ -75,7 +122,7 @@ serveStdio(createMyServer, {
 | Node streams and sockets | `streamChannel(in, out)` | `streamChannel(in, out)` |
 | Browser `MessagePort` | `portChannel(port)` | `portChannel(port)` |
 | Streamable HTTP | `arrowHandler(createMcpHandler(…))`, or `arrowNodeHandler(…)` for Node | `arrowHttpTransport(url)` |
-| Arrow Flight | Python only | `new FlightClient(url)`: `session()`, `doGet`, `doPut`, `doExchange`, `getFlightInfo`, `listFlights`, `doAction` |
+| Arrow Flight | Python only (`FlightServer`) | `new FlightClient(url)`: `session()`, `doGet`, `doPut`, `doExchange`, `getFlightInfo`, `listFlights`, `doAction` |
 
 HTTP uses content negotiation (`application/vnd.apache.arrow.stream`). JSON-only clients and servers keep working. The first request to a server goes out as JSON, and Arrow follows once the server has answered in it.
 
@@ -126,7 +173,7 @@ Columns are Int32, Float64, Bool, Dictionary (repetitive text) or Utf8View (othe
 
 - **In-band limit:** a message may be 64 MiB unless you raise `maxFrameBytes` / `max_frame_bytes`. Larger tables belong on the data plane.
 - **Size:** small messages are larger in Arrow, because each one carries its schema. With the sample orders table, Arrow becomes smaller at about 23 rows. Gzip removes most of the difference.
-- **Speed:** fetching 10,000 sample orders and adding up one column took about 23 ms as JSON, 40 ms as Arrow turned back into rows, and 1.7 ms as columns (Node 22, one machine; the app measures yours). So Arrow without the column helpers is slower than JSON. At 100 rows JSON was fastest.
+- **Speed:** fetching 10,000 sample orders and adding up one column took about 23 ms as JSON, 40 ms as Arrow turned back into rows, and 1.7 ms as columns (Node 22, one machine; the [live demo](https://josaum.github.io/mcp-arrow/#benchmarks) measures yours). So Arrow without the column helpers is slower than JSON. At 100 rows JSON was fastest.
 - **Compression:** `lz4` or `zstd`, for tables. Both are always readable. Sending `zstd` from Node needs `enableZstd()`; browsers can only send `lz4`.
 - **Limits:** messages from other programs are bounded in wire size, in decompressed size, and in the size of the rows they turn into.
 - **Upstream bugs worked around:** apache-arrow (JS) 21.2.0 writes the compressed length where the format requires the uncompressed length, and PyArrow rejects the result (`src/arrow/compression.ts`). Arrow C++ 27's list-view to list cast writes one offset too few, and PyArrow 27's `nbytes` ends the process at a union without rows that was read from a file or a stream (`python/src/mcp_arrow/codec.py`). `toNodeHandler` in the MCP SDK reads bodies as text, which destroys binary requests (`src/arrow/node.ts`).
