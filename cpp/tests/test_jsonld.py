@@ -633,7 +633,7 @@ def test_a_context_that_makes_a_keyword_of_a_column(server, tmp_path):
     own = export(server, hold(server, tmp_path / "scoped.arrow", inside.replace_schema_metadata({"jsonld:context": json.dumps(scoped)})))
     assert any(p == "http://schema.org/identifier" and o == "1" for _, _, p, o, _ in triples(own)), triples(own)
     # Nor the keys of a map by language, which are no words of the context: "id" is Indonesian.
-    by_language = {**context, "labels": {"@container": "@language"}}
+    by_language = {**context, "en": {"@type": "@id"}, "labels": {"@container": "@language"}}  # nor is "en" a property there
     labelled = pa.table({"labels": [{"id": "Nama", "en": "Name"}], "title": ["Notes"]}).replace_schema_metadata({"jsonld:context": json.dumps(by_language)})
     assert {(o, lang) for _, _, p, o, lang in triples(export(server, hold(server, tmp_path / "labels.arrow", labelled))) if p.endswith("/labels")} == {("Nama", "id"), ("Name", "en")}
     # A file can say the same of itself. Its export is refused, and says why.

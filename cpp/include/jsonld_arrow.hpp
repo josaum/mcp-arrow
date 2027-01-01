@@ -1699,6 +1699,7 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
   struct NestedTerm {
     bool iri = false;
     bool json = false;
+    bool keyed = false;  // a map by language, index, id or type: its keys are no words of the context
     std::optional<simdjson::dom::element> scoped;
   };
   struct NestedContext {
@@ -1729,6 +1730,7 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
             }
             simdjson::dom::element scoped;
             if (member.value.at_key("@context").get(scoped) == simdjson::SUCCESS) term.scoped = scoped;
+            term.keyed = member.value.at_key("@container").error() == simdjson::SUCCESS;
           }
           active.terms.insert_or_assign(std::string(member.key), term);
         }
@@ -1775,7 +1777,7 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
           ARROW_RETURN_NOT_OK(self(self, member.value, active, false, member.key));
           continue;
         }
-        if (term->json) continue;
+        if (term->json || term->keyed) continue;
         if (term->scoped) {
           ARROW_RETURN_NOT_OK(self(self, member.value, scoped_context(active, *term), term->iri, member.key));
         } else {
@@ -1907,7 +1909,7 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
             if (!detail::HasRoom(value, remaining.max_bytes, 0)) return detail::NoRoom(cells.max_bytes);
             const std::string json = value.Finish();
             const auto* term = find_term(nested_context, keys[static_cast<size_t>(c)]);
-            if (term == nullptr || !term->json) {
+            if (term == nullptr || (!term->json && !term->keyed)) {
               simdjson::dom::parser value_parser;
               simdjson::dom::element document;
               const simdjson::padded_string padded(json);
