@@ -174,8 +174,18 @@ CSV means commas, or tabs in `.tsv` files, and a first line with the names. The 
 --max-result-bytes N     Default 1 GiB for one result, counted as the memory it keeps. The batch that crosses it is cut,
                          partitions read side by side share it, and the answer says when it was cut.
 --max-held-bytes N       Default 4 GiB for all handles; the oldest go first. One result can have no more than this either.
+--memory-limit N         A budget in bytes for the process as a whole, from which the two options above are checked or
+                         worked out. Without it they stand alone.
 --input-timeout-seconds N  Default 60. A server that holds a handle and sends nothing for so long is given up.
 ```
+
+**One number for memory.** `--memory-limit` sets aside 256 MiB for the process itself: the program, the drivers it has loaded, gRPC. That figure is provisional. `--max-held-bytes` and `--max-result-bytes` share the rest:
+
+- With neither given, handles get four parts of the rest and one result one part. `--memory-limit 1073741824` makes them 644245095 and 161061273. Less than 80 MiB of rest is not divided, so the smallest such limit is 352321536.
+- With one given, the other gets what is left. That has to be 16 MiB or more. One result never has more than all handles, so what is left for handles has to be as much as the result given, and what is left for a result need not be more than the handles given.
+- With both given, the two and the 256 MiB have to fit into the limit. They may be as small as you like.
+
+Where that does not work out, the server does not start: it exits with 2 and says which numbers to change. Where it does, a line on stderr says what the two limits are. The option does nothing else so far. What is said under "Before you give it to a model" about the memory the process takes beyond the two limits holds with it as without.
 
 **Where Flight listens.** Every host that has the server registered starts one of its own, with the same options. If the port in `--flight-uri` is taken, the server listens on a free one and says so on stderr; clients read the address from the answers. With `--flight-advertise` the address is a promise to others, and a taken port is an error. So is a Unix socket that somebody answers; one that a killed server left is replaced. A server that listens on `0.0.0.0` or `[::]` sends its clients to `127.0.0.1`: those on other machines need `--flight-advertise`.
 
@@ -189,7 +199,7 @@ CSV means commas, or tabs in `.tsv` files, and a first line with the names. The 
 - SQL can open files too. Unless `--allow '*'` was given, DuckDB is started with `enable_external_access = false`. SQLite has no such setting, so it only gets statements that are known to stay in their file, and `ATTACH` and `VACUUM INTO` are not among them. A profile is opened as its author wrote it, and what a database server lets SQL do is up to that server.
 - A URI in a call can carry a password. It is taken out of every answer and of `prov:hadPrimarySource`, as are the values of parameters that are not known to be harmless, but it has been in the conversation. Use profiles.
 - Handles are bearer references with 80 random bits. Flight listens on loopback unless you say otherwise, without TLS. On a shared machine, `--flight-uri grpc+unix:///path` keeps other users out.
-- Everything read from files, from other servers and from Flight is validated in full before it is used, and reading is bounded by the memory options above. The process itself takes more than the two of them add up to: tables in shared memory and the results of databases are not in the pool that reading draws on, and Arrow's allocator keeps what was freed. With limits of 100 MB and 430 MB it was seen to take 0.6 to 1.1 GB with one client, and 1.7 GB with ten calls at once. Give it two to three times the sum.
+- Everything read from files, from other servers and from Flight is validated in full before it is used, and reading is bounded by the memory options above. The process itself takes more than the two of them add up to: tables in shared memory and the results of databases are not in the pool that reading draws on, and Arrow's allocator keeps what was freed. With limits of 100 MB and 430 MB it was seen to take 0.6 to 1.1 GB with one client, and 1.7 GB with ten calls at once. Give it two to three times the sum. `--memory-limit` does not change that yet: it sets the two options, and the process can take more than the number given to it.
 - A Flight message of another server that is not compressed is in memory before it can be counted, one at a time.
 
 ## Tested

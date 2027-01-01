@@ -186,6 +186,10 @@ struct Config {
   int64_t inline_threshold = 32 * 1024;
   int64_t max_result_bytes = int64_t{1} << 30;
   int64_t max_held_bytes = int64_t{4} << 30;
+  /// --memory-limit: what the operator gives the process as a whole, or 0 if it was not given. The two limits above
+  /// have to fit into it, and are worked out from it where they were not given themselves. See FitMemoryLimit.
+  int64_t memory_limit = 0;
+  bool held_derived = false, result_derived = false;
   /// The only sources tools may open. An entry ending in '/' allows everything under it, and one that is a scheme
   /// everything of its kind. With none, only databases in memory are open. See Server::CheckSource.
   std::vector<std::string> allow;
@@ -4551,6 +4555,11 @@ the rows are served from sealed shared memory and over Arrow Flight.
   --inline-threshold N     Results smaller than N bytes go to data-plane clients as plain rows. Default 32768.
   --max-result-bytes N     One result keeps at most about this much; the answer says when it was cut. Default 1 GiB.
   --max-held-bytes N       All handles together keep at most this much; the oldest go first. Default 4 GiB.
+  --memory-limit N         A budget in bytes for the process as a whole. 256 MiB of it are set aside for the process
+                           itself. --max-held-bytes and --max-result-bytes have to fit into the rest, or the server
+                           does not start. Where they are not given, they are worked out from the rest, four parts
+                           for handles to one for a result, and stderr says what they are. Without it, the two
+                           options stand alone.
   --input-timeout-seconds N
                            Give up on a handle of another server that sends nothing for so long. Default 60.
   --version, --help
@@ -4564,8 +4573,83 @@ bool IsFlightAddress(const std::string& address) {
   return mcp::adbc::OneOf(uri.scheme(), {"grpc", "grpc+tcp", "grpc+tls"}) && !uri.host().empty() && uri.port() > 0;
 }
 
+/// What --memory-limit sets aside for the process itself before the rest goes to data: the program and its libraries, the
+/// drivers that are loaded (some bring the runtime of Go), and gRPC.
+///
+/// PROVISIONAL. What this really is has not been measured; it is an open question of the specification of the memory
+/// limits, and this value is to be replaced by what the measurements give. An idle server was seen at 40 MB and one that
+/// had run queries in DuckDB at 107 MB at most; the drivers written in Go and Flight under load were not looked at, and
+/// the rest of the 256 MiB is for them. The usage text and cpp/README.md name the value too.
+constexpr int64_t kProvisionalFixedOverheadBytes = int64_t{256} << 20;
+/// Of what is left, handles get four parts and one result one, as the defaults have it (4 GiB and 1 GiB).
+constexpr int64_t kHeldParts = 4, kResultParts = 1;
+/// The least that a limit may be which the server works out. Rows go to clients about 4 MB at a time and a batch of a
+/// Parquet file takes a few megabytes, so with much less most results would be cut at their first batch. Limits that are
+/// given are the operator's, and may be smaller.
+constexpr int64_t kSmallestDerivedLimit = int64_t{16} << 20;
+
+/// Checks the two older limits against --memory-limit, and works out those that were not given. Nothing else follows
+/// from the option so far: the pool is bounded by the two limits as before.
+Status FitMemoryLimit(bool held_given, bool result_given, Config* config) {
+  constexpr int64_t overhead = kProvisionalFixedOverheadBytes;
+  const int64_t ceiling = config->memory_limit, budget = ceiling - overhead;  // below 1 if the ceiling is that small
+  if (held_given && result_given) {
+    const bool lowered = config->max_result_bytes > config->max_held_bytes;  // a result is held as a handle
+    if (lowered) config->max_result_bytes = config->max_held_bytes;
+    const int64_t sum = config->max_held_bytes + config->max_result_bytes + overhead;
+    if (sum <= ceiling) return Status::OK();
+    return Status::Invalid("--max-held-bytes ", config->max_held_bytes, " plus --max-result-bytes ", config->max_result_bytes,
+                           lowered ? " (which can be no more than --max-held-bytes)" : "", " plus the ", overhead,
+                           " bytes set aside for the process itself is ", sum, ", which is more than --memory-limit ", ceiling,
+                           ". Lower those two by ", sum - ceiling, " between them, or give --memory-limit ", sum, " or more");
+  }
+  if (!held_given && !result_given) {
+    constexpr int64_t least = kSmallestDerivedLimit * (kHeldParts + kResultParts) / kResultParts;
+    if (budget < least) {
+      return Status::Invalid("--memory-limit ", ceiling, " is too small: after the ", overhead, " bytes set aside for the process itself it leaves ",
+                             std::max<int64_t>(budget, 0), ", and --max-held-bytes and --max-result-bytes are worked out only from ", least,
+                             " or more. Give --memory-limit ", overhead + least, " or more, or give those two options as well");
+    }
+    config->max_result_bytes = budget / (kHeldParts + kResultParts) * kResultParts;
+    config->max_held_bytes = budget - config->max_result_bytes;
+    config->held_derived = config->result_derived = true;
+    return Status::OK();
+  }
+  // One was given, and the other gets the rest. All handles cannot have less than one result, which is held as one, so a
+  // result that is worked out need not reach the least where all handles were given less.
+  const std::string_view given = held_given ? "--max-held-bytes" : "--max-result-bytes", other = held_given ? "--max-result-bytes" : "--max-held-bytes";
+  const int64_t taken = held_given ? config->max_held_bytes : config->max_result_bytes, rest = budget - taken;
+  const int64_t needed = held_given ? std::min(kSmallestDerivedLimit, taken) : std::max(kSmallestDerivedLimit, taken);
+  if (rest < needed) {
+    return Status::Invalid("--memory-limit ", ceiling, " leaves ", std::max<int64_t>(rest, 0), " bytes for ", other, " after ", given, " ", taken, " and the ", overhead,
+                           " bytes set aside for the process itself, and ", needed, " or more are needed",
+                           needed > kSmallestDerivedLimit ? " (a result is held as a handle, so all handles cannot have less than one)" : "", ". Lower ", given,
+                           ", or give --memory-limit ", taken + overhead + needed, " or more");
+  }
+  if (held_given) {
+    config->max_result_bytes = std::min(rest, config->max_held_bytes);
+    config->result_derived = true;
+  } else {
+    config->max_held_bytes = rest;
+    config->held_derived = true;
+  }
+  return Status::OK();
+}
+
+/// What stderr says at start when --memory-limit was given: the ceiling, and the limits that it set or that fit into it.
+std::string MemoryLimitLine(const Config& config) {
+  const std::string held = std::format("--max-held-bytes {}", config.max_held_bytes), result = std::format("--max-result-bytes {}", config.max_result_bytes);
+  const std::string what = config.held_derived && config.result_derived ? std::format("sets {} and {}", held, result)
+                           : config.held_derived                        ? std::format("sets {} next to the given {}", held, result)
+                           : config.result_derived                      ? std::format("sets {} next to the given {}", result, held)
+                                                                        : std::format("has room for the given {} and {}", held, result);
+  return std::format("arrow_mcp_server: --memory-limit {} {}, with {} bytes set aside for the process itself.", config.memory_limit, what,
+                     kProvisionalFixedOverheadBytes);
+}
+
 Result<Config> ParseArguments(int argc, char** argv) {
   Config config;
+  bool held_given = false, result_given = false;
   const auto number = [](std::string_view name, const char* text, int64_t minimum, int64_t maximum, int64_t* out) -> Status {
     char* end = nullptr;
     errno = 0;
@@ -4630,14 +4714,19 @@ Result<Config> ParseArguments(int argc, char** argv) {
       ARROW_RETURN_NOT_OK(number(name, value, 0, kExbibyte, &config.inline_threshold));
     } else if (name == "--max-result-bytes") {
       ARROW_RETURN_NOT_OK(number(name, value, 1, kExbibyte, &config.max_result_bytes));
+      result_given = true;
     } else if (name == "--max-held-bytes") {
       ARROW_RETURN_NOT_OK(number(name, value, 1, kExbibyte, &config.max_held_bytes));
+      held_given = true;
+    } else if (name == "--memory-limit") {
+      ARROW_RETURN_NOT_OK(number(name, value, 1, kExbibyte, &config.memory_limit));
     } else if (name == "--input-timeout-seconds") {
       ARROW_RETURN_NOT_OK(number(name, value, 1, 86'400, &config.input_timeout_seconds));
     } else {
       return Status::Invalid(name, " is not an option");
     }
   }
+  if (config.memory_limit > 0) ARROW_RETURN_NOT_OK(FitMemoryLimit(held_given, result_given, &config));
   config.max_result_bytes = std::min(config.max_result_bytes, config.max_held_bytes);  // a result is held as a handle
   return config;
 }
@@ -4797,6 +4886,7 @@ int Run(const Config& config) {
   const int cores = static_cast<int>(std::max(4U, std::thread::hardware_concurrency()));
   (void)arrow::SetCpuThreadPoolCapacity(cores);
   (void)arrow::io::SetIOThreadPoolCapacity(std::max(64, cores * 4) + 8 * 32);
+  if (config.memory_limit > 0) std::fprintf(stderr, "%s\n", MemoryLimitLine(config).c_str());
   // Half of the descriptors are for handles in shared memory, the rest for drivers, files and connections.
   rlimit descriptors{};
   if (::getrlimit(RLIMIT_NOFILE, &descriptors) == 0 && descriptors.rlim_cur < descriptors.rlim_max) {
