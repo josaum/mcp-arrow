@@ -103,17 +103,17 @@ The README's "Notes on the design" lists further points, including the Arrow 27 
 `--max-held-bytes` and `--max-result-bytes` add up to one budget, which `BudgetPool` keeps. Two things count in it:
 
 - **What Arrow allocates through it**, which is what files are read into.
-- **Accounts** (`mcp::results::Account`) for what is allocated elsewhere: shared memory before it is created, CSV batches, dictionaries of a driver, and what DuckDB may take (`Engines`).
+- **Accounts** (`mcp::results::Account`) for what is allocated elsewhere: shared memory before it is created, dictionaries of a driver, what DuckDB may take (`Engines`), and what Arrow allocates from its own pool whatever pool it is given. Its CSV reader does that, and so do the filter of a scan and the conversion of a column. A buffer knows which pool it is from (`IsForeign`), so this does not depend on what kind of source it was.
 
 Rows of a driver are copied into the pool batch by batch (`TakeOver`). That costs a few percent of a query. It makes the count exact and lets the driver's memory go, which for DuckDB is 1.4 times what its rows need.
 
 When something does not fit, the oldest handles that nobody is fetching are dropped. If that is not enough, the call is refused. It is not queued: a call that waits holds what it has, and several that wait for each other would never end.
 
-**What is free has to go back.** An allocator keeps freed memory in a heap for each thread, where neither another thread nor shared memory can use it. `Trimmer` gives it back a second after things are quiet, and at once when the process is larger than its budget and half of what is set aside for the process itself. Arrow's own allocator kept the most, so the system's is used.
+**What is free has to go back.** An allocator keeps freed memory in a heap for each thread, where neither another thread nor shared memory can use it. `Trimmer` gives it back a second after things are quiet, and at once when the process is larger than its budget and half of what is set aside for the process itself. Arrow's own allocator kept the most, so the system's is used, with eight heaps at most and not eight for each core.
 
 **What is set aside** for the process itself is 256 MiB: 118 MB for the program and three drivers, 64 MB each for SQLite and for the first DuckDB, and what is left for batches on their way.
 
-`cpp/tests/memory_profile.py` measures twenty ways to use the server. With a budget of 530 MB (798 MB with what is set aside), before and after this design, on a 4-core Linux machine:
+`cpp/tests/memory_profile.py` measures twenty-two ways to use the server. With a budget of 530 MB (798 MB with what is set aside), before and after this design, on a 4-core Linux machine:
 
 | Situation | Before | Now |
 |---|---|---|
@@ -122,7 +122,7 @@ When something does not fit, the oldest handles that nobody is fetching are drop
 | Ten DuckDB calls, shared memory | 1,845 MB | up to 726 MB, and most of them refused |
 | Ten Parquet scans, shared memory | 1,382 MB | 707 MB |
 
-The most that any of the twenty took in several runs was 750 MB. CI fails when one of them takes more than the 798 MB.
+The most that any of them took in several runs was 750 MB. CI fails when one of them takes more than the 798 MB.
 
 A server that has run for a while is full of handles, so little of the budget is free. What a scan may read ahead is therefore an eighth of all of it, or half of what is free if that is less. An eighth of what is free made every scan on a full server read one piece after the other.
 

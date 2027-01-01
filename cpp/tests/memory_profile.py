@@ -211,6 +211,8 @@ class Data:
         table = pa.table({"id": ids, "x": pc.multiply(ids, 1.5), "k": pc.bit_wise_and(ids, 1023), "name": name})
         self.parquet, self.ipc, self.csv = folder / "big.parquet", folder / "big.arrow", folder / "big.csv"
         pa.parquet.write_table(table, self.parquet, row_group_size=500_000)
+        self.filtered = folder / "filtered.parquet"  # a filter copies the rows that it keeps, which are all of them
+        pa.parquet.write_table(table.append_column("all", pa.repeat(1, rows)), self.filtered, row_group_size=500_000)
         with pa.ipc.new_file(self.ipc, table.schema) as writer:
             writer.write_table(table, max_chunksize=250_000)
         pa.csv.write_csv(table, self.csv)
@@ -331,6 +333,11 @@ def parquet(data):
     return data.scan(data.parquet)
 
 
+def filtered(data):
+    name, arguments = data.scan(data.filtered)
+    return name, {**arguments, "columns": ["id", "x", "k", "name"], "filter": {"all": 1}}
+
+
 def duckdb(data):
     return data.query("duckdb://", DUCKDB)
 
@@ -352,6 +359,8 @@ SCENARIOS = [
     ("duckdb sort", lambda probe, data: probe.call(*sorts(data)), ONE, False),
     ("10 at once duckdb sort", ten(sorts), ONE, False),
     ("10 at once parquet", ten(parquet), FILES, False),
+    ("filtered x5", five(filtered), ONE, False),
+    ("10 at once filtered", ten(filtered), ONE, False),
     ("10 at once sqlite", ten(sqlite), BOTH, False),
     ("10 at once duckdb", ten(duckdb), BOTH, False),
     ("shm parquet x5", five(parquet, map_shared, SHM), FILES, False),

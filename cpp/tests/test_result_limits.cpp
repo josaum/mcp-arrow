@@ -388,6 +388,11 @@ std::shared_ptr<arrow::RecordBatch> Foreign(const arrow::RecordBatch& batch) {
   return arrow::ImportRecordBatch(&array, &schema).ValueOrDie();
 }
 
+/// The same rows in memory of `pool`.
+std::shared_ptr<arrow::RecordBatch> Collected(const std::shared_ptr<arrow::RecordBatch>& batch, arrow::MemoryPool* pool) {
+  return mcp::results::TakeOver(Foreign(*batch), pool).ValueOrDie();
+}
+
 /// What a driver allocated is moved into the pool, and what cannot be moved is counted, so that all of a result counts.
 void TestTakingOver() {
   const auto numbers = Foreign(*Numbers(0, 1000));
@@ -417,6 +422,14 @@ void TestTakingOver() {
     CHECK(collector.Add(Numbers(0, 1000)) && account->bytes == 8000 && pool.bytes_allocated() == 0);
     CHECK(!collector.Add(Numbers(1000, 1000)) && account->bytes == 8000 && pool.bytes_allocated() == 1600);
   }
+  {  // a batch can be partly the pool's, which has counted that
+    const auto account = std::make_shared<Counted>();
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    Collector collector({kNoLimit, kNoLimit}, &pool, Origin::kArrow, account);
+    const auto kept = Numbers(0, 1000), made = Collected(Numbers(1000, 1000), &pool);
+    CHECK(collector.Add(arrow::RecordBatch::Make(arrow::schema({arrow::field("a", arrow::int64()), arrow::field("b", arrow::int64())}), 1000, {kept->column(0), made->column(0)})));
+    CHECK(account->bytes == 8000 && collector.bytes() == 16000);
+  }
   {  // without room for a batch the result ends before it, and says why
     arrow::ProxyMemoryPool own(arrow::default_memory_pool());  // which counts for itself
     arrow::CappedMemoryPool poor(&own, 10000);
@@ -424,7 +437,8 @@ void TestTakingOver() {
     CHECK(collector.Add(numbers) && !collector.Add(numbers) && collector.failure().IsOutOfMemory());
     const auto full = std::make_shared<Counted>();
     full->most = 8000;
-    Collector counted({kNoLimit, kNoLimit}, arrow::default_memory_pool(), Origin::kArrow, full);
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    Collector counted({kNoLimit, kNoLimit}, &pool, Origin::kArrow, full);
     CHECK(counted.Add(Numbers(0, 1000)) && !counted.Add(Numbers(0, 1000)) && counted.failure().IsOutOfMemory());
     const Fetched fetched = counted.Finish(nullptr);
     CHECK(fetched.rows == 1000 && fetched.truncated && fetched.no_memory);
@@ -436,6 +450,16 @@ void TestTakingOver() {
     CHECK(parts.Add(0, numbers) && parts.Add(1, numbers) && !parts.Add(0, numbers));
     const Fetched fetched = parts.Finish(nullptr, &poor, std::make_shared<Counted>());
     CHECK(fetched.rows == 1000 && fetched.truncated && fetched.no_memory && parts.failure().IsOutOfMemory());
+  }
+  {  // a result that is complete does not fail for what was read beyond it
+    arrow::ProxyMemoryPool own(arrow::default_memory_pool());
+    arrow::CappedMemoryPool poor(&own, 4100);
+    OrderedParts parts(2, {500, kNoLimit}, &poor);
+    const auto wide = Numbers(0, 300);
+    CHECK(!parts.Add(1, Foreign(*arrow::RecordBatch::Make(arrow::schema({wide->schema()->field(0), wide->schema()->field(0)}), 300, {wide->column(0), Numbers(300, 300)->column(0)}))));
+    CHECK(parts.Add(0, Foreign(*Numbers(0, 500))));
+    const Fetched fetched = parts.Finish(nullptr, &poor, std::make_shared<Counted>());
+    CHECK(Values(fetched) == Range(0, 500) && fetched.truncated && !fetched.no_memory && parts.failure().ok());
   }
   {  // of a batch that there is no memory for, the rows that are wanted are copied, and no others
     arrow::ProxyMemoryPool own(arrow::default_memory_pool());

@@ -6,6 +6,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.csv
 import pyarrow.parquet
+import pytest
 from conftest import SIZES_TELL
 from test_databases import numbers, until
 
@@ -76,8 +77,36 @@ def test_all_that_handles_keep_counts(start, tmp_path, need):
         assert now["heap"] + now["shared"] <= 30_000_000 and now["pool"] >= now["heap"] + now["shared"], now
     assert all(int(field.split("=")[1]) <= 40_000_000 for line in trace.read_text().split("\n")[:-1] for field in line.split() if field.startswith("pool="))
     server.result(RELEASE, {"handleIds": [each["handleId"] for each in made], "reason": "consumed"})
-    until(lambda: last(trace)["handles"] == 0)
-    assert last(trace)["pool"] == 0
+    until(lambda: last(trace)["handles"] == 0 and last(trace)["pool"] == 0)
+
+
+@pytest.mark.parametrize("form", ["csv", "parquet", "arrow"])
+def test_rows_count_once_whoever_allocates_them(start, tmp_path, form):
+    """Arrow's CSV reader, the filter of a scan and the conversion of a column allocate outside the server's pool, and the other readers inside. All of it counts, and none of it twice."""
+    trace = tmp_path / "memory.trace"
+    server = start(env={"ARROW_MCP_MEMORY_TRACE": str(trace)})
+
+    def write(name, table):
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        if form == "csv":
+            pa.csv.write_csv(table, tmp_path / name)
+        elif form == "parquet":
+            pa.parquet.write_table(table, tmp_path / name)
+        else:
+            with pa.ipc.new_file(tmp_path / name, table.schema) as writer:
+                writer.write_table(table)
+
+    write(f"one.{form}", pa.table({"kind": [n % 2 for n in range(400_000)], "n": range(400_000)}))
+    write(f"two/1.{form}", pa.table({"n": range(400_000)}))
+    write(f"two/2.{form}", pa.table({"n": [n + 0.5 for n in range(400_000)]}))  # so the numbers of the first are converted
+    for arguments in ({"uri": f"{tmp_path}/one.{form}"}, {"uri": f"{tmp_path}/one.{form}", "filter": {"kind": 1}}, {"uri": f"{tmp_path}/two/", "format": {"arrow": "ipc"}.get(form, form)}):
+        made = server.ok("scan_object_storage", {"previewRows": 0, **arguments})["structuredContent"]
+        until(lambda: last(trace)["handles"] == 1)
+        time.sleep(0.05)
+        now = last(trace)
+        assert made["byteSize"] <= now["pool"] < 1.3 * made["byteSize"] and now["arrow"] < 1.3 * now["pool"], (arguments, made["byteSize"], now)
+        server.result(RELEASE, {"handleIds": [made["handleId"]], "reason": "consumed"})
+        until(lambda: last(trace)["handles"] == 0 and last(trace)["pool"] == 0)
 
 
 def test_a_shared_database_keeps_its_share(start, tmp_path, need):

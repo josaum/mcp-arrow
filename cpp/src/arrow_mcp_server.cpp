@@ -487,15 +487,17 @@ class Trimmer {
   /// So much more is about to be taken. An allocator keeps what was freed in a heap for each thread, and neither another
   /// thread nor shared memory can have it from there, so a server can be far larger than what it uses. This looks at how
   /// large it is for every 8 MB, which takes microseconds, and gives back what is free when that is too much. That does not
-  /// help when all of it is in use, and then it is not tried again before there are 32 MB more.
+  /// help when all of it is in use, and then it is not tried again before there are 32 MB more, or for a twentieth of a second.
   void Taking(int64_t bytes) {
     if (taken_.fetch_add(bytes) + bytes < kLook) return;
     taken_ = 0;
-    if (Resident() + shared_ + bytes <= std::max(most_.load(), tried_.load())) return;
+    const int64_t has = Resident() + shared_ + bytes;
+    if (has <= most_ || (has <= tried_ && Steady::now().time_since_epoch().count() < again_)) return;
     const std::unique_lock lock(giving_, std::try_to_lock);
     if (!lock.owns_lock()) return;  // another thread is doing it
     GiveBack();
     tried_ = Resident() + shared_ + 4 * kLook;
+    again_ = (Steady::now() + std::chrono::milliseconds(50)).time_since_epoch().count();
   }
 
   /// Something may have been freed: a handle has gone, or a call has ended. Costs next to nothing.
@@ -552,6 +554,7 @@ class Trimmer {
   static constexpr std::chrono::milliseconds kQuiet{1000}, kLatest{5000};
   static constexpr int64_t kLook = 8 << 20;
   std::atomic<int64_t> most_{std::numeric_limits<int64_t>::max()}, tried_{0}, taken_{0}, shared_{0};
+  std::atomic<Steady::rep> again_{0};
   std::mutex giving_;
   std::atomic<uint64_t> freed_{0};
   std::atomic<bool> pending_{false};
@@ -562,7 +565,7 @@ class Trimmer {
 /// Arrow's default pool with a limit on what may be allocated through it at one time. Compressed Parquet
 /// and IPC files can expand by orders of magnitude, so the size of a file says nothing about the memory
 /// it needs. The pool is never destroyed: the buffers it hands out live as long as the tables that use them.
-class BudgetPool final : public arrow::MemoryPool {
+class BudgetPool final : public mcp::results::CountedPool {
  public:
   static BudgetPool* Instance() {
     static auto* pool = new BudgetPool(nullptr);
@@ -2284,7 +2287,6 @@ struct Reading {
   bool remote;
   ScanTurns::Turn* turn;
   std::stop_token stop;
-  Origin origin = Origin::kPool;  // who allocates the batches
 };
 
 /// A part of a dataset that one thread reads: a row group of a Parquet file, or a whole file.
@@ -2589,9 +2591,13 @@ Result<std::vector<Piece>> PiecesOf(const Reading& reading, const std::shared_pt
 /// Reads files one after the other, up to the limits. While this thread reads a piece, others read the next ones, so that
 /// there are up to `at_once`: as many as BudgetPool::for_reading_ahead allows, and may become a part of the result. `every_row` says that the filter leaves out no row of these files.
 Result<Fetched> ReadFiles(const Reading& reading, Files files, Limits limits, size_t at_once, bool every_row) {
+  struct Rows {
+    BatchVector batches;
+    std::shared_ptr<mcp::results::Account> account;  // for those of their buffers that did not come from BudgetPool
+  };
   struct Ahead {
     Piece piece;
-    std::future<Result<BatchVector>> rows;
+    std::future<Result<Rows>> rows;
   };
   std::stop_source over;  // the call was cancelled, or what is read ahead is not needed any more
   const std::stop_callback cancelled(reading.stop, [&over] { over.request_stop(); });
@@ -2599,12 +2605,16 @@ Result<Fetched> ReadFiles(const Reading& reading, Files files, Limits limits, si
   others.stop = over.get_token();
   others.options = std::make_shared<arrow::dataset::ScanOptions>(*reading.options);
   others.options->pool = BudgetPool::Modest();
-  const auto read_ahead = [&others](const Piece& piece) -> Result<BatchVector> {
-    BatchVector rows;
-    ARROW_RETURN_NOT_OK(ReadPiece(others, piece, [&rows](std::shared_ptr<arrow::RecordBatch> batch) {
-      rows.push_back(std::move(batch));
-      return true;
+  const auto read_ahead = [&others](const Piece& piece) -> Result<Rows> {
+    Rows rows{{}, BudgetPool::Modest()->Open()};
+    mcp::results::BufferLedger elsewhere;
+    Status room;
+    ARROW_RETURN_NOT_OK(ReadPiece(others, piece, [&](std::shared_ptr<arrow::RecordBatch> batch) {
+      room = rows.account->Grow(elsewhere.Add(*batch, [&](const arrow::Buffer& buffer) { return mcp::results::IsForeign(buffer, others.options->pool); }));
+      rows.batches.push_back(std::move(batch));
+      return room.ok();
     }));
+    ARROW_RETURN_NOT_OK(room);
     return rows;
   };
   std::deque<Ahead> ahead;  // in the order of the files. The end of this function waits for the threads that read them
@@ -2613,7 +2623,7 @@ Result<Fetched> ReadFiles(const Reading& reading, Files files, Limits limits, si
     ~Ending() { over.request_stop(); }
   } ending{over};
 
-  Collector collector(limits, reading.options->pool, reading.origin, BudgetPool::Instance()->Open());
+  Collector collector(limits, reading.options->pool, Origin::kArrow, BudgetPool::Instance()->Open());
   bool full = false;
   const auto take = [&](std::shared_ptr<arrow::RecordBatch> batch) {
     full = !collector.Add(std::move(batch));
@@ -2655,13 +2665,14 @@ Result<Fetched> ReadFiles(const Reading& reading, Files files, Limits limits, si
       Ahead next = std::move(ahead.front());
       ahead.pop_front();
       ahead_bytes -= next.piece.bytes;
-      auto batches = next.rows.get();
-      if (batches.status().IsOutOfMemory()) {  // it takes more than its file says. This thread can do with one batch at a time
+      auto rows = next.rows.get();
+      if (rows.status().IsOutOfMemory()) {  // it takes more than its file says. This thread can do with one batch at a time
         at_once = 1;
         ARROW_RETURN_NOT_OK(ReadPiece(reading, next.piece, take));
       } else {
-        ARROW_RETURN_NOT_OK(batches.status());
-        for (size_t i = 0; i < batches->size() && !full; ++i) take(std::move((*batches)[i]));
+        ARROW_RETURN_NOT_OK(rows.status());
+        rows->account.reset();  // the collector counts them from here on
+        for (size_t i = 0; i < rows->batches.size() && !full; ++i) take(std::move(rows->batches[i]));
       }
     }
     ARROW_RETURN_NOT_OK(collector.failure());
@@ -2972,7 +2983,6 @@ Result<Fetched> ScanFiles(std::string uri, std::string_view format_name, const s
       .remote = remote,
       .turn = turn,
       .stop = stop,
-      .origin = kind == "csv" ? Origin::kArrow : Origin::kPool,  // Arrow's reader of CSV does not allocate from that pool
   };
   // Where a few rows are wanted, the first pieces have them. Otherwise memory says how many are read side by side.
   const size_t readers = turn->alone || (few && !remote) ? 1 : !remote ? at_once : few ? kFewFiles : kManyFiles;
@@ -5485,6 +5495,9 @@ int main(int argc, char** argv) {
   // it goes, and until then the buffers of a scan, which are about a megabyte, are mapped and cleared for every batch.
   ::mallopt(M_MMAP_THRESHOLD, 4 << 20);
   ::mallopt(M_TRIM_THRESHOLD, 32 << 20);  // what may stay free at the end of the heap; fixed as well by the line above
+  // glibc makes up to eight heaps for each core, and keeps in each what was freed there. Ten scans at once then took 700 to
+  // 830 MB from one time to the next, and with eight heaps in all always 710, as fast as before.
+  if (std::getenv("MALLOC_ARENA_MAX") == nullptr) ::mallopt(M_ARENA_MAX, 8);
 #endif
 #if defined(__linux__)
   StartOverForGo(argv);

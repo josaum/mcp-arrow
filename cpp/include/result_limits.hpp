@@ -6,6 +6,7 @@
 #pragma once
 
 #include <arrow/api.h>
+#include <arrow/device.h>
 #include <arrow/array/concatenate.h>
 #include <arrow/util/byte_size.h>
 
@@ -39,12 +40,14 @@ class Account {
   virtual arrow::Status Grow(int64_t bytes) = 0;
 };
 
-/// Who allocated the batches that a source hands out.
+/// Who made the batches that a source hands out.
 enum class Origin {
-  kPool,    // the pool that has the limit, which counts them
-  kArrow,   // Arrow, from another pool. They take what they say
-  kDriver,  // a driver. They can take more than they say, and the pool knows nothing of them
+  kArrow,   // Arrow. They take what they say
+  kDriver,  // a driver. They can take more than they say, and it may reuse that memory once they are gone
 };
+
+/// A pool whose allocations count against the limit already.
+class CountedPool : public arrow::MemoryPool {};
 
 /// What a source returned, before it becomes a handle.
 struct Fetched {
@@ -90,12 +93,18 @@ inline arrow::Result<int64_t> ReferencedBytes(const arrow::RecordBatch& batch) {
 /// up what each batch refers to would count such memory many times over.
 class BufferLedger {
  public:
-  /// Counts the buffers of `batch`, or those that pass `counts`. Returns the bytes that were not counted before.
-  int64_t Add(const arrow::RecordBatch& batch, bool (*counts)(const arrow::Buffer&) = nullptr) {
+  /// Counts the buffers of `batch`. Returns the bytes that were not counted before.
+  int64_t Add(const arrow::RecordBatch& batch) {
+    return Add(batch, [](const arrow::Buffer&) { return true; });
+  }
+
+  /// Counts those that pass `counts`.
+  template <typename Counts>
+  int64_t Add(const arrow::RecordBatch& batch, const Counts& counts) {
     ++visit_;
     int64_t added = 0;
     Each(batch, [&](const arrow::Buffer& buffer) {
-      if (counts != nullptr && !counts(buffer)) return;
+      if (!counts(buffer)) return;
       Entry& entry = entries_[buffer.data()];
       if (buffer.size() > entry.size) {
         added += buffer.size() - entry.size;
@@ -148,9 +157,16 @@ class BufferLedger {
   uint64_t visit_ = 0;
 };
 
-/// Whether a buffer of a batch that came from a driver is still the driver's. What comes through the C interface cannot be
-/// written to, and what Arrow allocates can.
-inline bool IsForeign(const arrow::Buffer& buffer) { return !buffer.is_mutable(); }
+/// Whether what `buffer` takes has not been counted by `pool`, or by another CountedPool. Arrow allocates from its own pool
+/// for some of what it does, whatever pool it is given: its CSV reader does, and so do the filter of a scan and the
+/// conversion to the type of a column. A buffer knows its pool, and a slice its buffer. What a driver allocated says that
+/// it is from Arrow's own pool, so `pool` cannot be that one.
+inline bool IsForeign(const arrow::Buffer& buffer, const arrow::MemoryPool* pool) {
+  const arrow::Buffer* whole = &buffer;
+  while (whole->parent() != nullptr) whole = whole->parent().get();
+  const auto* const manager = dynamic_cast<const arrow::CPUMemoryManager*>(whole->memory_manager().get());
+  return manager == nullptr || (manager->pool() != pool && dynamic_cast<const CountedPool*>(manager->pool()) == nullptr);
+}
 
 namespace detail {
 
@@ -162,10 +178,11 @@ struct Moves {
   std::unordered_map<const uint8_t*, Place> places;
   int64_t bytes = 0;
   std::shared_ptr<arrow::Buffer> to;
+  const arrow::MemoryPool* pool;
 
   /// A slice shares its buffers with the slices before it, and string views can: a copy for each would multiply them.
   static bool Takes(const arrow::ArrayData& data) { return data.offset == 0 && !arrow::is_binary_view_like(data.type->id()); }
-  static bool Takes(const arrow::Buffer* buffer) { return buffer != nullptr && buffer->is_cpu() && buffer->size() > 0 && IsForeign(*buffer); }
+  [[nodiscard]] bool Takes(const arrow::Buffer* buffer) const { return buffer != nullptr && buffer->is_cpu() && buffer->size() > 0 && IsForeign(*buffer, pool); }
 
   void Plan(const arrow::ArrayData& data) {
     for (const auto& buffer : data.buffers) {
@@ -197,7 +214,7 @@ struct Moves {
 /// needs: DuckDB's takes 1.4 times as much. Dictionaries, slices and string views stay where they are. All of it is one
 /// piece, as some drivers hand out thousands of small batches.
 inline arrow::Result<std::shared_ptr<arrow::RecordBatch>> TakeOver(const std::shared_ptr<arrow::RecordBatch>& batch, arrow::MemoryPool* pool) {
-  detail::Moves moves;
+  detail::Moves moves{.places = {}, .to = nullptr, .pool = pool};
   for (const auto& column : batch->column_data()) moves.Plan(*column);
   if (moves.bytes == 0) return batch;
   ARROW_ASSIGN_OR_RAISE(moves.to, arrow::AllocateBuffer(moves.bytes, pool));
@@ -219,8 +236,8 @@ inline arrow::Result<std::shared_ptr<arrow::RecordBatch>> TakeOver(const std::sh
 /// is goes on `account`.
 class Collector {
  public:
-  explicit Collector(Limits limits, arrow::MemoryPool* pool = arrow::default_memory_pool(), Origin origin = Origin::kPool, std::shared_ptr<Account> account = nullptr)
-      : limits_(limits), pool_(pool), origin_(account == nullptr ? Origin::kPool : origin) {
+  explicit Collector(Limits limits, arrow::MemoryPool* pool = arrow::default_memory_pool(), Origin origin = Origin::kArrow, std::shared_ptr<Account> account = nullptr)
+      : limits_(limits), pool_(pool), origin_(origin) {
     out_.account = std::move(account);
   }
 
@@ -232,7 +249,7 @@ class Collector {
       if (batch->num_rows() <= rows_left) {
         const int64_t added = ledger_.Add(*batch);
         if (added <= bytes_left) {
-          failure_ = Own(batch, added, origin_ == Origin::kArrow);
+          failure_ = Own(batch, added, false);
           if (failure_.ok()) return true;
           out_.truncated = true;
           return false;
@@ -248,6 +265,9 @@ class Collector {
   /// Why rows were turned away that the limits would have let through: there was no memory to copy them.
   [[nodiscard]] const arrow::Status& failure() const { return failure_; }
 
+  /// Whether the limits leave no room for another row.
+  [[nodiscard]] bool full() const { return out_.rows >= limits_.max_rows || out_.bytes >= limits_.max_bytes; }
+
   /// What is kept so far takes this much.
   [[nodiscard]] int64_t bytes() const { return out_.bytes; }
 
@@ -258,16 +278,16 @@ class Collector {
   }
 
  private:
-  /// Keeps `batch`, which the ledger has counted as `added`, if there is memory for it. `whole` says that none of it is
-  /// from the pool. Otherwise what is still a driver's is moved there, or counted.
-  arrow::Status Own(std::shared_ptr<arrow::RecordBatch> batch, int64_t added, bool whole) {
-    if (origin_ == Origin::kDriver && !whole) {
+  /// Keeps `batch`, which the ledger has counted as `added`, if there is memory for it. What a driver has allocated is
+  /// moved into the pool, unless `as_it_is` says that there is no room for that. What is not from the pool then is counted.
+  arrow::Status Own(std::shared_ptr<arrow::RecordBatch> batch, int64_t added, bool as_it_is) {
+    if (origin_ == Origin::kDriver && !as_it_is) {
       ledger_.Remove(*batch);  // by where its buffers are, and the driver will use those places again
       ARROW_ASSIGN_OR_RAISE(batch, TakeOver(batch, pool_));
       added = ledger_.Add(*batch);
     }
-    if (origin_ != Origin::kPool) {
-      const int64_t elsewhere = whole ? added : origin_ == Origin::kDriver ? foreign_.Add(*batch, IsForeign) : 0;
+    if (out_.account != nullptr) {
+      const int64_t elsewhere = foreign_.Add(*batch, [this](const arrow::Buffer& buffer) { return IsForeign(buffer, pool_); });
       if (elsewhere > 0) ARROW_RETURN_NOT_OK(out_.account->Grow(elsewhere));
     }
     Keep(std::move(batch), added);
@@ -338,7 +358,7 @@ class Collector {
   arrow::MemoryPool* pool_;
   const Origin origin_;
   BufferLedger ledger_;
-  BufferLedger foreign_;  // of the batches of a driver, what is still the driver's
+  BufferLedger foreign_;  // of what is kept, what is not from the pool
   arrow::Status failure_;
   Fetched out_;
 };
@@ -460,6 +480,7 @@ class OrderedParts {
       for (auto& batch : part.batches) {
         if (room) room = collector.Add(std::move(batch));
       }
+      if (collector.full()) room = false;  // the result is complete. What a later partition had no memory for is no part of it
       if (room && part.ended) {
         room = false;
         failure_ = part.failure;
