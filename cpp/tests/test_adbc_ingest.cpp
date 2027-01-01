@@ -346,6 +346,21 @@ void TestSharedCursor() {
 void TestStatements() {
   using mcp::adbc::HasSeveralStatements;
   using mcp::adbc::MayChangeData;
+  using mcp::adbc::ChangesBeforeTheLast;
+  const auto words = [](std::string_view sql, mcp::adbc::Quoting quoting = {}) {
+    std::vector<std::string> result;
+    mcp::adbc::SqlWords parser(sql, quoting);
+    for (std::string word = parser.Next(); !word.empty(); word = parser.Next()) result.push_back(std::move(word));
+    return result;
+  };
+  CHECK((words("select # set\na", {.escapes = true}) == std::vector<std::string>{"select", "a"}));
+  CHECK((words("select # set\na") == std::vector<std::string>{"select", "set", "a"}));
+  CHECK((words("select b--a", {.escapes = true}) == std::vector<std::string>{"select", "b", "a"}));
+  CHECK((words("select b-- comment\na", {.escapes = true}) == std::vector<std::string>{"select", "b", "a"}));
+  constexpr std::string_view comment_then_select = "--comment SELECT 1\nSELECT 1";
+  CHECK(!MayChangeData(comment_then_select));
+  CHECK(!MayChangeData(comment_then_select, mcp::adbc::Dialect::kSqlite));
+  CHECK(!MayChangeData(comment_then_select, mcp::adbc::Dialect::kDuckDb));
   for (const char* question : {"select 1", "  SELECT * from t", "-- delete\nselect 1", "/* update; */ (select 1)", "values (1)", "from t", "explain delete from t", "show tables",
                                "with a as (select 1) select * from a", "pragma table_info(t)", "with a as (select updated_at, is_deleted, replace(x, 'a', 'b') from t) select * from a",
                                "with a as (select 'delete' as \"insert\") /* update */ select * from a -- merge"}) {
@@ -378,9 +393,63 @@ void TestStatements() {
   CHECK(!Mentions("select \u00e9attach, \u4ef7attach from t", "attach"));  // letters stay letters
   using mcp::adbc::LastStatement;
   CHECK(LastStatement("set threads = 4; select ';' from t; -- done") == " select ';' from t; -- done" && LastStatement("select 1;;") == "select 1;;" && LastStatement("").empty());
+  CHECK(!ChangesBeforeTheLast("select 1; select ';insert into t'; -- delete"));
+  CHECK(!ChangesBeforeTheLast("select 1 /* ; update t */; with a as (select 'delete from t') select * from a"));
+  CHECK(ChangesBeforeTheLast("insert into t values (1); select * from t"));
+  CHECK(!ChangesBeforeTheLast("select * from t; update t set a = 1"));
+  CHECK(!ChangesBeforeTheLast("select 1; WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a"));
+  CHECK(!ChangesBeforeTheLast("SET threads = 4; select 1") && ChangesBeforeTheLast("SET threads = 4; delete from t; select 1"));
+  CHECK(!ChangesBeforeTheLast("select 1;") && !ChangesBeforeTheLast("") && !ChangesBeforeTheLast("insert into t values (1);"));
+  CHECK(ChangesBeforeTheLast("select 1; WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a; select 2; "));
+  CHECK(!ChangesBeforeTheLast("select 1; -- insert into t"));
+  using mcp::adbc::ChangesMemory;
+  using mcp::adbc::Dialect;
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET memory_limit = '1GiB'"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET \"memory_limit\" = '1GiB'; SELECT 1"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET threads = 1; RESET temp_directory"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "RESET \"memory_limit\""));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET GLOBAL /* scope */ \"temp_directory\" = ''"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET GLOBAL\tmemory_limit = '1GB'"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET GLOBAL memory_limit TO '1GiB'"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET temp_directory TO '/tmp'"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET \"memory_limit\" /* comment */ TO '1GiB'"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET memory_limit TO CASE WHEN 1=1 THEN '1GB' ELSE '2GB' END"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET threads TO CASE WHEN 1=1 THEN 1 ELSE 2 END; SELECT 'memory_limit'"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET GLOBAL  \n  memory_limit = '1GB'"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET\u00a0GLOBAL\u00a0memory_limit = '1GB'"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "RESET LOCAL memory_limit"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET SESSION max_memory = '1GiB'"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SELECT 1 /* ; */; PRAGMA \"max_memory\"='1GiB'"));
+  CHECK(!ChangesMemory(Dialect::kDuckDb, "SET threads = 1; SELECT current_setting('memory_limit')"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SELECT 'SET memory_limit = 1', 'memory_limit' /* = */"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET /* /* */ */ memory_limit = '1GiB'"));
+  for (const char* sql : {"/* a /* b */ select */ SET memory_limit = '9GB'", "SET /* /* ; */ ; */ memory_limit = '9GB'", "select 1 /* /* */ ; */; SET memory_limit = '9GB'", "select $$ /* $$; set max_memory = '1'"}) {
+    CHECK(ChangesMemory(Dialect::kDuckDb, sql));
+  }
+  CHECK(ChangesMemory(Dialect::kDuckDb, "select 1 -- \r; SET memory_limit = '9GB'"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "from duckdb_settings(); set max_memory = '9GB'") && ChangesMemory(Dialect::kDuckDb, "set memory_limit = current_setting('memory_limit')"));
+  for (const char* sql : {"set threads = 1; select current_setting('memory_limit'), current_setting('temp_directory')", "set threads = 1; select 1", "select 'memory_limit'", "select name as setting, 'offset' from duckdb_settings() where name = 'memory_limit'", "select value from duckdb_settings() where name = 'max_memory'"}) CHECK(!ChangesMemory(Dialect::kDuckDb, sql));
+  CHECK(mcp::adbc::LastStatement("select 1 -- \r; select 2") == " select 2");
+  CHECK(ChangesMemory(Dialect::kSqlite, "/* a /* b */ pragma hard_heap_limit = 1"));
+  // SQLite ends such a comment at a line feed only. The text is not taken apart, so a harmless one is refused as well.
+  CHECK(ChangesMemory(Dialect::kSqlite, "-- a\r'\npragma hard_heap_limit = 1") && ChangesMemory(Dialect::kSqlite, "select 'pragma hard_heap_limit = 1'"));
+  CHECK(ChangesMemory(Dialect::kSqlite, "pragma 'hard_heap_limit' = 1"));
+  CHECK(ChangesMemory(Dialect::kSqlite, "pragma 'main'.'soft_heap_limit'(1)"));
+  CHECK(ChangesMemory(Dialect::kSqlite, "\xEF\xBB\xBFpragma\xEF\xBB\xBFhard_heap_limit = 1"));
+  CHECK(ChangesMemory(Dialect::kSqlite, "EXPLAIN QUERY PLAN PRAGMA hard_heap_limit = 1"));
+  CHECK(mcp::adbc::LastStatement("select 1; select /* /* */ ; */ 2") == " select /* /* */ ; */ 2");
+  CHECK(!mcp::adbc::MayChangeData("--all of them\nselect 1") && !mcp::adbc::MayChangeData("--all\nwith n as (select 1) select * from n") && mcp::adbc::MayChangeData("--all\ndelete from t"));
+  CHECK(mcp::adbc::MayChangeData("/* /* */ select */ delete from t") && mcp::adbc::MayChangeData("/* /* */ delete from t") && !mcp::adbc::MayChangeData("/* /* */ */ select 1"));
+  CHECK(mcp::adbc::Mentions("/* /* */ ' */ attach 'x'", "attach") && mcp::adbc::Mentions("/* /* */ attach 'x'", "attach") && !mcp::adbc::Mentions("/* attach */ select 1", "attach"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET -- to\n memory_limit = '1GiB'"));
+  for (const char* sql : {"PRAGMA hard_heap_limit = 1", "select 1; PRAGMA main.\"soft_heap_limit\"(1)", "explain pragma [hard_heap_limit] /* to */ = 1"}) CHECK(ChangesMemory(Dialect::kSqlite, sql));
+  for (const char* sql : {"PRAGMA hard_heap_limit", "PRAGMA table_info(t)", "select 'hard_heap_limit = 1'"}) CHECK(!ChangesMemory(Dialect::kSqlite, sql));
+  CHECK(!ChangesMemory(Dialect::kPostgres, "SET memory_limit = '1GiB'"));
   using mcp::adbc::WithoutEnd;
   CHECK(WithoutEnd("select 1;") == "select 1" && WithoutEnd("select 1 ; ;\n -- done; or\n") == "select 1 " && WithoutEnd("select ';'") == "select ';'");
   CHECK(WithoutEnd("select E'a\\'; '") == "select E'a\\'; '" && WithoutEnd("select 1 -- one") == "select 1 -- one" && WithoutEnd("select 1; select 2") == "select 1; select 2");
+  CHECK(WithoutEnd("select [a;b] from t /* a /* b */; -- done", {.brackets = true}) == "select [a;b] from t /* a /* b */");
+  CHECK(WithoutEnd("select 1 /* a /* b */; */;") == "select 1 /* a /* b */; */");
   CHECK((mcp::adbc::CalledFunctions("select Archive (id), count(*), 'no(' from s.moved(1)") == std::vector<std::string>{"archive", "count", "moved"}));
   CHECK((mcp::adbc::CalledFunctions("(select s.\"Archive\" (id), `it's`(1) from \"t\")") == std::vector<std::string>{"archive", "it's"}) && mcp::adbc::CalledFunctions("\"(").empty());
 }

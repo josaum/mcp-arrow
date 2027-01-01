@@ -937,6 +937,9 @@ def test_a_question_behind_other_statements_is_not_read_to_its_end(server, need)
     need("duckdb")
     cut = server.ok("query_database", {"uri": "duckdb://", "sql": "set threads = 1; select i, i % 7 as d from range(1000000000000) r(i);", "maxRows": 10}, timeout=60)
     assert cut["structuredContent"]["rowCount"] == 10 and cut["structuredContent"]["truncated"] is True
+    for uri, sql in (("duckdb://", "--a note\nselect i from range(1000000000000) r(i)"), ("sqlite://", "--a note\nwith recursive n(i) as (select 1 union all select i + 1 from n) select i from n")):
+        cut = server.ok("query_database", {"uri": uri, "sql": sql, "maxRows": 10}, timeout=60)
+        assert cut["structuredContent"]["rowCount"] == 10 and cut["structuredContent"]["truncated"] is True
 
 
 @pytest.mark.parametrize("which", ["postgresql", "maria"], ids=["postgresql", "mysql"])
@@ -1038,7 +1041,8 @@ def test_sqlite_whole_numbers_beside_real_ones(server, tmp_path):
         connection.executemany("insert into pay (amount, fine) values (?, ?)", [(9007199254740993, 1e300), (1234567890123456789, 2.5), (0.5, 3)])
         connection.executemany("insert into pay (amount, fine) values (?, ?)", [(n, n) for n in range(3000)])
     ask = lambda sql: server.tool("query_database", {"uri": uri, "sql": sql, "previewRows": 3})  # noqa: E731
-    for sql in ("select amount from pay order by id", "select amount from pay order by id desc"):  # the real one in the first rows, and after them
+    for sql in ("select amount from pay order by id", "select amount from pay order by id desc",
+                "select amount from pay order by id /* a /* b */; -- done"):  # the real one in the first rows, and after them
         said = text_of(ask(sql))
         assert "Column 'amount' has whole numbers beyond 2^53 next to real numbers" in said and "CAST(... AS TEXT)" in said, said
     assert '{"fine":1e+300}' in text_of(server.ok("query_database", {"uri": uri, "sql": "select fine from pay order by id", "previewRows": 3}))  # large, and real
@@ -1086,6 +1090,7 @@ def test_sqlite_numbers_beside_texts(server, tmp_path):
         connection.executemany("insert into sales values (?, ?)", [(n, "n/a" if n in (5, 1400) else n + 1234567.89) for n in range(1500)])
     ask = lambda sql, **more: server.tool("query_database", {"uri": uri, "sql": sql, **more})  # noqa: E731
     for sql, more in (("select id, amount from sales order by id", {}), ("select amount from sales order by id; -- all", {"maxRows": 5}),  # here the text is the first that is not shown
+                      ("select amount from sales order by id /* a /* b */;", {}),
                       ("select 'x' as v, amount as v from sales where id < 10 order by id", {})):
         said = ask(sql, **more)
         assert said["isError"] and "has numbers and texts" in text_of(said) and "CAST(" in text_of(said), text_of(said)

@@ -13,6 +13,7 @@
 #include <arrow-adbc/adbc_driver_manager.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <charconv>
@@ -77,6 +78,7 @@ inline std::string PercentDecoded(std::string_view text) {
 struct Quoting {
   bool escapes = false;   // as in MySQL: a backslash takes the character after it along, "#" starts a comment, and "--" only with a blank
   bool brackets = false;  // [a name], as in SQLite and SQL Server
+  bool nested = false;    // as in PostgreSQL and DuckDB: a comment in a comment, and "--" up to a carriage return too. For others the first "*/" ends both
 };
 
 /// The words of a SQL text in lower case, one after the other, without comments and quoted parts. A ";" is a word.
@@ -93,10 +95,9 @@ class SqlWords {
         return ";";
       }
       if (StartsComment()) {
-        at_ = std::min(sql_.find('\n', at_), sql_.size());
+        at_ = std::min(sql_.find_first_of(quoting_.nested ? "\r\n" : "\n", at_), sql_.size());
       } else if (sql_.substr(at_).starts_with("/*")) {
-        const size_t end = sql_.find("*/", at_ + 2);
-        at_ = end == std::string_view::npos ? sql_.size() : end + 2;
+        SkipComment();
       } else if (c == '\'' || c == '"' || c == '`') {
         SkipQuoted(c, quoting_.escapes && c != '`');
       } else if (c == '[' && quoting_.brackets) {
@@ -140,6 +141,23 @@ class SqlWords {
   [[nodiscard]] bool StartsComment() const {
     if (!quoting_.escapes) return sql_.substr(at_).starts_with("--");
     return sql_[at_] == '#' || (sql_.substr(at_).starts_with("--") && (at_ + 2 == sql_.size() || std::isspace(static_cast<unsigned char>(sql_[at_ + 2])) != 0));
+  }
+
+  void SkipComment() {
+    int depth = 0;
+    do {
+      const std::string_view rest = sql_.substr(at_);
+      if (rest.starts_with("/*") && (depth == 0 || quoting_.nested)) {
+        ++depth;
+        at_ += 2;
+      } else if (rest.starts_with("*/")) {
+        --depth;
+        at_ += 2;
+      } else {
+        ++at_;
+      }
+    } while (depth > 0 && at_ < sql_.size());
+    at_ = std::min(at_, sql_.size());
   }
 
   /// From an opening quote to after the closing one. A quote inside is written twice, which reads as two quoted
@@ -214,18 +232,31 @@ inline bool IsSqliteMemory(std::string_view name) {
 
 /// Whether a statement may change something. Everything that is not plainly a question is taken for a change. A SELECT that
 /// calls a function with side effects is not told from any other: see CalledFunctions.
+inline bool MayChangeData(std::string_view sql, Quoting quoting) {
+  SqlWords words(sql, quoting);
+  std::string before, word = words.Next();
+  if (word != "with") return !OneOf(word, {"select", "values", "table", "from", "show", "explain", "describe", "desc", "summarize", "pragma"});
+  for (; !word.empty(); before = std::exchange(word, words.Next())) {
+    if (OneOf(word, {"insert", "update", "delete", "merge"}) || (before == "replace" && word == "into")) return true;
+  }
+  return false;
+}
+
 inline bool MayChangeData(std::string_view sql) {
-  const std::string first = SqlWords(sql).Next();
-  if (first != "with") return !OneOf(first, {"select", "values", "table", "from", "show", "explain", "describe", "desc", "summarize", "pragma"});
-  // Which quotes this database knows is not certain here, so a change that is there for any reading counts. One too
-  // many costs some reading, one too few would lose a change.
-  for (const bool escapes : {false, true}) {
-    for (const bool brackets : {false, true}) {
-      SqlWords words(sql, {escapes, brackets});
-      std::string before;
-      for (std::string word = words.Next(); !word.empty(); before = std::exchange(word, words.Next())) {
-        if (OneOf(word, {"insert", "update", "delete", "merge"}) || (before == "replace" && word == "into")) return true;
-      }
+  // Which comments and quotes this database knows is not certain here, so a change that is there for any reading counts. One
+  // too many costs some reading, one too few would lose a change. "--" starts a comment for all but MySQL, which wants a
+  // blank after it: the first word is not looked for its way, or a question below "--a note" would be read to its end.
+  bool with = false;
+  for (const bool nested : {false, true}) {
+    const std::string first = SqlWords(sql, {.nested = nested}).Next();
+    with = with || first == "with";
+    if (!OneOf(first, {"with", "select", "values", "table", "from", "show", "explain", "describe", "desc", "summarize", "pragma"})) return true;
+  }
+  for (int reading = 0; with && reading < 8; ++reading) {
+    SqlWords words(sql, {.escapes = (reading & 1) != 0, .brackets = (reading & 2) != 0, .nested = (reading & 4) != 0});
+    std::string before;
+    for (std::string word = words.Next(); !word.empty(); before = std::exchange(word, words.Next())) {
+      if (OneOf(word, {"insert", "update", "delete", "merge"}) || (before == "replace" && word == "into")) return true;
     }
   }
   return false;
@@ -249,12 +280,16 @@ inline bool HasSeveralStatements(std::string_view sql) {
   return !word.empty();
 }
 
-/// Whether a word stands in a SQL text, outside of quotes and comments.
+/// Whether a word stands in a SQL text, outside of quotes and comments: for a database that knows comments in comments, or
+/// for one that does not.
 inline bool Mentions(std::string_view sql, std::string_view wanted) {
-  SqlWords words(sql);
-  std::string word = words.Next();
-  while (!word.empty() && word != wanted) word = words.Next();
-  return !word.empty();
+  for (const bool nested : {false, true}) {
+    SqlWords words(sql, {.nested = nested});
+    for (std::string word = words.Next(); !word.empty(); word = words.Next()) {
+      if (word == wanted) return true;
+    }
+  }
+  return false;
 }
 
 /// The functions that a SQL text calls, by their names without a schema, in lower case.
@@ -273,9 +308,38 @@ inline std::vector<std::string> CalledFunctions(std::string_view sql) {
   return names;
 }
 
-/// The last statement of a SQL text, for a database that runs all of them and returns what the last one does.
+/// How DuckDB reads a SQL text.
+inline constexpr Quoting kDuckDbQuoting{.nested = true};
+
+/// The statements of a SQL text for DuckDB, each without the ";" at its end.
+inline std::vector<std::string_view> Statements(std::string_view sql) {
+  std::vector<std::string_view> statements;
+  SqlWords words(sql, kDuckDbQuoting);
+  size_t start = 0;
+  bool empty = true;
+  for (std::string word = words.Next(); !word.empty(); word = words.Next()) {
+    if (word != ";") {
+      empty = false;
+      continue;
+    }
+    if (!empty) statements.push_back(sql.substr(start, words.at() - 1 - start));
+    start = words.at();
+    empty = true;
+  }
+  if (!empty) statements.push_back(sql.substr(start));
+  return statements;
+}
+
+/// Whether a statement before the last one may change something. DuckDB runs all of them, and returns what the last one does.
+inline bool ChangesBeforeTheLast(std::string_view sql) {
+  auto statements = Statements(sql);
+  if (!statements.empty()) statements.pop_back();
+  return std::ranges::any_of(statements, [](std::string_view statement) { return !OneOf(SqlWords(statement, kDuckDbQuoting).Next(), {"set", "reset", "use", "load"}) && MayChangeData(statement, kDuckDbQuoting); });
+}
+
+/// The last statement of a SQL text for DuckDB, which runs all of them and returns what the last one does.
 inline std::string_view LastStatement(std::string_view sql) {
-  SqlWords words(sql);
+  SqlWords words(sql, kDuckDbQuoting);
   size_t start = 0, next = 0;
   for (std::string word = words.Next(); !word.empty(); word = words.Next()) {
     if (word == ";") {
@@ -288,8 +352,8 @@ inline std::string_view LastStatement(std::string_view sql) {
 }
 
 /// A SQL text without the ";" at its end and what follows that, for a database that puts it into brackets.
-inline std::string_view WithoutEnd(std::string_view sql) {
-  SqlWords words(sql);
+inline std::string_view WithoutEnd(std::string_view sql, Quoting quoting = kDuckDbQuoting) {
+  SqlWords words(sql, quoting);
   size_t end = std::string_view::npos;
   for (std::string word = words.Next(); !word.empty(); word = words.Next()) {
     end = word != ";" ? std::string_view::npos : std::min(end, words.at() - 1);
@@ -301,6 +365,13 @@ inline std::string_view WithoutEnd(std::string_view sql) {
 
 /// The databases this program treats differently, because their drivers do.
 enum class Dialect { kOther, kSqlite, kDuckDb, kPostgres, kMySql };
+
+/// Whether a statement may change data, using the comment and quoting rules of a known dialect when available.
+inline bool MayChangeData(std::string_view sql, Dialect dialect) {
+  if (dialect == Dialect::kSqlite) return MayChangeData(sql, {.brackets = true});
+  if (dialect == Dialect::kDuckDb) return MayChangeData(sql, {.nested = true});
+  return MayChangeData(sql);
+}
 
 /// From the name of a driver, or from what a database calls itself.
 inline Dialect DialectOf(std::string_view name) {
@@ -374,6 +445,19 @@ struct Target {
   std::string profile = {};
   /// The SQL opens files of its own with ATTACH. See Database::Open.
   bool attaches = false;
+  /// What a database that runs in this process may take of its memory, in bytes. Nothing is set for 0.
+  int64_t engine_bytes = 0;
+  /// What has set that aside. It goes with the last copy of this.
+  std::shared_ptr<const void> share = {};
+  /// A profile learns its engine and file only after connecting. Acquires the process's engine share
+  /// from the canonical file, and retains it with the shared Database.
+  std::function<arrow::Result<std::pair<int64_t, std::shared_ptr<const void>>>(std::string_view)> reserve_engine = {};
+  /// Says whether a statement may run, once it is known what the database is, and before anything is set aside for it.
+  std::function<arrow::Status(Dialect)> check_dialect = {};
+  /// How much that was, for who asked.
+  std::shared_ptr<std::atomic<int64_t>> granted = {};
+  /// Whether the profile has a limit or a directory of its own, for who asked. Known once the database is open.
+  std::shared_ptr<std::atomic<bool>> own_limits = {};
 };
 
 namespace detail {
@@ -399,6 +483,9 @@ inline FileUri ParseFileUri(std::string_view rest) {
 }
 
 }  // namespace detail
+
+/// A number of bytes as DuckDB reads it in its settings.
+inline std::string DuckDbMemory(int64_t bytes) { return std::to_string(bytes / 1024) + "KiB"; }
 
 /// Where a path leads: a whole path without links and dots, whether there is a file at its end yet or not. Nothing
 /// when that cannot be told.
@@ -457,6 +544,96 @@ inline std::string DriverOfProfile(const std::string& text) {
     if (bare.starts_with("driver=\"")) return std::string(std::string_view(bare).substr(8, bare.find('"', 8) - 8));
   }
   return {};
+}
+
+struct ProfileSettings {
+  std::string_view name;
+  bool loaded = false;
+  bool memory = false;
+  bool directory = false;
+};
+
+// The provider has no context argument. DatabaseInit calls it while this thread has its destination in scope;
+// if a manager invokes it on another thread, fail closed rather than use another profile's settings.
+inline thread_local ProfileSettings* active_profile_settings = nullptr;
+
+inline AdbcStatusCode CaptureProfile(const char* name, const char* paths, AdbcConnectionProfile* profile, AdbcError* error) {
+  if (!active_profile_settings || !name || active_profile_settings->name != name) return ADBC_STATUS_INVALID_STATE;
+  AdbcStatusCode status = AdbcProfileProviderFilesystem(name, paths, profile, error);
+  if (status != ADBC_STATUS_OK) return status;
+
+  ProfileSettings settings;
+  const auto collect = [&settings](const char** keys, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+      const std::string key = Lower(keys[i]);
+      settings.memory = settings.memory || key == "memory_limit" || key == "max_memory";
+      settings.directory = settings.directory || key == "temp_directory";
+    }
+  };
+  const char** keys = nullptr;
+  const char** values = nullptr;
+  const int64_t* integers = nullptr;
+  const double* doubles = nullptr;
+  size_t count = 0;
+  status = profile->GetOptions(profile, &keys, &values, &count, error);
+  if (status == ADBC_STATUS_OK) {
+    collect(keys, count);
+    status = profile->GetIntOptions(profile, &keys, &integers, &count, error);
+  }
+  if (status == ADBC_STATUS_OK) {
+    collect(keys, count);
+    status = profile->GetDoubleOptions(profile, &keys, &doubles, &count, error);
+  }
+  if (status == ADBC_STATUS_OK) {
+    collect(keys, count);
+    settings.name = active_profile_settings->name;
+    settings.loaded = true;
+    *active_profile_settings = settings;
+  } else {
+    profile->release(profile);
+  }
+  return status;
+}
+
+class CaptureProfileScope {
+ public:
+  explicit CaptureProfileScope(ProfileSettings* settings) : previous_(active_profile_settings) { active_profile_settings = settings; }
+  ~CaptureProfileScope() { active_profile_settings = previous_; }
+  CaptureProfileScope(const CaptureProfileScope&) = delete;
+  CaptureProfileScope& operator=(const CaptureProfileScope&) = delete;
+
+ private:
+  ProfileSettings* previous_;
+};
+
+/// Whether a SQL text may change how much memory a database in this process takes, or where DuckDB writes what does not fit.
+///
+/// The text is not taken apart for that: comments in comments, a line that ends at a carriage return and the like each hid
+/// a statement from this program that the database then ran. So one that has the name of such a setting and a word that
+/// sets something, anywhere and in any order, is taken for one that does. It may be harmless, and is refused all the same.
+/// To ask for the value is none: current_setting('memory_limit') is left out.
+inline bool ChangesMemory(Dialect dialect, std::string_view sql) {
+  if (dialect != Dialect::kDuckDb && dialect != Dialect::kSqlite) return false;
+  std::string text = Lower(sql);
+  if (dialect == Dialect::kSqlite) {  // which does what some of these say when it only explains them
+    const size_t name = text.find("heap_limit");
+    return name != std::string::npos && text.find("pragma") != std::string::npos && text.find_first_of("=(", name) != std::string::npos;
+  }
+  constexpr std::array<std::string_view, 3> kSettings{"memory_limit", "max_memory", "temp_directory"};
+  for (const std::string_view setting : kSettings) {
+    const std::string asked = "current_setting('" + std::string(setting) + "')";
+    for (size_t at = text.find(asked); at != std::string::npos; at = text.find(asked, at)) text.replace(at, asked.size(), "0");
+  }
+  // Whatever is no part of a plain name ends a word, blanks beyond ASCII among them.
+  const auto word = [&text](std::string_view wanted) {
+    const auto inside = [&text](size_t at) { return at < text.size() && (text[at] == '_' || (text[at] >= 'a' && text[at] <= 'z') || (text[at] >= '0' && text[at] <= '9')); };
+    for (size_t at = text.find(wanted); at != std::string::npos; at = text.find(wanted, at + 1)) {
+      if (!(at > 0 && inside(at - 1)) && !inside(at + wanted.size())) return true;
+    }
+    return false;
+  };
+  const auto has = [&text](std::string_view part) { return text.find(part) != std::string::npos; };
+  return std::ranges::any_of(kSettings, has) && (word("set") || word("reset") || word("pragma"));
 }
 
 inline arrow::Result<Target> ResolveTarget(std::string_view uri) {
@@ -603,6 +780,11 @@ class Database {
 
   AdbcDatabase* get() { return &database_; }
 
+  /// Tells `target` what its profile says about memory, also when another call has opened the database.
+  void Describe(const Target& target) const {
+    if (target.own_limits != nullptr) *target.own_limits = profile_settings_.memory || profile_settings_.directory;
+  }
+
  private:
   friend class Connection;
   Database() = default;
@@ -647,6 +829,9 @@ class Database {
 
   arrow::Status Init(const Target& target, const std::string* driver, bool* driver_missing) {
     profile_ = target.profile;
+    engine_bytes_ = target.engine_bytes;
+    share_ = target.share;
+    reserve_engine_ = target.reserve_engine;
     Problem problem;
     ARROW_RETURN_NOT_OK(problem.ToStatus(AdbcDatabaseNew(&database_, problem.slot()), "Could not start ADBC"));
     live_ = true;
@@ -665,27 +850,47 @@ class Database {
     for (const auto& [name, value] : target.options) {
       ARROW_RETURN_NOT_OK(problem.ToStatus(AdbcDatabaseSetOption(&database_, name.c_str(), value.c_str(), problem.slot()), "Could not set the source"));
     }
-    const AdbcStatusCode code = AdbcDatabaseInit(&database_, problem.slot());
+    if (!profile_.empty()) {
+      ARROW_RETURN_NOT_OK(problem.ToStatus(AdbcDriverManagerDatabaseSetProfileProvider(&database_, CaptureProfile, problem.slot()), "Could not set the profile provider"));
+    }
+    AdbcStatusCode code;
+    if (profile_.empty()) {
+      code = AdbcDatabaseInit(&database_, problem.slot());
+    } else {
+      profile_settings_.name = std::string_view(profile_).substr(std::string_view("profile://").size());
+      CaptureProfileScope capture(&profile_settings_);
+      code = AdbcDatabaseInit(&database_, problem.slot());
+    }
     // The driver manager loads the driver here. Any failure but a missing driver is the database's: most
     // drivers connect here, or open the file.
     *driver_missing = DriverIsMissing(problem, code);
     if (*driver_missing && driver != nullptr) {
       return problem.ToStatus(code, "There is no '" + *driver + "' driver on this machine (`dbc install " + *driver + "` gets one)");
     }
+    if (code == ADBC_STATUS_OK && !profile_.empty() && !profile_settings_.loaded) {
+      return arrow::Status::Invalid("Could not verify the settings of ", profile_);
+    }
     return Told(problem, code, "Could not open the database");
   }
 
   std::unique_ptr<detail::Hold> hold_;  // given back when the database has been released
+  std::shared_ptr<const void> share_;  // what is set aside for `engine_bytes_`: until then as well, whichever call ends first
   AdbcDatabase database_{};
   bool live_ = false;
   std::mutex connecting_;  // ADBC allows one thread at a time in a database, and connecting is a call into it
   std::optional<Dialect> dialect_;  // known from the first connection on
   std::string driver_;
   std::string profile_;
+  ProfileSettings profile_settings_;
+  std::function<arrow::Result<std::pair<int64_t, std::shared_ptr<const void>>>(std::string_view)> reserve_engine_;
+  int64_t engine_bytes_ = 0;
 };
 
 /// With the drivers before this version a load into a table that is there is no transaction. One that fails leaves its rows.
 inline constexpr int kOldestDuckDb = 2;
+
+/// What SQLite may take, for all its connections in this process.
+inline constexpr int64_t kSqliteBytes = 64'000'000;
 
 /// One connection. It keeps its database open for as long as it lives.
 class Connection {
@@ -697,7 +902,7 @@ class Connection {
     if (live_) AdbcConnectionRelease(&connection_, ignored.slot());
   }
 
-  static arrow::Result<std::unique_ptr<Connection>> Open(std::shared_ptr<Database> database) {
+  static arrow::Result<std::unique_ptr<Connection>> Open(std::shared_ptr<Database> database, const std::function<arrow::Status(Dialect)>& check_dialect = {}) {
     std::unique_ptr<Connection> connection(new Connection(std::move(database)));
     Database& source = *connection->database_;
     Problem problem;
@@ -715,7 +920,20 @@ class Connection {
       }
       source.dialect_ = dialect;
     }
+    if (check_dialect) ARROW_RETURN_NOT_OK(check_dialect(*source.dialect_));
+    if (source.engine_bytes_ == 0 && source.reserve_engine_) {
+      if (source.dialect_ == Dialect::kDuckDb) {
+        std::string file = connection->TextOf("select path from duckdb_databases() where database_name = current_database()");
+        if (!file.empty()) file = CanonicalPath(file);
+        ARROW_ASSIGN_OR_RAISE(auto reservation, source.reserve_engine_(file));
+        source.engine_bytes_ = reservation.first;
+        source.share_ = std::move(reservation.second);
+      } else if (source.dialect_ == Dialect::kSqlite) {
+        source.engine_bytes_ = kSqliteBytes;
+      }
+    }
     if (source.dialect_ == Dialect::kSqlite) connection->Execute("PRAGMA busy_timeout = 5000");  // two calls may want to write to one file
+    if (source.engine_bytes_ > 0) ARROW_RETURN_NOT_OK(connection->Limit(source.engine_bytes_, source.profile_));
     return connection;
   }
 
@@ -789,13 +1007,35 @@ class Connection {
  private:
   explicit Connection(std::shared_ptr<Database> database) : database_(std::move(database)) {}
 
-  /// Runs a statement that sets something. Where the database has no such setting, nothing is lost.
-  void Execute(const char* sql) {
+  /// Tells a database that runs in this process how much memory it may take. The others are not asked.
+  ///
+  /// SQLite keeps 2 MB of a file for each connection, and no more. A database in memory is all in memory, and so is
+  /// what a statement sorts or groups there. Its limit is one for all its connections in this process, and a statement
+  /// can lower it, but not raise it.
+  ///
+  /// DuckDB that is named by a URI has its limit from the options that it is opened with. The one behind a profile is
+  /// told here, unless the profile says it: what stands there is the operator's. A profile can keep a database from being
+  /// told. One without limits is not used then.
+  arrow::Status Limit(int64_t bytes, const std::string& profile) {
+    if (dialect() == Dialect::kSqlite) Execute(("PRAGMA hard_heap_limit = " + std::to_string(bytes)).c_str());
+    if (dialect() != Dialect::kDuckDb || profile.empty()) return arrow::Status::OK();
+    bool told = database_->profile_settings_.memory || Execute(("SET memory_limit = '" + DuckDbMemory(bytes) + "'").c_str());
+    // With enable_external_access = false the directory stays as it is, and nothing may be written to it.
+    told = told && (database_->profile_settings_.directory || Execute("SET temp_directory = ''") || Execute("SET max_temp_directory_size = '0KB'"));
+    if (told) return arrow::Status::OK();
+    return arrow::Status::Invalid("The settings of ", profile, " keep this server from limiting the memory of DuckDB, or from telling it to write nothing to a temporary directory. Whoever runs this server can put both into ",
+                                  "the [Options] of the profile, for example memory_limit = \"1GB\" and temp_directory = \"\"");
+  }
+
+  /// Runs a statement that sets something, and says whether the database has done so.
+  bool Execute(const char* sql) {
     Problem ignored;
     AdbcStatement statement{};
-    if (AdbcStatementNew(&connection_, &statement, ignored.slot()) != ADBC_STATUS_OK) return;
-    if (AdbcStatementSetSqlQuery(&statement, sql, ignored.slot()) == ADBC_STATUS_OK) (void)AdbcStatementExecuteQuery(&statement, nullptr, nullptr, ignored.slot());
+    if (AdbcStatementNew(&connection_, &statement, ignored.slot()) != ADBC_STATUS_OK) return false;
+    const bool done = AdbcStatementSetSqlQuery(&statement, sql, ignored.slot()) == ADBC_STATUS_OK &&
+                      AdbcStatementExecuteQuery(&statement, nullptr, nullptr, ignored.slot()) == ADBC_STATUS_OK;
     AdbcStatementRelease(&statement, ignored.slot());
+    return done;
   }
 
   std::shared_ptr<Database> database_;
@@ -876,7 +1116,7 @@ inline arrow::Result<std::shared_ptr<Database>> Database::Open(const Target& tar
     detail::Places::Profile learnt;
     {
       // The connection keeps the database through a pointer that does not own it.
-      ARROW_ASSIGN_OR_RAISE(const auto connection, Connection::Open(std::shared_ptr<Database>(opened.get(), [](Database*) {})));
+      ARROW_ASSIGN_OR_RAISE(const auto connection, Connection::Open(std::shared_ptr<Database>(opened.get(), [](Database*) {}), target.check_dialect));
       learnt.duckdb = connection->dialect() == Dialect::kDuckDb;
       if (learnt.duckdb) learnt.file = connection->TextOf("select path from duckdb_databases() where database_name = current_database()");
     }

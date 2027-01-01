@@ -96,6 +96,79 @@ def test_a_batch_is_answered_with_a_batch(server):
     assert server.read()["error"]["code"] == -32600
 
 
+def test_the_answers_of_a_batch_count_as_memory(start):
+    """They are kept until the last of them is there. A call whose answer there is no memory for is answered with an error."""
+    server = start("--max-held-bytes", 700_000, "--max-result-bytes", 700_000)
+    handshake(server, "2025-03-26")
+    rows = "with recursive n(i) as (select 0 union all select i + 1 from n limit 100) select i, hex(randomblob(40)) as body from n"
+    arguments = {"uri": "sqlite://", "sql": rows, "previewRows": 50}
+    server.send([{"jsonrpc": "2.0", "id": call, "method": "tools/call", "params": {"name": "query_database", "arguments": arguments}} for call in range(600)])
+    answers = server.read(timeout=180)
+    assert sorted(answer["id"] for answer in answers) == list(range(600))
+    lost = [answer for answer in answers if "error" in answer]
+    assert lost and all(answer["error"]["code"] == -32000 and "more memory than the server allows" in answer["error"]["message"] and "may have run" in answer["error"]["message"] for answer in lost), lost[:1]
+    assert sum(len(json.dumps(answer, separators=(",", ":"))) for answer in answers if "result" in answer) < 1_400_000  # the two limits together
+    server.send([{"jsonrpc": "2.0", "id": "after", "method": "ping"}])  # the memory of the batch is free again
+    assert server.read() == [{"jsonrpc": "2.0", "id": "after", "result": {}}]
+
+
+def test_batch_answer_refusal_keeps_invalid_id_null(start):
+    server = start("--max-held-bytes", 150_075, "--max-result-bytes", 150_075)
+    handshake(server, "2025-03-26")
+    large_ids = ["x" * 100_000 for _ in range(3)]
+    requests = [{"jsonrpc": "2.0", "id": request_id, "method": "ping"} for request_id in large_ids]
+    requests.append({"jsonrpc": "2.0", "id": {"not": "a valid request id"}, "method": "ping"})
+    server.send(requests)
+    answers = server.read()
+    assert [answer["id"] for answer in answers[:3]] == large_ids
+    assert answers[-1]["id"] is None and answers[-1]["error"]["code"] == -32000
+
+
+def test_batch_refuses_too_many_messages_before_dispatch(server):
+    handshake(server, "2025-03-26")
+    ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+    server.send([ping] + [5] * 4096)
+    refused = server.read()
+    assert refused["id"] is None and refused["error"]["code"] == -32600 and "none were run" in refused["error"]["message"]
+    server.send([ping])
+    assert server.read() == [{"jsonrpc": "2.0", "id": 1, "result": {}}]
+
+
+def test_batch_request_reservation_cannot_exceed_limit(server):
+    handshake(server, "2025-03-26")
+    call = {"jsonrpc": "2.0", "id": "call", "method": "tools/call", "params": {"name": "query_database", "arguments": ONE}}
+    note = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+    server.send([call, {**note, "padding": "x" * (49 << 20)}] + [note] * 4094)
+    answers = server.read(timeout=180)
+    assert len(answers) == 1 and answers[0]["id"] == "call"
+    assert answers[0]["error"]["code"] == -32000 and "did not run" in answers[0]["error"]["message"]
+
+
+def test_replacement_does_not_claim_a_ping_ran(start):
+    server = start("--max-held-bytes", 128, "--max-result-bytes", 128)
+    handshake(server, "2025-03-26")
+    request_id = "x" * 1000
+    server.send([{"jsonrpc": "2.0", "id": request_id, "method": "ping"}])
+    answer, = server.read()
+    assert answer["id"] == request_id and answer["error"]["code"] == -32000
+    assert "may have run" in answer["error"]["message"] and "This call ran" not in answer["error"]["message"]
+
+
+def test_requests_that_wait_are_bounded(server):
+    """Calls are kept until they are answered. Once their messages take 64 MiB in all, the next one is not taken."""
+    handshake(server, "2025-11-25")
+    endless = "with recursive n(i) as (select 1 union all select i + 1 from n) select count(*) as c from n -- " + "x" * (40 << 20)
+    call = lambda number: {"jsonrpc": "2.0", "id": number, "method": "tools/call", "params": {"name": "query_database", "arguments": {"uri": "sqlite://", "sql": endless}}}
+    server.send(call(1))
+    server.send(call(2))
+    refused = server.read(timeout=60)
+    assert refused["id"] == 2 and refused["error"]["code"] == -32000 and "did not run" in refused["error"]["message"], refused
+    server.send({key: value for key, value in call(0).items() if key != "id"})  # a notification gets no answer, refused or not
+    server.send({"jsonrpc": "2.0", "id": 3, "method": "ping"})  # what is answered at once still is
+    assert server.read(timeout=60)["id"] == 3
+    server.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})
+
+
 def test_a_batch_does_not_hold_anything_up(server, gate):
     """The calls in a batch run side by side, and what is sent after it is answered while they do."""
     handshake(server, "2025-03-26")
@@ -377,6 +450,131 @@ def test_options(start):
     assert json.dumps(wide.result("server/discover")["capabilities"])  # and it serves
 
 
+# What --memory-limit sets aside for the process itself (kProvisionalFixedOverheadBytes), and the least that a limit may be
+# which the server works out from it (kSmallestDerivedLimit).
+OVERHEAD, LEAST = 256 << 20, 16 << 20
+COUNTING = "with recursive n(i) as (select 0 union all select i + 1 from n limit {}) select i from n"  # 8 bytes a row
+
+
+def limited(*options):
+    """A server with these options whose input ends at once: how it left, and all that it said on stderr."""
+    ran = subprocess.run([str(BINARY), *map(str, options)], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+    assert ran.stdout == "", options
+    return ran.returncode, ran.stderr
+
+
+def not_started(*options) -> str:
+    """Why a server with these options does not start: the message before the usage text."""
+    code, said = limited(*options)
+    message, _, usage = said.partition("\n\n")
+    assert code == 2 and message.startswith("arrow_mcp_server: ") and usage.startswith("Usage: arrow_mcp_server [options]\n"), (options, code, said)
+    return message.removeprefix("arrow_mcp_server: ")
+
+
+def memory_line(ceiling, what) -> str:
+    return f"arrow_mcp_server: --memory-limit {ceiling} {what}, with {OVERHEAD} bytes set aside for the process itself.\n"
+
+
+def test_a_memory_limit_alone_sets_both_limits(start):
+    """Of what --memory-limit leaves beyond the process itself, all handles get four parts and one result one. stderr says so, once."""
+    gibibyte = 1 << 30
+    assert limited("--memory-limit", gibibyte) == (0, memory_line(gibibyte, "sets --max-held-bytes 644245095 and --max-result-bytes 161061273"))
+    assert 644245095 + 161061273 + OVERHEAD == gibibyte and 161061273 == (gibibyte - OVERHEAD) // 5
+    # Without the option nothing is said, whatever the two limits are.
+    assert limited() == (0, "") and limited("--max-held-bytes", 430_000_000, "--max-result-bytes", 100_000_000) == (0, "")
+
+    # A result of less than 16 MiB is not worked out: the smallest limit that is divided, and one byte less.
+    smallest = OVERHEAD + 5 * LEAST
+    assert limited("--memory-limit", smallest) == (0, memory_line(smallest, f"sets --max-held-bytes {4 * LEAST} and --max-result-bytes {LEAST}"))
+    assert not_started("--memory-limit", smallest - 1) == (
+        f"--memory-limit {smallest - 1} is too small: after the {OVERHEAD} bytes set aside for the process itself it leaves {5 * LEAST - 1}, "
+        f"and --max-held-bytes and --max-result-bytes are worked out only from {5 * LEAST} or more. Give --memory-limit {smallest} or more, or give those two options as well"
+    )
+    assert f"after the {OVERHEAD} bytes set aside for the process itself it leaves 0, and" in not_started("--memory-limit", OVERHEAD - 1)
+
+    # The limits that were worked out are the ones in force: 24 MB of rows are cut at the 16 MiB of one result.
+    server = start("--memory-limit", smallest)
+    cut = server.ok("query_database", {"uri": "sqlite://", "sql": COUNTING.format(3_000_000), "maxRows": 3_000_000})
+    assert cut["structuredContent"]["truncated"] is True and 8_000_000 < cut["structuredContent"]["byteSize"] <= LEAST, cut["structuredContent"]["byteSize"]
+    assert "cut at this server's limit of 16.8 MB" in text_of(cut)
+    assert server.close() == 0 and server.stderr() == memory_line(smallest, f"sets --max-held-bytes {4 * LEAST} and --max-result-bytes {LEAST}")
+
+
+def test_a_memory_limit_is_a_whole_number_of_bytes():
+    for wrong in ("soon", "", "0", "-1", "1GiB", "1e9", "0x40000000", str(2**60 + 1), str(2**63)):
+        assert not_started("--memory-limit", wrong) == f"--memory-limit needs a whole number from 1 to {2**60}", wrong
+    usage = subprocess.run([str(BINARY), "--help"], capture_output=True, text=True).stdout
+    assert "  --memory-limit N " in usage and f"{OVERHEAD >> 20} MiB of it are set aside for the process" in usage
+    # Given twice, the last one counts, as with the other options.
+    assert limited("--memory-limit", 1, "--memory-limit", 1 << 30)[1].startswith("arrow_mcp_server: --memory-limit 1073741824 sets ")
+
+
+def test_limits_that_do_not_fit_into_the_memory_limit_stop_the_server():
+    """Both limits and what the process itself is given have to fit. The server does not start otherwise, and says which numbers to change."""
+    held, result = 430_000_000, 100_000_000
+    whole = held + result + OVERHEAD
+    fits = memory_line(whole, f"has room for the given --max-held-bytes {held} and --max-result-bytes {result}")
+    assert limited("--memory-limit", whole, "--max-held-bytes", held, "--max-result-bytes", result) == (0, fits)
+    assert limited("--max-result-bytes", result, "--max-held-bytes", held, "--memory-limit", whole) == (0, fits)  # in any order
+    assert limited("--memory-limit", whole + 1, "--max-held-bytes", held, "--max-result-bytes", result)[0] == 0  # it need not be used up
+
+    def too_much(ceiling, over):
+        return (f"--max-held-bytes {held} plus --max-result-bytes {result} plus the {OVERHEAD} bytes set aside for the process itself is {whole}, "
+                f"which is more than --memory-limit {ceiling}. Lower those two by {over} between them, or give --memory-limit {whole} or more")
+
+    assert not_started("--memory-limit", whole - 1, "--max-held-bytes", held, "--max-result-bytes", result) == too_much(whole - 1, 1)
+    assert not_started("--max-held-bytes", held, "--memory-limit", whole - 1, "--max-result-bytes", result) == too_much(whole - 1, 1)
+    assert not_started("--memory-limit", 1000, "--max-held-bytes", held, "--max-result-bytes", result) == too_much(1000, whole - 1000)  # less than the process itself
+    # Limits that are given may be as small as they like.
+    assert limited("--memory-limit", OVERHEAD + 2, "--max-held-bytes", 1, "--max-result-bytes", 1) == (0, memory_line(OVERHEAD + 2, "has room for the given --max-held-bytes 1 and --max-result-bytes 1"))
+    assert "is 268435458, which is more than --memory-limit 268435457." in not_started("--memory-limit", OVERHEAD + 1, "--max-held-bytes", 1, "--max-result-bytes", 1)
+    # One result has no more than all handles, with this option as without, and that is what counts.
+    assert limited("--memory-limit", OVERHEAD + 2000, "--max-held-bytes", 1000, "--max-result-bytes", 5000) == (
+        0, memory_line(OVERHEAD + 2000, "has room for the given --max-held-bytes 1000 and --max-result-bytes 1000"))
+    assert "plus --max-result-bytes 1000 (which can be no more than --max-held-bytes) plus the " in not_started("--memory-limit", OVERHEAD + 1999, "--max-held-bytes", 1000, "--max-result-bytes", 5000)
+
+
+def test_a_memory_limit_with_one_limit_gives_the_other_the_rest(start):
+    """The limit that was not given gets what is left: 16 MiB or more, and for all handles no less than one result has."""
+    held = 300 << 20
+    ceiling = OVERHEAD + held + LEAST
+    assert limited("--memory-limit", ceiling, "--max-held-bytes", held) == (0, memory_line(ceiling, f"sets --max-result-bytes {LEAST} next to the given --max-held-bytes {held}"))
+    assert not_started("--max-held-bytes", held, "--memory-limit", ceiling - 1) == (
+        f"--memory-limit {ceiling - 1} leaves {LEAST - 1} bytes for --max-result-bytes after --max-held-bytes {held} and the {OVERHEAD} bytes set aside for the process itself, "
+        f"and {LEAST} or more are needed. Lower --max-held-bytes, or give --memory-limit {ceiling} or more"
+    )
+    assert f"--memory-limit {held} leaves 0 bytes for --max-result-bytes after" in not_started("--max-held-bytes", held, "--memory-limit", held)
+    # Not the default of the other limit: 1.55 GiB for a result would not fit here, nor 6.2 GiB of handles below.
+    assert ceiling < 1 << 30
+    # A result can have no more than all handles, so where those were given little, that much is enough to be left for it.
+    for ceiling in (1 << 30, OVERHEAD + 2000):
+        assert limited("--memory-limit", ceiling, "--max-held-bytes", 1000) == (0, memory_line(ceiling, "sets --max-result-bytes 1000 next to the given --max-held-bytes 1000"))
+    assert "leaves 999 bytes for --max-result-bytes after --max-held-bytes 1000 and" in (less := not_started("--memory-limit", OVERHEAD + 1999, "--max-held-bytes", 1000))
+    assert less.endswith(f"and 1000 or more are needed. Lower --max-held-bytes, or give --memory-limit {OVERHEAD + 2000} or more")
+
+    result = 7 << 30  # more than the 6.2 GiB that all handles have when nothing is said
+    ceiling = OVERHEAD + 2 * result
+    assert limited("--memory-limit", ceiling, "--max-result-bytes", result) == (0, memory_line(ceiling, f"sets --max-held-bytes {result} next to the given --max-result-bytes {result}"))
+    assert not_started("--memory-limit", ceiling - 1, "--max-result-bytes", result) == (
+        f"--memory-limit {ceiling - 1} leaves {result - 1} bytes for --max-held-bytes after --max-result-bytes {result} and the {OVERHEAD} bytes set aside for the process itself, "
+        f"and {result} or more are needed (a result is held as a handle, so all handles cannot have less than one). Lower --max-result-bytes, or give --memory-limit {ceiling} or more"
+    )
+    result = 9_000_000
+    ceiling = OVERHEAD + result + LEAST
+    assert limited("--memory-limit", ceiling, "--max-result-bytes", result) == (0, memory_line(ceiling, f"sets --max-held-bytes {LEAST} next to the given --max-result-bytes {result}"))
+    assert not_started("--memory-limit", ceiling - 1, "--max-result-bytes", result) == (
+        f"--memory-limit {ceiling - 1} leaves {LEAST - 1} bytes for --max-held-bytes after --max-result-bytes {result} and the {OVERHEAD} bytes set aside for the process itself, "
+        f"and {LEAST} or more are needed. Lower --max-result-bytes, or give --memory-limit {ceiling} or more"
+    )
+
+    # The 16 MiB of handles are in force: each result is 7.2 MB and whole, and the third does not fit next to the two before it.
+    server = start("--memory-limit", ceiling, "--max-result-bytes", result)
+    found = [server.ok("query_database", {"uri": "sqlite://", "sql": COUNTING.format(900_000)})["structuredContent"] for _ in range(3)]
+    assert all(one["truncated"] is False and 7_200_000 <= one["byteSize"] < 8_000_000 for one in found), [one["byteSize"] for one in found]
+    assert "Unknown or expired" in server.refused("export_handle_jsonld", {"handleId": found[0]["handleId"], "maxRows": 1})  # the oldest went
+    assert all(server.ok("export_handle_jsonld", {"handleId": one["handleId"], "maxRows": 1}) for one in found[1:])
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="needs /proc")
 def test_drivers_written_in_go_find_their_setting(start):
     """Go reads GODEBUG from the environment that the process began with, so the server starts over with it. cpp/README.md says what it is for."""
@@ -433,3 +631,29 @@ def test_a_cancelled_call_is_not_waited_for_when_the_input_ends(start, tmp_path)
     server.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": call}})
     assert server.ok("query_database", ONE)  # the server has read the cancellation by now
     assert server.close(timeout=120) == 0 and "1 call was cancelled and had not stopped when the server left." in server.stderr()
+
+
+def test_the_limits_without_an_option_are_those_of_8_gib():
+    """The usage text says what a server has that was told nothing, and --memory-limit works out the same from 8 GiB."""
+    usage = subprocess.run([str(BINARY), "--help"], capture_output=True, text=True, timeout=20).stdout
+    assert "was cut. Default 1.55 GiB." in usage and "go first. Default 6.2 GiB." in usage
+    budget = (8 << 30) - OVERHEAD
+    assert (round(budget // 5 / 2**30, 2), round((budget - budget // 5) / 2**30, 2)) == (1.55, 6.2)
+    assert limited("--memory-limit", 8 << 30) == (0, memory_line(8 << 30, f"sets --max-held-bytes {budget - budget // 5} and --max-result-bytes {budget // 5}"))
+
+
+@pytest.mark.parametrize("inherited_debug", ["schedtrace=0", "schedtrace=2147483647"])
+def test_arrow_takes_its_memory_from_the_system(start, monkeypatch, inherited_debug):
+    """Its own allocator keeps much more than is in use. Whoever names one in the environment gets that."""
+    monkeypatch.setenv("GODEBUG", inherited_debug)
+
+    def pool(env) -> str:
+        server = start(env={"GODEBUG": "", **env})
+        server.ok("query_database", ONE)
+        with open(f"/proc/{server.process.pid}/environ", "rb") as environment:
+            found = [entry for entry in environment.read().split(b"\0") if entry.startswith(b"ARROW_DEFAULT_MEMORY_POOL=")]
+        return b"".join(found).decode().partition("=")[2]
+
+    if "ARROW_DEFAULT_MEMORY_POOL" not in os.environ:
+        assert pool({}) == "system"
+    assert pool({"ARROW_DEFAULT_MEMORY_POOL": "mimalloc"}) == "mimalloc"
