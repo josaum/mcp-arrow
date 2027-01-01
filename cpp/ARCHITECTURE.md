@@ -1,0 +1,134 @@
+# Architecture of `arrow_mcp_server`
+
+This document explains how the server is put together and why. It is for someone who is about to change the code or has to judge whether a design decision still holds. For how to build, configure and use the server, see the [README](README.md); for the wire format of handles, see [docs/data-plane.md](../docs/data-plane.md).
+
+## What it is for
+
+A language model is good at deciding which data to look at and poor at carrying it. The server lets a model run SQL, read files and load tables while the rows themselves never pass through the model's context:
+
+- A tool call returns a short **summary** (row count, schema, a few preview rows) and a **handle**.
+- The rows stay in the server. A client fetches them over a separate **data plane**, or passes the handle to the next tool.
+
+Goals, in the order they win when they conflict:
+
+1. **Do not corrupt or silently lose data.** A value that cannot be carried faithfully is refused with a message that says how to ask for it differently.
+2. **Open only what the operator listed.** The model chooses among sources; it does not add any.
+3. **Stay up.** Bad input, a stuck driver or a client that walks away must not end the process or block other calls.
+4. **Be fast** for large results: columnar from the driver to the client, no JSON in between.
+
+## The parts
+
+```mermaid
+flowchart LR
+    subgraph host["MCP host"]
+        model["Model"]
+        client["Data client"]
+    end
+
+    subgraph server["arrow_mcp_server (one process)"]
+        stdio["stdio loop<br/>JSON-RPC, cancellation"]
+        calls["Running calls<br/>8 worker threads"]
+        tools["Tools<br/>query / scan / ingest / export"]
+        store["Handle store<br/>leases, eviction"]
+        pool["Budget pool<br/>memory limit"]
+        flight["Flight service"]
+        shm["Sealed memfd<br/>+ claim socket"]
+    end
+
+    adbc[("Databases<br/>via ADBC drivers")]
+    files[("S3, Azure, disk<br/>Parquet, IPC, CSV")]
+
+    model -- "tool call" --> stdio
+    stdio --> calls --> tools
+    tools -- "summary + handle" --> stdio
+    tools --> adbc
+    tools --> files
+    tools --> store
+    store --- pool
+    store --> flight
+    store --> shm
+    flight -- "Arrow batches" --> client
+    shm -- "file descriptor" --> client
+```
+
+Almost everything is in one translation unit, `src/arrow_mcp_server.cpp`, divided by banner comments. The headers hold what has unit tests of its own.
+
+| Part | Where | What it does |
+|---|---|---|
+| stdio loop | `arrow_mcp_server.cpp`, "stdio" | Reads newline-delimited JSON-RPC, answers handshakes and pings itself, hands tool calls to workers, hears cancellations and signals. |
+| Running calls | `RunningCalls` | Eight worker threads. A cancelled call that a driver will not let go of gets a replacement thread, so others do not wait for it. |
+| Tools | "MCP" section, `class Server` | Argument checking, the source allow-list, the four tools, the text and JSON-LD of an answer. |
+| Databases | `include/adbc_session.hpp`, "ADBC" section | Opens connections by driver name or profile, runs a statement, imports the result stream, cancels. |
+| Loading | `include/adbc_ingest.hpp` | Plans how a table's types fit the destination, rewrites what Arrow or a driver cannot carry, binds the stream, commits or rolls back. |
+| Files | "object storage" section | Finds files with Arrow's dataset layer, reads Parquet and IPC batch by batch with Arrow's readers, unifies differing schemas. |
+| Result limits | `include/result_limits.hpp` | Cuts a result at rows or bytes and says so. |
+| Handle store | `HandleStore`, "handles" section | Keeps tables under 80-bit random ids with leases; evicts the oldest; a reaper thread drops expired ones. |
+| Memory | `BudgetPool`, "memory" section | Arrow's pool behind a limit; asks the store to make room before refusing. |
+| Data plane | "Flight" section, `SentRows`, memfd code | Serves a handle over Arrow Flight, or as a sealed memfd handed over a Unix socket. |
+| JSON-LD | `include/jsonld_arrow.hpp` | Writes rows as JSON (previews) and as JSON-LD 1.1, and checks that a context fits the table. |
+
+## One call, end to end
+
+`query_database` with a client that supports the data-plane extension:
+
+1. **Read.** The stdio loop parses the line and checks the protocol version in use for this client.
+2. **Dispatch.** The call goes to a worker with a stop token. A later `notifications/cancelled` with its id requests the stop.
+3. **Allow.** `CheckSource` compares the URI with the operator's `--allow` list. SQL for an in-process engine is also checked, because SQL can open files.
+4. **Run.** The statement runs through ADBC. Batches arrive as an Arrow C stream and are collected until `maxRows` or `--max-result-bytes`; a statement that is cut is cancelled in the database.
+5. **Check.** Driver-specific faults are looked for (see "Decisions" below). A result that cannot be trusted is refused.
+6. **Hold.** The table becomes a handle. If the client can map memory, the table is copied into a sealed memfd first and the handle points into it.
+7. **Answer.** The model gets the summary text; `structuredContent` carries the same as JSON-LD; the extension's envelope in `_meta` tells the client how to fetch.
+8. **Fetch.** The client claims the memfd or calls Flight `DoGet` with the handle id. Neither path goes through the stdio loop.
+
+`ingest_arrow_handle` runs the other way: it resolves a handle (its own, or another server's, which it claims or fetches and validates in full), plans the types, and binds the stream inside a transaction where the database has one.
+
+## Decisions and their costs
+
+**Refuse rather than repair silently.** Several drivers and Arrow itself mishandle particular values: SQLite infers a column's type per batch and rounds numbers next to text; DuckDB's unsigned 128-bit integers overflow; a Parquet row group without rows can end the process. Each case has a detection and a message that names a way around it. The cost is that some queries fail that other tools would answer wrongly.
+
+**One process, drivers loaded into it.** Simple to deploy, and results move without a copy between driver and store. The cost: a driver's memory and threads are the server's, a driver that cannot be interrupted occupies a thread until it returns, and a crash in a driver is a crash of the server. The Flight SQL driver's Go runtime once stalled under load; the server now re-executes itself once at start with a runtime setting that avoids it.
+
+**Handles are bearer references.** Whoever knows a handle id can fetch its rows from Flight unless `--private-tickets` is set. Flight listens on loopback without TLS by default; a Unix socket restricts it to one user. This keeps hosts and other servers simple at the cost of relying on the machine's boundaries.
+
+**The allow-list is compared as text, conservatively.** A URI is refused if it is not written plainly enough to check (`..`, percent-escapes of separators) or carries a parameter that could redirect it. Relative entries are made absolute at start; entries containing `..` are refused. The cost is that some harmless spellings are refused.
+
+**Files are read by the server's own loop, not Arrow's scanner.** The scanner reads ahead by row count regardless of size. Reading batch by batch lets the memory limit apply; it costs code that Arrow would otherwise provide.
+
+**No encoder from JSON-LD, no shape validation.** The server describes tables and refuses contexts that would make readers drop data. It does not parse JSON-LD into Arrow or check SHACL.
+
+The README's "Notes on the design" lists further points, including the Arrow 27 workarounds.
+
+## Memory: what is bounded and what is not
+
+Two options bound data: `--max-result-bytes` for one result and `--max-held-bytes` for all handles. `BudgetPool` enforces their sum on what Arrow allocates through it, evicting old handles to make room.
+
+**Known gap.** The process takes more than that sum. Measured once on a 4-core Linux machine with limits of 100 MB and 430 MB:
+
+| Situation | Peak resident memory |
+|---|---|
+| Idle, no driver loaded | 41 MB |
+| One client scanning files | about 1.1 GB |
+| A 20M-row sort in DuckDB | about 1.4 GB |
+| Ten calls at once, shared memory | 1.6 to 1.8 GB |
+
+The causes found were DuckDB's own working memory, Arrow's allocator (huge pages and freed memory it keeps), database results and shared-memory copies that are outside the pool, and tables that are still being fetched. Work on a single enforced ceiling is in progress; until it lands, the README's advice to allow two to three times the sum stands.
+
+## Cancellation and shutdown
+
+- **A cancelled call** has its statement cancelled in the database and its load rolled back. It keeps no handle, whenever the cancellation arrives.
+- **End of input:** running calls are answered, clients finish fetching, exit code 0. Calls still running after `--drain-seconds` are stopped and the exit code is 1. Calls the client had already cancelled are not waited for.
+- **SIGTERM or SIGINT:** calls are stopped at once; sockets are removed in every case.
+
+## How it is tested
+
+- **Unit tests** (`tests/test_*.cpp`) for the three headers.
+- **Server tests** (`tests/test_*.py`, about 270) start the real binary and speak JSON-RPC to it, against SQLite, DuckDB, PostgreSQL, MySQL, Flight SQL, and S3 and Azure emulators.
+- **Client tests** in `python/tests` and `test/` check that the Python and TypeScript clients read the same rows.
+- **CI** builds with GCC and Clang with warnings as errors, runs the suite under AddressSanitizer and UBSan, runs the unit tests under ThreadSanitizer, and fails below 95% line coverage of the server.
+
+## Known limitations
+
+- Linux only: sealed memfds and the claim socket have no equivalent elsewhere yet.
+- A legacy JSON-RPC batch is answered only when its last member is, so one stuck member holds back the others' answers.
+- A driver that cannot be interrupted (SQLite) runs on after a cancellation until its statement ends.
+- The JSON-LD checks do not follow every feature of a context; what they do not cover is exported unchecked.

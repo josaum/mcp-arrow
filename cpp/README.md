@@ -208,6 +208,8 @@ Not exercised against a live service: SQL Server and Databricks (their drivers l
 
 ## Notes on the design
 
+How the parts fit together, and the reasons for the larger decisions, are in [ARCHITECTURE.md](ARCHITECTURE.md).
+
 Where this differs from the design it started from:
 
 - **Names and envelope.** It uses this repository's `io.github.josaum/arrow` extension and `io.github.josaum/arrow-inputs`, not `org.apache.arrow/*`, so the existing clients work unchanged.
