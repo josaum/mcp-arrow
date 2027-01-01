@@ -613,6 +613,10 @@ def test_a_context_that_makes_a_keyword_of_a_column(server, tmp_path):
     # And it means inside a struct what it means in a row.
     inside = pa.table({"author": [{"id": 1, "name": "Ada"}], "title": ["Notes"]}).replace_schema_metadata({"jsonld:context": json.dumps(context)})
     assert "The context calls field 'id' @id" in server.refused("export_handle_jsonld", {"handleId": hold(server, tmp_path / "inside.arrow", inside)})
+    # Not inside a value that the context reads as JSON as it is: nothing in there is a word of the context.
+    literal = {**context, "author": {"@type": "@json"}}
+    as_json = export(server, hold(server, tmp_path / "literal.arrow", inside.replace_schema_metadata({"jsonld:context": json.dumps(literal)})))
+    assert any('"id":1' in o for _, _, p, o, _ in triples(as_json) if p.endswith("/author")), triples(as_json)
     # A file can say the same of itself. Its export is refused, and says why.
     table = pa.table({"id": [1], "name": ["Ada"]}).replace_schema_metadata({"jsonld:context": json.dumps(context)})
     assert "The context calls column 'id' @id" in server.refused("export_handle_jsonld", {"handleId": hold(server, tmp_path / "own.arrow", table)})

@@ -1,8 +1,10 @@
 """MCP on stdio: the stateless 2026-07-28 protocol, the 2025 handshake, and what is said to malformed input."""
 
+import contextlib
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -409,11 +411,25 @@ def test_a_version_that_is_no_text(server):
     assert refused["error"]["code"] == -32602 and "['io.modelcontextprotocol/protocolVersion'] must be a string" in refused["error"]["message"]
 
 
-def test_a_cancelled_call_is_not_waited_for_when_the_input_ends(start):
+def test_a_cancelled_call_is_not_waited_for_when_the_input_ends(start, tmp_path):
     """SQLite cannot be interrupted. A call that its client has given up is no reason to stay for the whole of --drain-seconds, nor to call the end a failure."""
+    with sqlite3.connect(tmp_path / "one.db") as connection:
+        connection.execute("create table start as select 0 as i")
     server = start("--drain-seconds", 600)
-    endless = server.post("tools/call", {"name": "query_database", "arguments": {"uri": "sqlite://", "sql": "with recursive c(i) as (select 1 union all select i + 1 from c) select count(*) from c"}})
-    assert server.ok("query_database", ONE)  # which shows that the first one is running
-    server.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": endless}})
-    assert server.ok("query_database", ONE)
+    endless = "with recursive n(i) as (select i from start union all select i + 1 from n) select count(*) as c from n"
+    call = server.post("tools/call", {"name": "query_database", "arguments": {"uri": f"sqlite:///{tmp_path}/one.db", "sql": endless}})
+
+    def is_read() -> bool:  # nobody else can have the file to himself then: SQLite is in the query
+        with contextlib.closing(sqlite3.connect(tmp_path / "one.db", timeout=0)) as connection:
+            try:
+                return connection.execute("begin exclusive") is None
+            except sqlite3.OperationalError:
+                return True
+
+    waited = time.monotonic()
+    while not is_read():
+        assert time.monotonic() - waited < 30, "the query did not start"
+        time.sleep(0.02)
+    server.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": call}})
+    assert server.ok("query_database", ONE)  # the server has read the cancellation by now
     assert server.close(timeout=120) == 0 and "1 call was cancelled and had not stopped when the server left." in server.stderr()

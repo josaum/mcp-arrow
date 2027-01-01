@@ -1367,10 +1367,38 @@ inline arrow::Status NoColumnIsAKeyword(const ColumnTerms& terms, const std::vec
   return arrow::Status::OK();
 }
 
+/// The words that a context reads as JSON as it is ({"@type": "@json"}). What is inside such a value is not read at all.
+inline std::vector<std::string> JsonLiteralTerms(const VerifiedContext& context) {
+  std::vector<std::string> terms;
+  simdjson::dom::parser parser;
+  simdjson::dom::element document;
+  const simdjson::padded_string padded(context.json);
+  if (parser.parse(padded).get(document) != simdjson::SUCCESS) return terms;
+  const auto read = [&](simdjson::dom::element one) {
+    if (one.is_null()) terms.clear();
+    if (one.type() != simdjson::dom::element_type::OBJECT) return;
+    for (const auto member : simdjson::dom::object(one)) {
+      std::erase(terms, std::string_view(member.key));  // a later definition takes the place of an earlier one
+      std::string_view type;
+      if (member.value.type() == simdjson::dom::element_type::OBJECT && member.value.at_key("@type").get_string().get(type) == simdjson::SUCCESS && type == "@json") {
+        terms.emplace_back(member.key);
+      }
+    }
+  };
+  if (document.type() == simdjson::dom::element_type::ARRAY) {
+    for (const auto one : simdjson::dom::array(document)) read(one);
+  } else {
+    read(document);
+  }
+  return terms;
+}
+
 /// The names of the fields of structs inside the columns, each once. A context says of them what it says of columns: a
-/// struct is written as an object of its own, and a word of the context means in it what it means anywhere.
-inline std::vector<std::string> FieldNamesInside(const arrow::Schema& schema) {
+/// struct is written as an object of its own, and a word of the context means in it what it means anywhere. Not those
+/// inside a column or a field that is one of `literal`: they are in a value that is not read.
+inline std::vector<std::string> FieldNamesInside(const arrow::Schema& schema, const std::vector<std::string>& literal = {}) {
   std::vector<std::string> names;
+  const auto is_literal = [&](const std::string& name) { return std::find(literal.begin(), literal.end(), name) != literal.end(); };
   const auto collect = [&](const auto& self, const arrow::DataType& type) -> void {
     switch (type.id()) {
       case arrow::Type::DICTIONARY: return self(self, *static_cast<const arrow::DictionaryType&>(type).value_type());
@@ -1381,10 +1409,12 @@ inline std::vector<std::string> FieldNamesInside(const arrow::Schema& schema) {
     }
     for (const auto& field : type.fields()) {
       if (type.id() == arrow::Type::STRUCT && std::find(names.begin(), names.end(), field->name()) == names.end()) names.push_back(field->name());
-      self(self, *field->type());
+      if (type.id() != arrow::Type::STRUCT || !is_literal(field->name())) self(self, *field->type());
     }
   };
-  for (const auto& field : schema.fields()) collect(collect, *field->type());
+  for (const auto& field : schema.fields()) {
+    if (!is_literal(field->name())) collect(collect, *field->type());
+  }
   return names;
 }
 
@@ -1589,7 +1619,7 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
   ColumnTerms terms{std::vector<std::string>(keys.size()), std::vector<bool>(keys.size(), false)};
   if (context) terms = TermsOfColumns(*context, keys);
   ARROW_RETURN_NOT_OK(NoColumnIsAKeyword(terms, keys));
-  if (const std::vector<std::string> inside = FieldNamesInside(schema); context && !inside.empty()) {
+  if (const std::vector<std::string> inside = context ? FieldNamesInside(schema, JsonLiteralTerms(*context)) : std::vector<std::string>(); !inside.empty()) {
     ARROW_RETURN_NOT_OK(NoColumnIsAKeyword(TermsOfColumns(*context, inside), inside, "field"));
   }
   std::vector<std::string> types(keys.size());  // which the context written here gives the columns

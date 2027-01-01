@@ -12,7 +12,7 @@ import { COLUMN_TOOLS, createDemoServer, makeOrders, ordersTable } from '../src/
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { callToolWithColumns, columnsOut } from '../src/arrow/columns';
-import { Dictionary, Float64, Int32, Int64, makeData, Null, Table, Utf8, Vector, tableFromArrays, Timestamp, TimeUnit, vectorFromArray } from 'apache-arrow';
+import { Dictionary, Field, Float64, Int32, Int64, List, makeData, Null, Table, Utf8, Vector, tableFromArrays, Timestamp, TimeUnit, vectorFromArray } from 'apache-arrow';
 import * as z from 'zod';
 
 const result = (structuredContent: unknown): JsonRpc => ({ jsonrpc: '2.0', id: 1, result: { content: [], structuredContent } });
@@ -229,6 +229,19 @@ describe('rows of coded values', () => {
     const rows = rowsFromTable(column(0, 300));
     expect(rows).toHaveLength(300);
     expect(new Set(rows.map((row) => row.d))).toEqual(new Set(['short']));
+  });
+
+  it('read of a list only the items that its rows name', () => {
+    // 20000 lists of one time each, and every row names another: a list's items are not read again for each of them.
+    const lists = vectorFromArray(Array.from({ length: 20000 }, (_, i) => [new Date(i * 1000)]), new List(new Field('item', new Timestamp(TimeUnit.MILLISECOND))));
+    const coded = new Dictionary(lists.type, new Int32());
+    const table = new Table({ d: new Vector([makeData({ type: coded, length: 20000, nullCount: 0, data: Int32Array.from({ length: 20000 }, (_, i) => i), dictionary: lists })]) });
+    const started = performance.now();
+    const rows = rowsFromTable(table);
+    expect(rows[19999].d).toEqual([19999000]);
+    expect(performance.now() - started).toBeLessThan(2000);
+    // A slice of a column of lists has the rows of the slice.
+    expect(rowsFromTable(new Table({ l: lists.slice(19998, 20000) })).map((row) => row.l)).toEqual([[19998000], [19999000]]);
   });
 
   it('cost it for every row that names it', () => {

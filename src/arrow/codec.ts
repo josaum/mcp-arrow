@@ -298,8 +298,13 @@ function cellsOf(vector: Vector, type: DataType, spend: (text: number) => void):
       }
       continue;
     }
-    const children = data.children.map((child, k) => cellsOf(new Vector([child]), type.children[k].type, spend));
     const offsets = data.valueOffsets as ArrayLike<number | bigint>;
+    // Of a list, only the items that its rows name: a slice of a column, and one entry of a dictionary, keep the items of
+    // all the rows there were.
+    const ranged = DataType.isList(type) || DataType.isMap(type);
+    const first = ranged ? Number(offsets[0]) : 0;
+    const children = data.children.map((child, k) =>
+      cellsOf(ranged ? new Vector([child]).slice(first, Number(offsets[data.length])) : new Vector([child]), type.children[k].type, spend));
     for (let i = 0; i < data.length; i++) {
       if (DataType.isUnion(type)) {
         const of = children[type.typeIdToChildIndex[data.typeIds[i]]];
@@ -311,7 +316,7 @@ function cellsOf(vector: Vector, type: DataType, spend: (text: number) => void):
       } else if (DataType.isFixedSizeList(type)) {
         out.push(children[0].slice(i * type.listSize, (i + 1) * type.listSize));
       } else { // a list or a map: its items are among those of all rows
-        const items = children[0].slice(Number(offsets[i]), Number(offsets[i + 1]));
+        const items = children[0].slice(Number(offsets[i]) - first, Number(offsets[i + 1]) - first);
         if (!DataType.isMap(type)) {
           out.push(items);
           continue;

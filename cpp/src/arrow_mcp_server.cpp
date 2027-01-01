@@ -3539,7 +3539,7 @@ class Server {
                              "Start it with one, as in https://example.org/{id}");
     }
     if (context && !quads) {
-      const std::vector<std::string> names = UniqueFieldNames(schema.fields()), inside = FieldNamesInside(schema);
+      const std::vector<std::string> names = UniqueFieldNames(schema.fields()), inside = FieldNamesInside(schema, JsonLiteralTerms(*context));
       ARROW_RETURN_NOT_OK(NoColumnIsAKeyword(TermsOfColumns(*context, names), names));
       ARROW_RETURN_NOT_OK(NoColumnIsAKeyword(TermsOfColumns(*context, inside), inside, "field"));
     }
