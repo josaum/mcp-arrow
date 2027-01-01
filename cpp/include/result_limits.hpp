@@ -32,12 +32,14 @@ struct Limits {
 };
 
 /// Memory that counts against the limit of the server without having come from its pool: what somebody else allocated, or
-/// what is set aside for somebody. It counts until the account goes.
+/// what is set aside for somebody. It counts until it is taken back, or the account goes.
 class Account {
  public:
   virtual ~Account() = default;
   /// Counts that many bytes more, or says why there is no room for them.
   virtual arrow::Status Grow(int64_t bytes) = 0;
+  /// Takes back what is not there any more.
+  virtual void Shrink(int64_t bytes) = 0;
 };
 
 /// Who made the batches that a source hands out.
@@ -115,7 +117,27 @@ class BufferLedger {
     return added;
   }
 
-  /// Takes back what Add counted for `batch`. Returns the bytes that nothing else keeps alive.
+  /// What Add would return.
+  template <typename Counts>
+  [[nodiscard]] int64_t Additional(const arrow::RecordBatch& batch, const Counts& counts) const {
+    int64_t added = 0;
+    std::unordered_map<const uint8_t*, int64_t> sizes;
+    Each(batch, [&](const arrow::Buffer& buffer) {
+      if (!counts(buffer)) return;
+      const auto known = entries_.find(buffer.data());
+      int64_t& size = sizes.try_emplace(buffer.data(), known == entries_.end() ? 0 : known->second.size).first->second;
+      added += std::max<int64_t>(buffer.size() - size, 0);
+      size = std::max(size, buffer.size());
+    });
+    return added;
+  }
+
+  [[nodiscard]] int64_t Additional(const arrow::RecordBatch& batch) const {
+    return Additional(batch, [](const arrow::Buffer&) { return true; });
+  }
+
+  /// Takes back what Add counted for `batch`. Returns the bytes that nothing else keeps alive. What was not counted is
+  /// passed over.
   int64_t Remove(const arrow::RecordBatch& batch) {
     ++visit_;
     int64_t removed = 0;
@@ -128,6 +150,13 @@ class BufferLedger {
       }
     });
     return removed;
+  }
+
+  /// What all of them take.
+  [[nodiscard]] int64_t total() const {
+    int64_t bytes = 0;
+    for (const auto& [data, entry] : entries_) bytes += entry.size;
+    return bytes;
   }
 
  private:
@@ -180,6 +209,16 @@ struct Moves {
   std::shared_ptr<arrow::Buffer> to;
   const arrow::MemoryPool* pool;
 
+  /// Whether all that is a driver's can go. While one buffer of a batch is used the driver's memory for all of it stays,
+  /// so to move the others would take them twice.
+  [[nodiscard]] bool All(const arrow::ArrayData& data, bool movable = true) const {
+    movable = movable && Takes(data);
+    for (const auto& buffer : data.buffers) {
+      if (!movable && Takes(buffer.get())) return false;
+    }
+    return std::ranges::all_of(data.child_data, [&](const auto& child) { return All(*child, movable); }) && (data.dictionary == nullptr || All(*data.dictionary, false));
+  }
+
   /// A slice shares its buffers with the slices before it, and string views can: a copy for each would multiply them.
   static bool Takes(const arrow::ArrayData& data) { return data.offset == 0 && !arrow::is_binary_view_like(data.type->id()); }
   [[nodiscard]] bool Takes(const arrow::Buffer* buffer) const { return buffer != nullptr && buffer->is_cpu() && buffer->size() > 0 && IsForeign(*buffer, pool); }
@@ -211,10 +250,13 @@ struct Moves {
 }  // namespace detail
 
 /// The same batch in memory of `pool`, so that what the driver has allocated for it can go. That is more than the batch
-/// needs: DuckDB's takes 1.4 times as much. Dictionaries, slices and string views stay where they are. All of it is one
-/// piece, as some drivers hand out thousands of small batches.
+/// needs: DuckDB's takes 1.4 times as much. A batch with a dictionary, a slice or string views stays where it is, as those
+/// are shared with other batches. What moves is one piece, as some drivers hand out thousands of small batches.
 inline arrow::Result<std::shared_ptr<arrow::RecordBatch>> TakeOver(const std::shared_ptr<arrow::RecordBatch>& batch, arrow::MemoryPool* pool) {
   detail::Moves moves{.places = {}, .to = nullptr, .pool = pool};
+  for (const auto& column : batch->column_data()) {
+    if (!moves.All(*column)) return batch;
+  }
   for (const auto& column : batch->column_data()) moves.Plan(*column);
   if (moves.bytes == 0) return batch;
   ARROW_ASSIGN_OR_RAISE(moves.to, arrow::AllocateBuffer(moves.bytes, pool));
@@ -287,8 +329,9 @@ class Collector {
       added = ledger_.Add(*batch);
     }
     if (out_.account != nullptr) {
-      const int64_t elsewhere = foreign_.Add(*batch, [this](const arrow::Buffer& buffer) { return IsForeign(buffer, pool_); });
-      if (elsewhere > 0) ARROW_RETURN_NOT_OK(out_.account->Grow(elsewhere));
+      const auto foreign = [this](const arrow::Buffer& buffer) { return IsForeign(buffer, pool_); };
+      if (const int64_t elsewhere = foreign_.Additional(*batch, foreign); elsewhere > 0) ARROW_RETURN_NOT_OK(out_.account->Grow(elsewhere));
+      foreign_.Add(*batch, foreign);
     }
     Keep(std::move(batch), added);
     return arrow::Status::OK();
@@ -343,12 +386,22 @@ class Collector {
     return 0;
   }
 
-  /// The same rows in buffers of their own.
+  /// The same rows in buffers of their own. With a dictionary of their own too, if it is still a driver's and nothing else
+  /// that is kept has it: it would keep all the memory of the batch for these few rows.
   arrow::Result<std::shared_ptr<arrow::RecordBatch>> Copy(const arrow::RecordBatch& batch) const {
     arrow::ArrayVector columns;
     columns.reserve(static_cast<size_t>(batch.num_columns()));
     for (const auto& column : batch.columns()) {
       ARROW_ASSIGN_OR_RAISE(auto copy, arrow::Concatenate({column}, pool_));
+      if (const auto& values = copy->data()->dictionary; values != nullptr && origin_ == Origin::kDriver) {
+        const auto alone = arrow::RecordBatch::Make(arrow::schema({arrow::field("", values->type)}), values->length, {values});
+        if (ledger_.Additional(*alone) > 0 && foreign_.Additional(*alone, [this](const arrow::Buffer& buffer) { return IsForeign(buffer, pool_); }) > 0) {
+          auto data = copy->data()->Copy();
+          ARROW_ASSIGN_OR_RAISE(const auto own, arrow::Concatenate({arrow::MakeArray(values)}, pool_));
+          data->dictionary = own->data();
+          copy = arrow::MakeArray(std::move(data));
+        }
+      }
       columns.push_back(std::move(copy));
     }
     return arrow::RecordBatch::Make(batch.schema(), batch.num_rows(), std::move(columns));
@@ -371,9 +424,15 @@ class Collector {
 /// the room it was in. All partitions together then hold no more than one result may, and one batch:
 /// not one result each.
 class OrderedParts {
+  /// Tells what `account_` has to count.
+  [[nodiscard]] auto Foreign() const {
+    return [this](const arrow::Buffer& buffer) { return IsForeign(buffer, pool_); };
+  }
+
  public:
-  /// With a `pool`, the batches are a driver's, and are moved there as they come.
-  OrderedParts(size_t count, Limits limits, arrow::MemoryPool* pool = nullptr) : limits_(limits), pool_(pool), parts_(count) {}
+  /// With a `pool`, the batches are a driver's, and are moved there as they come. What stays where it is goes on `account`.
+  OrderedParts(size_t count, Limits limits, arrow::MemoryPool* pool = nullptr, std::shared_ptr<Account> account = nullptr)
+      : limits_(limits), pool_(pool), account_(std::move(account)), parts_(count) {}
 
   /// False if partition `part` need not be read at all: nothing of it can be part of the result, and it
   /// is already known that the source has more rows than the result.
@@ -402,12 +461,11 @@ class OrderedParts {
         }
         left.max_rows -= held.rows + own.rows;
         left.max_bytes -= held.bytes + own.bytes;
-        added = own.ledger.Add(*batch);
-        own.ledger.Remove(*batch);
+        added = own.ledger.Additional(*batch);
       }
       if (batch->num_rows() > left.max_rows || added > left.max_bytes) {
         left.max_bytes += BufferLedger().Add(*batch) - added;  // the dictionary that it shares with those before it
-        Collector first(left, pool_);
+        Collector first(left, pool_, Origin::kDriver);
         cut = !first.Add(batch);
         taken = first.failure();
         Fetched rows = first.Finish(nullptr);
@@ -425,6 +483,15 @@ class OrderedParts {
     if (Full(held)) {  // the result ends before this batch
       more_ = true;
       return false;
+    }
+    if (batch != nullptr && account_ != nullptr) {
+      const int64_t elsewhere = foreign_.Additional(*batch, Foreign());
+      if (arrow::Status grown = elsewhere > 0 ? account_->Grow(elsewhere) : arrow::Status::OK(); !grown.ok()) {
+        taken = std::move(grown);
+        batch = nullptr;
+      } else {
+        foreign_.Add(*batch, Foreign());
+      }
     }
     if (batch != nullptr) {
       const int64_t rows = batch->num_rows(), bytes = own.ledger.Add(*batch);
@@ -456,7 +523,9 @@ class OrderedParts {
         }
         other.rows -= last.num_rows();
         other.bytes -= freed;
+        const int64_t elsewhere = foreign_.Remove(last);
         other.batches.pop_back();
+        if (elsewhere > 0) account_->Shrink(elsewhere);
         more_ = true;
       }
       held.rows += other.rows;
@@ -472,9 +541,9 @@ class OrderedParts {
   }
 
   /// The result. Call it when every reader is done.
-  Fetched Finish(std::shared_ptr<arrow::Schema> schema, arrow::MemoryPool* pool = arrow::default_memory_pool(), std::shared_ptr<Account> account = nullptr) {
+  Fetched Finish(std::shared_ptr<arrow::Schema> schema) {
     const std::lock_guard lock(mutex_);
-    Collector collector(limits_, pool, Origin::kDriver, std::move(account));
+    Collector collector(limits_, pool_ == nullptr ? arrow::default_memory_pool() : pool_, Origin::kDriver);  // what it gets is counted
     bool room = true;
     for (Part& part : parts_) {
       for (auto& batch : part.batches) {
@@ -491,6 +560,13 @@ class OrderedParts {
     Fetched fetched = collector.Finish(std::move(schema));
     fetched.truncated = fetched.truncated || more_;
     fetched.no_memory = !failure_.ok();
+    if (account_ != nullptr) {
+      BufferLedger before = std::exchange(foreign_, {}), after;
+      int64_t gone = before.total();
+      for (const auto& batch : fetched.batches) gone -= after.Add(*batch, Foreign());
+      if (gone > 0) account_->Shrink(gone);
+      fetched.account = std::move(account_);
+    }
     return fetched;
   }
 
@@ -527,8 +603,10 @@ class OrderedParts {
 
   const Limits limits_;
   arrow::MemoryPool* const pool_;
+  std::shared_ptr<Account> account_;
   mutable std::mutex mutex_;
   std::vector<Part> parts_;
+  BufferLedger foreign_;  // of what the partitions hold, what is not from the pool
   arrow::Status failure_;
   bool more_ = false;  // the source has rows that are not part of the result
 };

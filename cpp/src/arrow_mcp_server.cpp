@@ -65,7 +65,6 @@
 #include <sys/un.h>
 #include <unistd.h>
 #if defined(__linux__)
-#include <malloc.h>  // MEASURING HOOK (spec R1): mallinfo2 and malloc_trim for MemoryTrace
 #include <sys/eventfd.h>
 #else
 #define POLLRDHUP 0  // only Linux has it
@@ -636,6 +635,11 @@ class BudgetPool final : public mcp::results::CountedPool {
       bytes_ += bytes;
       return Status::OK();
     }
+    void Shrink(int64_t bytes) override {
+      if (bytes <= 0) return;
+      bytes_ -= bytes;
+      pool_->budget_->used_ -= bytes;
+    }
 
    private:
     BudgetPool* const pool_;
@@ -682,7 +686,7 @@ class BudgetPool final : public mcp::results::CountedPool {
 /// set aside for the process itself.
 class Engines {
  public:
-  static constexpr int64_t kLeast = 64'000'000;
+  static constexpr int64_t kLeast = mcp::adbc::kSqliteBytes;  // as much as SQLite has
 
   struct Share {
     std::shared_ptr<mcp::results::Account> account = BudgetPool::Instance()->Open();
@@ -703,7 +707,11 @@ class Engines {
     }
     auto share = std::make_shared<Share>();
     const int64_t taken = taken_, left = BudgetPool::Instance()->limit() / 2 - taken;
-    if (taken > 0) ARROW_RETURN_NOT_OK(share->account->Grow(kLeast));
+    if (taken > 0) {
+      if (const Status reserved = share->account->Grow(kLeast); !reserved.ok()) {
+        return Status::OutOfMemory("DuckDB needs at least 64 MB and this would take more memory than the server allows. Release handles that are not needed, or wait for other calls to finish, and try again");
+      }
+    }
     const int64_t more = std::min({most, taken > 0 ? left / 2 : left, kLeast + BudgetPool::Instance()->unused()}) - kLeast;
     if (more > 0 && share->account->Grow(more).ok()) share->bytes += more;
     taken_ += share->bytes;
@@ -1175,7 +1183,9 @@ class MemoryTrace {
       if (pool->Allocate(64, &some).ok()) pool->Free(some, 64);
     }
     if (what != "malloc") pool->ReleaseUnused();
+#if defined(__GLIBC__)
     if (what != "arrow" && what != "arrow-used") ::malloc_trim(0);
+#endif
     ::unlink(asked.c_str());
     ++released_;
   }
@@ -1192,11 +1202,18 @@ class MemoryTrace {
     timespec now{};
     ::clock_gettime(CLOCK_MONOTONIC, &now);
     const HandleStore::Usage held = store_->Used();
+    int64_t malloc_used = -1, malloc_free = -1;
+#if defined(__GLIBC__)
+#if __GLIBC_PREREQ(2, 33)
     const struct mallinfo2 heap = ::mallinfo2();
+    malloc_used = heap.uordblks + heap.hblkhd;
+    malloc_free = heap.fordblks;
+#endif
+#endif
     const std::string line = std::format(
         "t={} rss={} anon={} file={} shmem={} pool={} arrow={} heap={} shared={} handles={} sending={} malloc_used={} malloc_free={} released={}\n",
         int64_t{now.tv_sec} * 1'000'000'000 + now.tv_nsec, rss, anon, file, shmem, BudgetPool::Instance()->bytes_allocated(), arrow::default_memory_pool()->bytes_allocated(),
-        held.heap, held.shared, held.handles, sending_(), heap.uordblks + heap.hblkhd, heap.fordblks, released_);
+        held.heap, held.shared, held.handles, sending_(), malloc_used, malloc_free, released_);
     (void)!::write(out_, line.data(), line.size());
   }
 
@@ -1541,6 +1558,14 @@ Result<arrow::ArrayVector> OneDictionary(arrow::ArrayVector parts) {
   return parts;
 }
 
+/// What of these batches BudgetPool has not allocated, and an account counts.
+int64_t Elsewhere(const BatchVector& batches) {
+  mcp::results::BufferLedger ledger;
+  int64_t bytes = 0;
+  for (const auto& batch : batches) bytes += ledger.Add(*batch, [](const arrow::Buffer& buffer) { return mcp::results::IsForeign(buffer, BudgetPool::Instance()); });
+  return bytes;
+}
+
 /// Makes one table of the batches a source returned. A column is nullable if it is in any of them.
 Status Admit(Fetched& fetched) {
   arrow::FieldVector common = fetched.schema->fields();
@@ -1558,6 +1583,7 @@ Status Admit(Fetched& fetched) {
     if (!batch->schema()->Equals(*fetched.schema, false)) batch = arrow::RecordBatch::Make(fetched.schema, batch->num_rows(), batch->columns());
   }
   if (fetched.batches.size() < 2) return Status::OK();
+  const int64_t before = Elsewhere(fetched.batches);
   arrow::FieldVector fields = fetched.schema->fields();
   bool changed = false;
   for (int c = 0; c < fetched.schema->num_fields(); ++c) {
@@ -1575,6 +1601,7 @@ Status Admit(Fetched& fetched) {
   mcp::results::BufferLedger ledger;
   fetched.bytes = 0;
   for (const auto& batch : fetched.batches) fetched.bytes += ledger.Add(*batch);
+  if (const int64_t gone = before - Elsewhere(fetched.batches); gone > 0 && fetched.account != nullptr) fetched.account->Shrink(gone);
   return Status::OK();
 }
 
@@ -1693,7 +1720,7 @@ Result<Fetched> ReadPartitions(const std::shared_ptr<mcp::adbc::Database>& datab
                                Rest rest, const std::stop_token& stop) {
   // The partitions share what one result may hold: see OrderedParts.
   const size_t count = partitions.num_partitions;
-  OrderedParts parts(count, limits, BudgetPool::Instance());
+  OrderedParts parts(count, limits, BudgetPool::Instance(), BudgetPool::Instance()->Open());
   std::vector<Partition> read(count);  // each is written to by the one worker that reads it
   std::atomic<size_t> next{0};
   std::stop_source over;  // the call was cancelled, or one partition failed and nobody needs the others
@@ -1743,7 +1770,7 @@ Result<Fetched> ReadPartitions(const std::shared_ptr<mcp::adbc::Database>& datab
     if (!partition->unreadable.ok()) return WithoutRows(partition->unreadable);
     if (partition->schema) schema = partition->schema;  // in the end that of the first one
   }
-  Fetched fetched = parts.Finish(schema, BudgetPool::Instance(), BudgetPool::Instance()->Open());
+  Fetched fetched = parts.Finish(schema);
   if (rest == Rest::kCancel) ARROW_RETURN_NOT_OK(parts.failure());
   return fetched;
 }
@@ -1946,7 +1973,7 @@ Result<Fetched> ExecuteSql(mcp::adbc::Target target, const std::string& sql, Lim
   using mcp::adbc::Dialect;
   target.attaches = mcp::adbc::Mentions(sql, "attach");
   ARROW_ASSIGN_OR_RAISE(const auto database, mcp::adbc::Database::Open(target, stop));
-  ARROW_ASSIGN_OR_RAISE(const auto connection, mcp::adbc::Connection::Open(database));
+  ARROW_ASSIGN_OR_RAISE(const auto connection, mcp::adbc::Connection::Open(database, target.check_dialect));
   const Dialect dialect = connection->dialect();
   const bool sqlite = dialect == Dialect::kSqlite, changes = mcp::adbc::MayChangeData(dialect == Dialect::kDuckDb ? mcp::adbc::LastStatement(sql) : sql);
   const Rest rest = changes ? Rest::kRead : Rest::kCancel;
@@ -3737,10 +3764,11 @@ class Server {
   /// What went wrong, with more about it when a database in this process says that it is out of memory. The limit is this
   /// server's, and what helps is to ask for less. DuckDB goes on for lines about settings that are refused here.
   [[nodiscard]] static std::string WithEngineHint(std::string_view uri, const mcp::adbc::Target& target, std::string said) {
-    if (const size_t full = said.find("Out of Memory Error"); target.share != nullptr && full != std::string::npos) {
+    if (const size_t full = said.find("Out of Memory Error"); (target.share != nullptr || !target.profile.empty()) && full != std::string::npos) {
+      const int64_t bytes = target.granted != nullptr ? target.granted->load() : target.engine_bytes;
       return said.substr(0, said.find('\n', full)) +
              std::format(". This server gave DuckDB {} for this call: as much as one result may have (--max-result-bytes), less while other calls need memory, and 64 MB at least. "
-                         "It has no directory for temporary files. A statement that sorts, groups or joins fewer rows at a time needs less.", HumanBytes(target.engine_bytes));
+                         "It has no directory for temporary files. A statement that sorts, groups or joins fewer rows at a time needs less.", HumanBytes(bytes));
     }
     if (SchemeOf(uri) == "sqlite" && said.find("out of memory") != std::string::npos) {
       return said + std::format(". This server gives SQLite {} for all that it does at one time. A database in memory counts as a whole: put less into it, or use a file",
@@ -3760,12 +3788,19 @@ class Server {
     // what does not fit to a directory .tmp where this process was started. Neither is for it to decide: it has its share,
     // and no directory. What does not fit then fails, and DuckDB says so. SQLite has one limit for all its connections,
     // which can only be lowered, so it is the same each time. It is in what is set aside for the process itself.
-    target.engine_bytes = Engines::kLeast;
+    target.engine_bytes = target.profile.empty() ? Engines::kLeast : 0;
     const bool duckdb = SchemeOf(uri) == "duckdb";
-    if (duckdb || (!target.profile.empty() && mcp::adbc::DialectOf(mcp::adbc::DriverOfProfile(mcp::adbc::TextOfProfile(target.profile))) == mcp::adbc::Dialect::kDuckDb)) {
+    if (target.profile.empty() && duckdb) {
       ARROW_ASSIGN_OR_RAISE(auto share, engines_.Take(target.file, config_.max_result_bytes));
       target.engine_bytes = share->bytes;
       target.share = std::move(share);
+    } else if (!target.profile.empty()) {
+      target.granted = std::make_shared<std::atomic<int64_t>>(0);
+      target.reserve_engine = [this, granted = target.granted, most = config_.max_result_bytes](std::string_view file) -> Result<std::pair<int64_t, std::shared_ptr<const void>>> {
+        ARROW_ASSIGN_OR_RAISE(auto share, engines_.Take(std::string(file), most));
+        *granted = share->bytes;
+        return std::pair<int64_t, std::shared_ptr<const void>>(share->bytes, share);
+      };
     }
     if (duckdb) {
       target.options.emplace_back("memory_limit", mcp::adbc::DuckDbMemory(target.engine_bytes));
@@ -3778,11 +3813,6 @@ class Server {
   /// setting against that. So unless every source is open, only a statement whose first word is known to do nothing of the kind is
   /// let through, and not everything but those two: SQLite may read a text in another way than this program does.
   [[nodiscard]] Status CheckSql(std::string_view uri, std::string_view sql) const {
-    // SQLite has one limit for its memory in this process, and a statement can lower it for every call to come.
-    if (const size_t limit = SchemeOf(uri) == "sqlite" && mcp::adbc::Mentions(sql, "pragma") ? Lower(sql).find("heap_limit") : std::string::npos;
-        limit != std::string::npos && sql.find_first_of("=(", limit) != std::string_view::npos) {
-      return Status::Invalid("How much memory SQLite may take here is for this server to say");
-    }
     if (config_.everything || SchemeOf(uri) != "sqlite") return Status::OK();
     mcp::adbc::SqlWords words(sql, {.brackets = true});
     std::string word = words.Next();
@@ -3798,23 +3828,14 @@ class Server {
     return Status::Invalid("This server only opens the sources it was started with, and this statement may open another file");
   }
 
-  /// Refuses SQL that changes what DuckDB may take. Its own error says to do that when its memory is full, and then the limit
-  /// of this server would be none, or the rows would go to disk.
-  [[nodiscard]] static Status CheckDuckDbSql(std::string_view sql) {
-    const std::string lower = Lower(sql);
-    const bool named = std::ranges::any_of(std::array<std::string_view, 3>{"memory_limit", "max_memory", "temp_directory"},
-                                           [&](std::string_view setting) { return lower.find(setting) != std::string::npos; });
-    if (!named) return Status::OK();
-    mcp::adbc::SqlWords words(sql);
-    bool begins = true;
-    for (std::string word = words.Next(); !word.empty(); word = words.Next()) {
-      if (begins && mcp::adbc::OneOf(word, {"set", "reset", "pragma"})) {
-        return Status::Invalid("How much memory DuckDB may take here, and that it writes nothing to a temporary directory, is for this server to say (--max-result-bytes). ",
-                               "A statement that sorts, groups or joins fewer rows at a time needs less");
-      }
-      begins = word == ";";
-    }
-    return Status::OK();
+  /// Refuses SQL that changes what a database in this process may take. DuckDB's own error says to do that when its memory
+  /// is full, and then the limit of this server would be none, or the rows would go to disk. SQLite has one limit for this
+  /// process, and a statement can lower it for every call to come.
+  [[nodiscard]] static Status CheckMemory(mcp::adbc::Dialect dialect, std::string_view sql) {
+    if (!mcp::adbc::ChangesMemory(dialect, sql)) return Status::OK();
+    if (dialect == mcp::adbc::Dialect::kSqlite) return Status::Invalid("How much memory SQLite may take here is for this server to say");
+    return Status::Invalid("How much memory DuckDB may take here, and that it writes nothing to a temporary directory, is for this server to say (--max-result-bytes). ",
+                           "A statement that sorts, groups or joins fewer rows at a time needs less");
   }
 
   std::string QueryDatabase(const Call& call, dom::element args) {
@@ -3849,12 +3870,20 @@ class Server {
     }
     if (has_type == Arg::kGiven && LooksLikeKeyword(type)) return ToolError(call, std::format("'{}' is a JSON-LD keyword, not a type", type));
 
+    // Before memory is set aside for it, and handles go for that.
+    if (const Status allowed = CheckMemory(mcp::adbc::DialectOf(SchemeOf(uri)), sql); !allowed.ok()) return ToolError(call, allowed.message());
     auto target = TargetFor(uri);
     if (!target.ok()) return ToolError(call, target.status().message());
     if (const Status allowed = CheckSql(uri, sql); !allowed.ok()) return ToolError(call, allowed.message());
-    if (const Status allowed = target->share != nullptr ? CheckDuckDbSql(sql) : Status::OK(); !allowed.ok()) return ToolError(call, allowed.message());
+    target->check_dialect = [sql = std::string(sql)](mcp::adbc::Dialect dialect) { return CheckMemory(dialect, sql); };  // a profile may lead to either
     auto fetched = ExecuteSql(*target, std::string(sql), {max_rows, config_.max_result_bytes}, call.stop);
-    if (!fetched.ok()) return ToolError(call, WithEngineHint(uri, *target, Redact(fetched.status().message(), uri) + DriverHint(fetched.status().message())));
+    if (!fetched.ok()) {
+      std::string said = WithEngineHint(uri, *target, Redact(fetched.status().message(), uri) + DriverHint(fetched.status().message()));
+      // DuckDB runs them one by one. Whoever asks for less has to know that, or they would be run a second time.
+      const bool memory = fetched.status().IsOutOfMemory() || said.find("Out of Memory Error") != std::string::npos;
+      if (memory && mcp::adbc::ChangesBeforeTheLast(sql)) said += " The statements before the last one have run, and what they changed stays: do not send them again.";
+      return ToolError(call, said);
+    }
 
     target->share.reset();  // the database is closed, and the rows may need the memory
     std::string remark = fetched->remark;
@@ -4466,7 +4495,7 @@ class Server {
       if (fetched.truncated) {
         text += held->rows >= max_rows ? std::format(" The source has more: the result was cut at maxRows={}.", max_rows)
                 : fetched.no_memory    ? std::string(" The source has more: the result was cut here because the memory of this server is full."
-                                                        " Release handles that are not needed any more, and ask again.")
+                                                        " The statement's changes remain; only its returned rows are incomplete.")
                                        : std::format(" The source has more: the result was cut at this server's limit of {}.", HumanBytes(config_.max_result_bytes));
       }
       text += remark;

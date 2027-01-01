@@ -378,6 +378,7 @@ struct Counted final : Account {
     bytes += more;
     return arrow::Status::OK();
   }
+  void Shrink(int64_t less) override { bytes -= less; }
 };
 
 /// The same rows in memory that Arrow cannot write to, as what a driver hands over the C interface.
@@ -446,35 +447,101 @@ void TestTakingOver() {
   {  // of partitions as well: the rows of a later one do not stand in for those that there was no room for
     arrow::ProxyMemoryPool own(arrow::default_memory_pool());  // which counts for itself
     arrow::CappedMemoryPool poor(&own, 20000);
-    OrderedParts parts(2, {kNoLimit, kNoLimit}, &poor);
+    OrderedParts parts(2, {kNoLimit, kNoLimit}, &poor, std::make_shared<Counted>());
     CHECK(parts.Add(0, numbers) && parts.Add(1, numbers) && !parts.Add(0, numbers));
-    const Fetched fetched = parts.Finish(nullptr, &poor, std::make_shared<Counted>());
+    const Fetched fetched = parts.Finish(nullptr);
     CHECK(fetched.rows == 1000 && fetched.truncated && fetched.no_memory && parts.failure().IsOutOfMemory());
   }
   {  // a result that is complete does not fail for what was read beyond it
     arrow::ProxyMemoryPool own(arrow::default_memory_pool());
     arrow::CappedMemoryPool poor(&own, 4100);
-    OrderedParts parts(2, {500, kNoLimit}, &poor);
+    OrderedParts parts(2, {500, kNoLimit}, &poor, std::make_shared<Counted>());
     const auto wide = Numbers(0, 300);
     CHECK(!parts.Add(1, Foreign(*arrow::RecordBatch::Make(arrow::schema({wide->schema()->field(0), wide->schema()->field(0)}), 300, {wide->column(0), Numbers(300, 300)->column(0)}))));
     CHECK(parts.Add(0, Foreign(*Numbers(0, 500))));
-    const Fetched fetched = parts.Finish(nullptr, &poor, std::make_shared<Counted>());
+    const Fetched fetched = parts.Finish(nullptr);
     CHECK(Values(fetched) == Range(0, 500) && fetched.truncated && !fetched.no_memory && parts.failure().ok());
   }
   {  // of a batch that there is no memory for, the rows that are wanted are copied, and no others
     arrow::ProxyMemoryPool own(arrow::default_memory_pool());
     arrow::CappedMemoryPool poor(&own, 20000);
     const auto large = Foreign(*Numbers(0, 10000));
-    OrderedParts few(2, {10, kNoLimit}, &poor);
+    OrderedParts few(2, {10, kNoLimit}, &poor, std::make_shared<Counted>());
     CHECK(few.Add(1, numbers->Slice(0, 5)) && !few.Add(0, large) && !few.Wanted(1) && few.bytes() == 80);
-    const Fetched ten = few.Finish(nullptr, &poor, std::make_shared<Counted>());
+    const Fetched ten = few.Finish(nullptr);
     CHECK(ten.truncated && !ten.no_memory && few.failure().ok() && Values(ten) == Range(0, 10));
     // The limit in bytes falls inside the batch. What comes after it is not put where the rest of it would be.
-    OrderedParts small(2, {kNoLimit, 8100}, &poor);
+    OrderedParts small(2, {kNoLimit, 8100}, &poor, std::make_shared<Counted>());
     CHECK(small.Add(1, Foreign(*Numbers(5, 1))) && small.Add(0, Foreign(*Numbers(0, 1))) && !small.Add(0, Foreign(*Numbers(1, 10000))));
     CHECK(!small.Add(1, Foreign(*Numbers(6, 1))));
-    const Fetched cut = small.Finish(nullptr, &poor, std::make_shared<Counted>());
+    const Fetched cut = small.Finish(nullptr);
     CHECK(cut.truncated && !cut.no_memory && cut.rows > 900 && cut.bytes <= 8100 && Values(cut) == Range(0, cut.rows));
+  }
+  // A batch whose dictionary, slice or views stay with the driver stays as a whole: to move the rest would take it twice.
+  const auto is_foreign = [](const arrow::Buffer& buffer) { return mcp::results::IsForeign(buffer, nullptr); };
+  const auto letters = MUST(arrow::json::ArrayFromJSONString(arrow::utf8(), R"(["a value that several batches share", "another"])"));
+  const auto coded_as = [&](const char* indices) {
+    return MUST(arrow::DictionaryArray::FromArrays(arrow::dictionary(arrow::int8(), arrow::utf8()), MUST(arrow::json::ArrayFromJSONString(arrow::int8(), indices)), letters));
+  };
+  {
+    const auto both = Foreign(*arrow::RecordBatch::Make(arrow::schema({arrow::field("n", arrow::int64()), arrow::field("name", coded_as("[0]")->type())}), 2,
+                                                        {Numbers(0, 2)->column(0), coded_as("[0, 1]")}));
+    const auto slice = Foreign(*Numbers(0, 1000))->Slice(4, 2);
+    const auto nested = MUST(arrow::json::ArrayFromJSONString(arrow::struct_({arrow::field("v", arrow::int64())}), R"([{"v": 0}, {"v": 1}, {"v": 2}, {"v": 3}])"));
+    const auto inner = Foreign(*OneColumn("s", nested))->Slice(2, 1);
+    CHECK(inner->column_data(0)->child_data[0]->offset == 0);
+    for (const auto& batch : {both, slice, inner, Foreign(*Texts(4, 30, true))}) {
+      arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+      const auto account = std::make_shared<Counted>();
+      Collector collector({kNoLimit, kNoLimit}, &pool, Origin::kDriver, account);
+      CHECK(collector.Add(batch) && pool.bytes_allocated() == 0 && account->bytes == BufferLedger().Add(*batch, is_foreign) && account->bytes == collector.bytes());
+      const Fetched fetched = collector.Finish(nullptr);
+      CHECK(fetched.batches[0] == batch);
+    }
+  }
+  {  // the first rows of such a batch have a dictionary of their own, or the driver would keep all of it for them
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    const auto account = std::make_shared<Counted>();
+    Collector collector({1, kNoLimit}, &pool, Origin::kDriver, account);
+    const auto names = Foreign(*OneColumn("name", coded_as("[1, 0, 1]")));
+    CHECK(!collector.Add(names) && collector.failure().ok() && account->bytes == 0 && pool.bytes_allocated() > 0);
+    const Fetched fetched = collector.Finish(nullptr);
+    CHECK(fetched.rows == 1 && fetched.batches[0]->Equals(*names->Slice(0, 1)) && BufferLedger().Add(*fetched.batches[0], [&](const arrow::Buffer& buffer) { return mcp::results::IsForeign(buffer, &pool); }) == 0);
+    CHECK_WHOLE(fetched);
+  }
+  {  // columns that share a buffer take it once, moved or not, and each part of a piece is where Arrow wants it
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    const auto one = Numbers(0, 8);
+    const auto twice = Foreign(*arrow::RecordBatch::Make(arrow::schema({arrow::field("a", arrow::int64()), arrow::field("b", arrow::int64())}), 8, {one->column(0), one->column(0)}));
+    Collector collector({kNoLimit, 64}, &pool, Origin::kDriver, std::make_shared<Counted>());
+    CHECK(collector.Add(twice) && pool.bytes_allocated() == 64);
+    const auto odd = MUST(mcp::results::TakeOver(Foreign(*arrow::RecordBatch::Make(arrow::schema({arrow::field("a", arrow::int8()), arrow::field("b", arrow::int64())}), 3,
+                                                                                 {MUST(arrow::json::ArrayFromJSONString(arrow::int8(), "[1, 2, 3]")), Numbers(0, 3)->column(0)})), &pool));
+    for (const auto& column : odd->column_data()) CHECK(column->buffers[1]->address() % 64 == 0);
+  }
+  {  // partitions count what stays with the driver while they are read, once for all of them, and let go of what is not wanted
+    const auto first = Foreign(*OneColumn("d", coded_as("[0, 1]"))), second = Foreign(*OneColumn("d", coded_as("[1, 0]")));
+    BufferLedger ledger;
+    const int64_t of_second = ledger.Add(*second, is_foreign), of_both = of_second + ledger.Add(*first, is_foreign);
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    const auto account = std::make_shared<Counted>();
+    OrderedParts parts(2, {kNoLimit, kNoLimit}, &pool, account);
+    CHECK(parts.Add(1, second) && account->bytes == of_second && parts.Add(0, first) && account->bytes == of_both);
+    const Fetched fetched = parts.Finish(first->schema());
+    CHECK(fetched.rows == 4 && fetched.account == account && account->bytes == of_both);
+    const auto other = std::make_shared<Counted>();
+    OrderedParts full(2, {2, kNoLimit}, &pool, other);
+    CHECK(full.Add(1, second) && other->bytes > 0 && full.Add(0, Foreign(*Numbers(0, 2))) && other->bytes == 0);
+    CHECK(full.Finish(nullptr).rows == 2 && other->bytes == 0);
+  }
+  for (const int64_t rows : {2, 3}) {  // no room for a later partition is no matter when the result is complete without it
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    const auto none = std::make_shared<Counted>();
+    none->most = 0;
+    OrderedParts parts(2, {rows, kNoLimit}, &pool, none);
+    CHECK(!parts.Add(1, Foreign(*OneColumn("d", coded_as("[0]")))) && parts.Add(0, Foreign(*Numbers(0, 2))));
+    const Fetched fetched = parts.Finish(nullptr);
+    CHECK(fetched.rows == 2 && fetched.truncated && fetched.no_memory == (rows == 3) && parts.failure().ok() == (rows == 2));
   }
 }
 

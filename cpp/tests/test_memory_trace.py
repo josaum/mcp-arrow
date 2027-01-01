@@ -1,14 +1,18 @@
 """The measuring hook that cpp/tests/memory_profile.py reads (MemoryTrace in the server): what the server says about its own memory when it is asked to."""
 
+import sys
+import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pyarrow as pa
 import pyarrow.csv
 import pyarrow.parquet
 import pytest
+import memory_profile
 from conftest import SIZES_TELL
-from test_databases import numbers, until
+from test_databases import has_open, numbers, until
 
 RELEASE = "io.github.josaum/arrow/release"
 
@@ -109,23 +113,273 @@ def test_rows_count_once_whoever_allocates_them(start, tmp_path, form):
         until(lambda: last(trace)["handles"] == 0 and last(trace)["pool"] == 0)
 
 
-def test_a_shared_database_keeps_its_share(start, tmp_path, need):
-    """Calls with one profile may lead to one DuckDB file, and are then in one database. It has the limit of the first of them, which may end before the others."""
+@pytest.mark.parametrize("second_profile", ["lake", "pond"])
+def test_a_shared_database_keeps_its_share(start, tmp_path, need, second_profile):
+    """Calls through one or two prewarmed profiles share the file's one reservation until the last call ends."""
     need("duckdb")
     (tmp_path / "lake.toml").write_text(f'profile_version = 1\ndriver = "duckdb"\n\n[Options]\npath = "{tmp_path}/lake.duckdb"\n')
+    (tmp_path / "pond.toml").write_text(f'profile_version = 1\ndriver = "duckdb"\n\n[Options]\npath = "{tmp_path}/lake.duckdb"\n')
     trace = tmp_path / "memory.trace"
     server = start("--max-result-bytes", 400_000_000, "--max-held-bytes", 500_000_000, env={"ARROW_MCP_MEMORY_TRACE": str(trace), "ADBC_PROFILE_PATH": str(tmp_path)})
     lake = {"uri": "profile://lake"}
+    other = {"uri": f"profile://{second_profile}"}
     server.ok("query_database", {**lake, "sql": "create table t as select 1 as n"})  # from now on the server knows which file that is
+    server.ok("query_database", {**other, "sql": "select 1"})  # learn the second profile before either call holds the file
     until(lambda: last(trace)["pool"] < 1000)
-    endless = {"name": "query_database", "arguments": {**lake, "sql": "select count(*) as n from range(1000000000) a(i), range(100000) b(j) where hash(i, j) = 0"}}
-    first = server.post("tools/call", endless)
+    first_request = {"name": "query_database", "arguments": {**lake, "sql": "select count(*) as n from range(1000000000) a(i), range(100000) b(j) where hash(i, j) = 0"}}
+    second_request = {"name": "query_database", "arguments": {**other, "sql": "select count(*) as n from range(1000000000) a(i), range(100000) b(j) where hash(i, j) = 0"}}
+    first = server.post("tools/call", first_request)
     until(lambda: last(trace)["pool"] >= 336_000_000)  # 400 MB, and 64 of them are in what is set aside for the process
-    second = server.post("tools/call", endless)
-    until(lambda: last(trace)["pool"] >= 400_000_000)
+    second = server.post("tools/call", second_request)
     time.sleep(1)  # until it is in the database as well
+    assert 336_000_000 <= last(trace)["pool"] < 400_000_000, last(trace)
     server.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": first}})
     time.sleep(2)  # until the first has left it
     assert last(trace)["pool"] >= 336_000_000, last(trace)
     server.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": second}})
     until(lambda: last(trace)["pool"] < 1000)
+
+
+def test_refused_duckdb_settings_do_not_evict_handles(start, tmp_path, need):
+    need("duckdb")
+    file = tmp_path / "busy.duckdb"
+    (tmp_path / "lake.toml").write_text('profile_version = 1\ndriver = "duckdb"\n\n[Options]\npath = ":memory:"\n')
+    server = start("--max-result-bytes", 10_000_000, "--max-held-bytes", 20_000_000, env={"ADBC_PROFILE_PATH": str(tmp_path)})
+    server.ok("query_database", {"uri": "profile://lake", "sql": "select 1"})
+    held = server.ok("query_database", {"uri": "sqlite://", "sql": "select 1 as n"})["structuredContent"]["handleId"]
+    query = "select count(*) from range(1000000000) a(i), range(100000) b(j) where hash(i, j) = 0"
+    first = server.post("tools/call", {"name": "query_database", "arguments": {"uri": f"duckdb://{file}", "sql": query}})
+    until(lambda: has_open(server, str(file)))
+    assert "is for this server to say" in server.refused("query_database", {"uri": "duckdb://", "sql": "set memory_limit = '1GB'"})
+    assert server.ok("export_handle_jsonld", {"handleId": held, "maxRows": 1})
+    assert "is for this server to say" in server.refused("query_database", {"uri": "profile://lake", "sql": "set memory_limit = '1GB'"})
+    assert server.ok("export_handle_jsonld", {"handleId": held, "maxRows": 1})
+    error = server.refused("query_database", {"uri": "duckdb://", "sql": "select 1"})
+    assert "64 MB" in error and "Release handles" in error and "wait for other calls" in error
+    server.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": first}})
+
+
+@pytest.mark.parametrize("failure", ["construction", "finish", "finish and cleanup"])
+def test_memory_profile_drains_failed_jobs(monkeypatch, tmp_path, failure):
+    attempted, finished, stopped = [], [], []
+    permits = threading.Semaphore(3)
+
+    class Permits:
+        def acquire(self):
+            assert permits.acquire(timeout=2), "a watched-run permit was leaked"
+
+        def release(self):
+            permits.release()
+
+    class FakeRun:
+        def __init__(self, folder, name, body, allocator, watch, data):
+            attempted.append(name)
+            if failure == "construction" and name == "job0":
+                raise ValueError("construction failed")
+            self.name, self.watch, self.due = name, watch, 0
+            self.probe = SimpleNamespace(stop=self.stop)
+
+        def finish(self):
+            finished.append(self.name)
+            if self.name == "job0":
+                raise ValueError("finish failed")
+            self.stop()
+            return {"scenario": self.name}
+
+        def stop(self):
+            stopped.append(self.name)
+            if failure == "finish and cleanup" and self.name == "job0":
+                raise OSError("cleanup failed")
+
+    folder = tmp_path / "profile"
+    folder.mkdir()
+    output = tmp_path / "result.json"
+    monkeypatch.setattr(memory_profile, "BINARY", Path(__file__))
+    monkeypatch.setattr(memory_profile, "Data", lambda folder: None)
+    monkeypatch.setattr(memory_profile, "Run", FakeRun)
+    monkeypatch.setattr(memory_profile, "SCENARIOS", [(f"job{i}", None, ("system",), True) for i in range(6)])
+    monkeypatch.setattr(memory_profile.tempfile, "mkdtemp", lambda **kwargs: str(folder))
+    monkeypatch.setattr(memory_profile, "threading", SimpleNamespace(Semaphore=lambda count: Permits(), Thread=threading.Thread,
+                                                                   Lock=threading.Lock, Event=threading.Event))
+    monkeypatch.setattr(sys, "argv", ["memory_profile", "--jobs", "6", "--json", str(output), "--ceiling", "1"])
+
+    with pytest.raises(RuntimeError, match="job\\(s\\) failed") as raised:
+        memory_profile.main()
+    assert isinstance(raised.value.__cause__, ValueError)
+    assert set(attempted) == {f"job{i}" for i in range(6)}
+    assert set(finished) == set(attempted) - ({"job0"} if failure == "construction" else set())
+    assert set(stopped) == set(finished)
+    assert len(stopped) == len(finished)
+    assert str(raised.value).startswith("2 " if failure == "finish and cleanup" else "1 ")
+    assert all(permits.acquire(timeout=0) for _ in range(3))
+    assert not permits.acquire(timeout=0)
+    assert not output.exists() and not folder.exists()
+
+
+@pytest.mark.parametrize("stage", ["constructor", "start", "discovery", "body"])
+@pytest.mark.parametrize("cleanup_failure", ["join", "server", "both"])
+def test_memory_profile_constructor_attempts_all_cleanup(monkeypatch, tmp_path, stage, cleanup_failure):
+    cleaned = []
+
+    class Server:
+        process = SimpleNamespace(pid=1)
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def result(self, method):
+            if stage == "discovery":
+                raise ValueError("discovery failed")
+
+        def stop(self):
+            cleaned.append("server")
+            if cleanup_failure in ("server", "both"):
+                raise OSError("server cleanup failed")
+
+    class Watcher:
+        def __init__(self, **kwargs):
+            if stage == "constructor":
+                raise MemoryError("constructor failed")
+
+        def start(self):
+            if stage == "start":
+                raise RuntimeError("start failed")
+
+        def join(self):
+            cleaned.append("join")
+            if cleanup_failure in ("join", "both"):
+                raise OSError("watcher cleanup failed")
+
+    def body(probe, data):
+        raise ValueError("body failed")
+
+    trace = tmp_path / "job-system.trace"
+    release = Path(str(trace) + ".release")
+    trace.write_text("trace")
+    release.write_text("release")
+    monkeypatch.setattr(memory_profile, "Raw", Server)
+    monkeypatch.setattr(memory_profile.threading, "Thread", Watcher)
+    monkeypatch.setattr(memory_profile.time, "sleep", lambda seconds: None)
+
+    error_type = {"constructor": MemoryError, "start": RuntimeError}.get(stage, ValueError)
+    with pytest.raises(error_type, match=f"{stage} failed") as raised:
+        memory_profile.Run(tmp_path, "job", body, "system", True, None)
+    assert cleaned == (["server"] if stage == "constructor" else ["join", "server"])
+    if stage == "constructor" and cleanup_failure == "join":
+        assert raised.value.__cause__ is None
+    else:
+        assert isinstance(raised.value.__cause__, RuntimeError)
+    assert not trace.exists() and not release.exists()
+
+
+def test_memory_profile_rejects_missing_job_results(monkeypatch, tmp_path):
+    folder = tmp_path / "profile"
+    folder.mkdir()
+    stopped = []
+
+    class NoFinisher:
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def join(self):
+            pass
+
+    class InlineWorkers:
+        def __init__(self, count):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def submit(self, call, job):
+            call(job)
+            return SimpleNamespace(result=lambda: None)
+
+    monkeypatch.setattr(memory_profile, "BINARY", Path(__file__))
+    monkeypatch.setattr(memory_profile, "Data", lambda folder: None)
+    monkeypatch.setattr(memory_profile, "Run", lambda *args: SimpleNamespace(probe=SimpleNamespace(stop=lambda: stopped.append(True))))
+    monkeypatch.setattr(memory_profile, "SCENARIOS", [("job", None, ("system",), False)])
+    monkeypatch.setattr(memory_profile.tempfile, "mkdtemp", lambda **kwargs: str(folder))
+    monkeypatch.setattr(memory_profile.threading, "Thread", NoFinisher)
+    monkeypatch.setattr(memory_profile, "ThreadPoolExecutor", InlineWorkers)
+    monkeypatch.setattr(sys, "argv", ["memory_profile"])
+    with pytest.raises(RuntimeError, match="completed 0 of 1 scheduled jobs"):
+        memory_profile.main()
+    assert stopped == [True] and not folder.exists()
+
+
+def test_memory_profile_counts_each_memfd_once(monkeypatch):
+    descriptors = {
+        "1": ("/memfd:mcp-arrow (deleted)", 1, 7, 10),
+        "2": ("/memfd:mcp-arrow (deleted)", 1, 7, 10),
+        "3": ("memfd:mcp-arrow (deleted)", 2, 7, 20),
+        "4": ("/memfd:mcp-arrow (deleted)", 1, 8, 30),
+        "5": ("/memfd:unrelated (deleted)", 1, 9, 40),
+        "6": ("/memfd:mcp-arrow (deleted)", 1, 10, 50),
+    }
+
+    def stat(path):
+        if path.endswith("/6"):
+            raise FileNotFoundError("closed meanwhile")
+        _, device, inode, size = descriptors[Path(path).name]
+        return SimpleNamespace(st_dev=device, st_ino=inode, st_size=size)
+
+    monkeypatch.setattr(memory_profile, "os", SimpleNamespace(listdir=lambda path: list(descriptors),
+                                                           readlink=lambda path: descriptors[Path(path).name][0], stat=stat))
+    assert memory_profile.shared_memory(123) == 60
+
+
+@pytest.fixture
+def memory_profile_probe():
+    def make(results):
+        probe = memory_profile.Probe.__new__(memory_profile.Probe)
+        answers = iter(results)
+        probe.server = SimpleNamespace(tool=lambda *args, **kwargs: next(answers))
+        probe.handles, probe.refused = [], 0
+        return probe
+
+    return make
+
+
+@pytest.mark.parametrize("refused", [0, 2, 5])
+def test_memory_profile_five_consumes_only_successful_results(memory_profile_probe, refused):
+    results = [{"isError": True, "content": [{"text": "more memory than the server allows"}]} for _ in range(refused)]
+    results += [{"structuredContent": {"handleId": f"handle{i}"}} for i in range(5 - refused)]
+    probe = memory_profile_probe(results)
+    consumed = []
+    memory_profile.five(lambda data: ("query_database", {}), consumed.append)(probe, None)
+    assert consumed == results[refused:]
+    assert probe.refused == refused
+    assert probe.handles == [f"handle{i}" for i in range(5 - refused)]
+
+
+@pytest.mark.parametrize("refused", [0, 2, 4])
+def test_memory_profile_slow_fetch_skips_refused_handles(monkeypatch, memory_profile_probe, refused):
+    refusal = {"isError": True, "content": [{"text": "Out of Memory Error"}]}
+    successes = [{"structuredContent": {"handleId": f"handle{i}", "flightLocation": f"flight{i}"}} for i in range(4 - refused)]
+    probe = memory_profile_probe([refusal] * refused + successes + [refusal] * 5)
+    connected, tickets, chunks, completed, closed = [], [], [], [], []
+
+    def connect(location):
+        connected.append(location)
+        reader = SimpleNamespace(read_chunk=lambda: chunks.append(location), read_all=lambda: completed.append(location))
+
+        def do_get(ticket):
+            tickets.append(ticket)
+            return reader
+
+        return SimpleNamespace(do_get=do_get, close=lambda: closed.append(location))
+
+    monkeypatch.setattr(memory_profile, "flight", SimpleNamespace(connect=connect, Ticket=lambda ticket: ticket))
+    memory_profile.while_fetched(lambda data: ("query_database", {}))(probe, None)
+    assert connected == [f"flight{i}" for i in range(4 - refused)]
+    assert tickets == [f"handle{i}".encode() for i in range(4 - refused)]
+    assert chunks == completed == closed == connected
+    assert probe.refused == refused + 5
+    assert probe.handles == [f"handle{i}" for i in range(4 - refused)]

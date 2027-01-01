@@ -122,7 +122,7 @@ When something does not fit, the oldest handles that nobody is fetching are drop
 | Ten DuckDB calls, shared memory | 1,845 MB | up to 726 MB, and most of them refused |
 | Ten Parquet scans, shared memory | 1,382 MB | 707 MB |
 
-The most that any of them took in several runs was 750 MB. CI fails when one of them takes more than the 798 MB.
+The most that any of them took in several runs was 720 MB. CI fails when one of them takes more than the 798 MB.
 
 A server that has run for a while is full of handles, so little of the budget is free. What a scan may read ahead is therefore an eighth of all of it, or half of what is free if that is less. An eighth of what is free made every scan on a full server read one piece after the other.
 

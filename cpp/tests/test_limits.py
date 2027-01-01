@@ -2,6 +2,7 @@
 
 import contextlib
 import fcntl
+import gzip
 import json
 import os
 import resource
@@ -263,6 +264,11 @@ def test_duckdb_has_a_share_of_the_memory_and_no_more(start, tmp_path, need, mon
         assert resident(server, "VmHWM") < 400 or not SIZES_TELL, resident(server, "VmHWM")  # 95 MB of it are the server and DuckDB with nothing to do
         assert [name for name in os.listdir(tmp_path) if name.endswith(".tmp")] == []
 
+    # Statements before the one that fails have run. The answer says so, or they would be sent again.
+    kept = f"duckdb://{tmp_path}/kept.duckdb"
+    said = server.refused("query_database", {"uri": kept, "sql": "create table t as select 1 as n; " + sort["sql"], **{k: v for k, v in sort.items() if k != "sql"}}, timeout=300)
+    assert "Out of Memory Error" in said and "what they changed stays" in said, said
+    assert '{"n":1}' in text_of(server.ok("query_database", {"uri": kept, "sql": "from t"}))
     # SQL cannot give it more, or a directory: that is what its own error says to do.
     for sql in ("set memory_limit = '90GB'; select 1", "SET GLOBAL \"max_memory\" = '90GB'", "pragma temp_directory='/tmp'", "select 1; reset memory_limit"):
         assert "is for this server to say" in server.refused("query_database", {"uri": "duckdb://", "sql": sql}), sql
@@ -335,6 +341,19 @@ def test_a_result_that_ends_for_want_of_memory(start, warehouse):
     # A statement that changes data has run. It is not said to have failed: the answer has no rows, or the first ones, and says why.
     changed = server.ok("query_database", {**asked, "sql": "insert into prices values (1) returning price"})
     assert changed["structuredContent"]["truncated"] is True and "the memory of this server is full" in text_of(changed) and "limit" not in text_of(changed)
+    assert "changes remain" in text_of(changed) and "ask again" not in text_of(changed)
+
+
+def test_compressed_csv_prefixes_do_not_prefetch_whole_files(start, tmp_path):
+    """Each decoded prefix is accounted for without retaining the rest of every compressed file."""
+    for n in range(4):
+        with gzip.open(tmp_path / f"{n}.csv.gz", "wt") as file:
+            file.write("n,body\n")
+            file.write(("1," + "x" * 1000 + "\n") * 20_000)
+    server = start("--max-result-bytes", 4_000_000, "--max-held-bytes", 4_000_000)
+    made = server.ok("scan_object_storage", {"uri": str(tmp_path), "format": "csv", "maxRows": 1})
+    assert made["structuredContent"]["rowCount"] == 1
+    assert '{"n":1,"body":"xxx' in text_of(made)
 
 
 def test_descriptors_are_left_for_everything_else(start):

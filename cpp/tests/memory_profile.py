@@ -105,14 +105,16 @@ def rollup(pid: int) -> dict:
 
 def shared_memory(pid: int) -> int:
     """The size of all pieces of sealed shared memory that the process has open."""
-    folder, size = f"/proc/{pid}/fd", 0
+    folder, pieces = f"/proc/{pid}/fd", {}
     for descriptor in os.listdir(folder):
         try:
-            if os.readlink(f"{folder}/{descriptor}").startswith("/memfd:mcp-arrow"):
-                size += os.stat(f"{folder}/{descriptor}").st_size
+            link = os.readlink(f"{folder}/{descriptor}")
+            if link.lstrip("/").startswith("memfd:mcp-arrow"):
+                stat = os.stat(f"{folder}/{descriptor}")
+                pieces[(stat.st_dev, stat.st_ino)] = stat.st_size
         except OSError:  # closed meanwhile
             pass
-    return size
+    return sum(pieces.values())
 
 
 class Probe:
@@ -127,9 +129,17 @@ class Probe:
         self.marks: dict[str, int] = {}
         self.outside: list[dict] = []
         self.over = threading.Event()
-        self.watcher = threading.Thread(target=self._watch, daemon=True)
-        self.watcher.start()
-        self.server.result("server/discover")  # it has started, and so has the hook
+        self.watcher = None
+        try:
+            self.watcher = threading.Thread(target=self._watch, daemon=True)
+            self.watcher.start()
+            self.server.result("server/discover")  # it has started, and so has the hook
+        except BaseException as error:
+            try:
+                self.stop()
+            except BaseException as cleanup:
+                raise error from cleanup
+            raise
 
     def _watch(self):
         while not self.over.is_set():
@@ -194,10 +204,18 @@ class Probe:
 
     def stop(self):
         self.over.set()
-        self.watcher.join()
-        self.server.stop()
-        for leftover in (self.trace, Path(str(self.trace) + ".release")):
-            leftover.unlink(missing_ok=True)
+        errors = []
+        cleanups = [self.server.stop, lambda: self.trace.unlink(missing_ok=True),
+                    lambda: Path(str(self.trace) + ".release").unlink(missing_ok=True)]
+        if self.watcher is not None:
+            cleanups.insert(0, self.watcher.join)
+        for cleanup in cleanups:
+            try:
+                cleanup()
+            except BaseException as error:
+                errors.append(error)
+        if errors:
+            raise RuntimeError(f"memory-profile cleanup failed: {errors!r}") from errors[0]
 
 
 # ------------------------------------------------------------------------------------------------ input
@@ -291,7 +309,7 @@ def five(call_of, then=None, meta=None):
     def run(probe, data):
         for _ in range(5):
             made = probe.call(*call_of(data), meta=meta)
-            if then is not None:
+            if then is not None and not made.get("isError"):
                 then(made)
 
     return run
@@ -310,7 +328,8 @@ def while_fetched(call_of):
     """Four results are on their way to clients that have stopped reading while five more are made."""
 
     def run(probe, data):
-        made = [probe.call(*call_of(data))["structuredContent"] for _ in range(4)]
+        answers = [probe.call(*call_of(data)) for _ in range(4)]
+        made = [answer["structuredContent"] for answer in answers if not answer.get("isError")]
         clients = [flight.connect(each["flightLocation"]) for each in made]
         readers = [client.do_get(flight.Ticket(each["handleId"].encode())) for client, each in zip(clients, made)]
         for reader in readers:
@@ -393,16 +412,23 @@ class Run:
     def __init__(self, folder: Path, name: str, body, allocator: str, watch: bool, data: Data):
         self.name, self.allocator, self.watch = name, allocator, watch
         self.probe = probe = Probe(folder, name.replace(" ", "-"), allocator)
-        time.sleep(0.4)
-        probe.mark("start")
-        body(probe, data)
-        probe.mark("done")
-        time.sleep(0.3)
-        self.held = rollup(probe.pid)
-        probe.mark("held")
-        probe.release()
-        probe.mark("released")
-        self.due = time.monotonic() + (10.1 if watch else 1.1)
+        try:
+            time.sleep(0.4)
+            probe.mark("start")
+            body(probe, data)
+            probe.mark("done")
+            time.sleep(0.3)
+            self.held = rollup(probe.pid)
+            probe.mark("held")
+            probe.release()
+            probe.mark("released")
+            self.due = time.monotonic() + (10.1 if watch else 1.1)
+        except BaseException as error:
+            try:
+                probe.stop()
+            except BaseException as cleanup:
+                raise error from cleanup
+            raise
 
     def finish(self) -> dict:
         probe, marks = self.probe, self.probe.marks
@@ -482,16 +508,23 @@ def main() -> int:
         os.environ.pop(name, None)
     started = time.monotonic()
     folder = Path(tempfile.mkdtemp(prefix="memory-profile-", dir=options.tmp))
-    rows, waiting, lock, all_started = [], [], threading.Lock(), threading.Event()
+    rows, waiting, failures, lock, all_started = [], [], [], threading.Lock(), threading.Event()
     watched = threading.Semaphore(3)  # servers that keep their memory for ten seconds, and there is only so much
 
     def run(job):
         name, body, allocator, watch = job
+        acquired = False
         if watch:
             watched.acquire()
-        made = Run(folder, name, body, allocator, watch, data)
-        with lock:
-            waiting.append(made)
+            acquired = True
+        try:
+            made = Run(folder, name, body, allocator, watch, data)
+            with lock:
+                waiting.append(made)
+        except BaseException:
+            if acquired:
+                watched.release()
+            raise
 
     def finish():
         """Looks again at each server when its time has come, and stops it."""
@@ -505,9 +538,19 @@ def main() -> int:
             if due is None:
                 time.sleep(0.05)
                 continue
-            rows.append(due.finish())
-            if due.watch:
-                watched.release()
+            try:
+                rows.append(due.finish())
+            except BaseException as error:
+                with lock:
+                    failures.append(error)
+                try:
+                    due.probe.stop()
+                except BaseException as cleanup:
+                    with lock:
+                        failures.append(cleanup)
+            finally:
+                if due.watch:
+                    watched.release()
 
     try:
         data = Data(folder)
@@ -518,14 +561,29 @@ def main() -> int:
         finisher.start()
         try:
             with ThreadPoolExecutor(max(options.jobs, 1)) as workers:
-                list(workers.map(run, jobs))
+                future_results = [workers.submit(run, job) for job in jobs]
+                for future in future_results:
+                    try:
+                        future.result()
+                    except BaseException as error:
+                        with lock:
+                            failures.append(error)
         finally:
             all_started.set()
             finisher.join()
+        if failures:
+            raise RuntimeError(f"{len(failures)} memory-profile job(s) failed") from failures[0]
+        if len(rows) != len(jobs):
+            raise RuntimeError(f"memory-profile completed {len(rows)} of {len(jobs)} scheduled jobs")
     finally:
-        for left in waiting:
-            left.probe.server.process.kill()
-        shutil.rmtree(folder, ignore_errors=True)
+        try:
+            for left in waiting:
+                try:
+                    left.probe.stop()
+                except BaseException as error:
+                    failures.append(error)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
     order = [name for name, _, _, _ in SCENARIOS]
     rows.sort(key=lambda row: (order.index(row["scenario"]), list(ALLOCATORS).index(row["allocator"])))
 

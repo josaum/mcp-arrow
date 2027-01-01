@@ -569,10 +569,13 @@ def test_the_limits_without_an_option_are_those_of_8_gib():
     assert limited("--memory-limit", 8 << 30) == (0, memory_line(8 << 30, f"sets --max-held-bytes {budget - budget // 5} and --max-result-bytes {budget // 5}"))
 
 
-def test_arrow_takes_its_memory_from_the_system(start):
+@pytest.mark.parametrize("inherited_debug", ["schedtrace=0", "schedtrace=2147483647"])
+def test_arrow_takes_its_memory_from_the_system(start, monkeypatch, inherited_debug):
     """Its own allocator keeps much more than is in use. Whoever names one in the environment gets that."""
+    monkeypatch.setenv("GODEBUG", inherited_debug)
+
     def pool(env) -> str:
-        server = start(env=env)
+        server = start(env={"GODEBUG": "", **env})
         server.ok("query_database", ONE)
         with open(f"/proc/{server.process.pid}/environ", "rb") as environment:
             found = [entry for entry in environment.read().split(b"\0") if entry.startswith(b"ARROW_DEFAULT_MEMORY_POOL=")]

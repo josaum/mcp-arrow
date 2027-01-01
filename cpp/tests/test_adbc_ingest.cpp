@@ -346,6 +346,7 @@ void TestSharedCursor() {
 void TestStatements() {
   using mcp::adbc::HasSeveralStatements;
   using mcp::adbc::MayChangeData;
+  using mcp::adbc::ChangesBeforeTheLast;
   for (const char* question : {"select 1", "  SELECT * from t", "-- delete\nselect 1", "/* update; */ (select 1)", "values (1)", "from t", "explain delete from t", "show tables",
                                "with a as (select 1) select * from a", "pragma table_info(t)", "with a as (select updated_at, is_deleted, replace(x, 'a', 'b') from t) select * from a",
                                "with a as (select 'delete' as \"insert\") /* update */ select * from a -- merge"}) {
@@ -378,6 +379,39 @@ void TestStatements() {
   CHECK(!Mentions("select \u00e9attach, \u4ef7attach from t", "attach"));  // letters stay letters
   using mcp::adbc::LastStatement;
   CHECK(LastStatement("set threads = 4; select ';' from t; -- done") == " select ';' from t; -- done" && LastStatement("select 1;;") == "select 1;;" && LastStatement("").empty());
+  CHECK(!ChangesBeforeTheLast("select 1; select ';insert into t'; -- delete"));
+  CHECK(!ChangesBeforeTheLast("select 1 /* ; update t */; with a as (select 'delete from t') select * from a"));
+  CHECK(ChangesBeforeTheLast("insert into t values (1); select * from t"));
+  CHECK(!ChangesBeforeTheLast("select * from t; update t set a = 1"));
+  CHECK(!ChangesBeforeTheLast("select 1; WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a"));
+  CHECK(!ChangesBeforeTheLast("select 1;") && !ChangesBeforeTheLast("") && !ChangesBeforeTheLast("insert into t values (1);"));
+  CHECK(ChangesBeforeTheLast("select 1; WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a; select 2; "));
+  CHECK(!ChangesBeforeTheLast("select 1; -- insert into t"));
+  using mcp::adbc::ChangesMemory;
+  using mcp::adbc::Dialect;
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET memory_limit = '1GiB'"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET \"memory_limit\" = '1GiB'; SELECT 1"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET threads = 1; RESET temp_directory"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "RESET \"memory_limit\""));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET GLOBAL /* scope */ \"temp_directory\" = ''"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET GLOBAL\tmemory_limit = '1GB'"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET GLOBAL memory_limit TO '1GiB'"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET temp_directory TO '/tmp'"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET \"memory_limit\" /* comment */ TO '1GiB'"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET memory_limit TO CASE WHEN 1=1 THEN '1GB' ELSE '2GB' END"));
+  CHECK(!ChangesMemory(Dialect::kDuckDb, "SET threads TO CASE WHEN 1=1 THEN 1 ELSE 2 END; SELECT 'memory_limit'"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET GLOBAL  \n  memory_limit = '1GB'"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET\u00a0GLOBAL\u00a0memory_limit = '1GB'"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "RESET LOCAL memory_limit"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET SESSION max_memory = '1GiB'"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SELECT 1 /* ; */; PRAGMA \"max_memory\"='1GiB'"));
+  CHECK(!ChangesMemory(Dialect::kDuckDb, "SET threads = 1; SELECT current_setting('memory_limit')"));
+  CHECK(!ChangesMemory(Dialect::kDuckDb, "SELECT 'SET memory_limit = 1', 'memory_limit' /* = */"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET /* /* */ */ memory_limit = '1GiB'"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET -- to\n memory_limit = '1GiB'"));
+  for (const char* sql : {"PRAGMA hard_heap_limit = 1", "select 1; PRAGMA main.\"soft_heap_limit\"(1)", "explain pragma [hard_heap_limit] /* to */ = 1"}) CHECK(ChangesMemory(Dialect::kSqlite, sql));
+  for (const char* sql : {"PRAGMA hard_heap_limit", "PRAGMA table_info(t)", "select 'hard_heap_limit = 1'"}) CHECK(!ChangesMemory(Dialect::kSqlite, sql));
+  CHECK(!ChangesMemory(Dialect::kPostgres, "SET memory_limit = '1GiB'"));
   using mcp::adbc::WithoutEnd;
   CHECK(WithoutEnd("select 1;") == "select 1" && WithoutEnd("select 1 ; ;\n -- done; or\n") == "select 1 " && WithoutEnd("select ';'") == "select ';'");
   CHECK(WithoutEnd("select E'a\\'; '") == "select E'a\\'; '" && WithoutEnd("select 1 -- one") == "select 1 -- one" && WithoutEnd("select 1; select 2") == "select 1; select 2");
