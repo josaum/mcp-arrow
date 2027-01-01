@@ -4,10 +4,10 @@ This document explains how the server is put together and why. It is for someone
 
 ## What it is for
 
-A language model is good at deciding which data to look at and poor at carrying it. The server lets a model run SQL, read files and load tables while the rows themselves never pass through the model's context:
+A language model is good at deciding which data to look at and poor at carrying it. The server lets a model run SQL, read files and load tables while the bulk of the rows stays out of the model's context:
 
 - A tool call returns a short **summary** (row count, schema, a few preview rows) and a **handle**.
-- The rows stay in the server. A client fetches them over a separate **data plane**, or passes the handle to the next tool.
+- The full result stays in the server. A client fetches it over a separate **data plane**, or passes the handle to the next tool. Only the preview rows are in the answer; a result under the inline threshold has all its rows there.
 
 Goals, in the order they win when they conflict:
 
@@ -74,9 +74,9 @@ Almost everything is in one translation unit, `src/arrow_mcp_server.cpp`, divide
 1. **Read.** The stdio loop parses the line and checks the protocol version in use for this client.
 2. **Dispatch.** The call goes to a worker with a stop token. A later `notifications/cancelled` with its id requests the stop.
 3. **Allow.** `CheckSource` compares the URI with the operator's `--allow` list. SQL for an in-process engine is also checked, because SQL can open files.
-4. **Run.** The statement runs through ADBC. Batches arrive as an Arrow C stream and are collected until `maxRows` or `--max-result-bytes`; a statement that is cut is cancelled in the database.
+4. **Run.** The statement runs through ADBC. Batches arrive as an Arrow C stream and are collected until `maxRows` or `--max-result-bytes`. A question that is cut is stopped in the database. A statement that changes data has already run when its rows arrive, so cutting what is shown of them neither stops nor undoes it.
 5. **Check.** Driver-specific faults are looked for (see "Decisions" below). A result that cannot be trusted is refused.
-6. **Hold.** The table becomes a handle. If the client can map memory, the table is copied into a sealed memfd first and the handle points into it.
+6. **Hold.** The table becomes a handle, and a transport is chosen from what the client accepts and how large the result is. If that is shared memory, the table is copied into a sealed memfd first and the handle points into it. A result small enough to travel in the message names Flight instead, because a memfd costs a file descriptor per handle.
 7. **Answer.** The model gets the summary text; `structuredContent` carries the same as JSON-LD; the extension's envelope in `_meta` tells the client how to fetch.
 8. **Fetch.** The client claims the memfd or calls Flight `DoGet` with the handle id. Neither path goes through the stdio loop.
 
@@ -92,7 +92,7 @@ Almost everything is in one translation unit, `src/arrow_mcp_server.cpp`, divide
 
 **The allow-list is compared as text, conservatively.** A URI is refused if it is not written plainly enough to check (`..`, percent-escapes of separators) or carries a parameter that could redirect it. Relative entries are made absolute at start; entries containing `..` are refused. The cost is that some harmless spellings are refused.
 
-**Files are read by the server's own loop, not Arrow's scanner.** The scanner reads ahead by row count regardless of size. Reading batch by batch lets the memory limit apply; it costs code that Arrow would otherwise provide.
+**Parquet and Arrow files are read by the server's own loop, not Arrow's scanner.** The scanner reads ahead by row count regardless of size. Reading batch by batch lets the memory limit apply; it costs code that Arrow would otherwise provide. CSV is still read through Arrow's scanner, and its batches are allocated outside the server's pool.
 
 **No encoder from JSON-LD, no shape validation.** The server describes tables and refuses contexts that would make readers drop data. It does not parse JSON-LD into Arrow or check SHACL.
 
@@ -115,8 +115,8 @@ The causes found were DuckDB's own working memory, Arrow's allocator (huge pages
 
 ## Cancellation and shutdown
 
-- **A cancelled call** has its statement cancelled in the database, and keeps no handle, whenever the cancellation arrives. A load on one connection, the default, is one transaction and is rolled back; what was already committed by then stays. A load over `parallelConnections` is not one transaction, and the rows it has written stay. So a cancelled load is not proof that nothing was written: stderr says what became of it, and the README's "Stopping a call" has the details.
-- **End of input:** running calls are answered, clients finish fetching, exit code 0. Calls still running after `--drain-seconds` are stopped and the exit code is 1. Calls the client had already cancelled are not waited for.
+- **A cancelled call** has its statement cancelled in the database, and keeps no handle, whenever the cancellation arrives. A `query_database` statement that changes data is not undone by stopping the reading of its rows. A load on one connection, the default, is one transaction and is rolled back; what was already committed by then stays. A load over `parallelConnections` is not one transaction, and the rows it has written stay. So a cancelled load is not proof that nothing was written: stderr says what became of it, and the README's "Stopping a call" has the details.
+- **End of input:** running calls are answered and clients may go on fetching until `--drain-seconds` is over; a fetch still in progress then is cut off. If nothing had to be stopped, the exit code is 0. Calls still running after `--drain-seconds` are stopped and the exit code is 1. Calls the client had already cancelled are not waited for.
 - **SIGTERM or SIGINT:** calls are stopped at once; sockets are removed in every case.
 
 ## How it is tested
