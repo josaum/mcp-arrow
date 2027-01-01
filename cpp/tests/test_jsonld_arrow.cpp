@@ -191,6 +191,20 @@ void TestBudget() {
   document.max_bytes = 5000;
   CHECK(DecodeFramedEntities(*row->schema(), {row}, document).status().IsCapacityError());
 
+  // An IRI-coerced binary is encoded only within the document budget during validation too.
+  arrow::BinaryBuilder bytes;
+  CHECK(bytes.AppendNull().ok());
+  CHECK(bytes.Append(std::string(1 << 20, 'x')).ok());
+  std::shared_ptr<arrow::Array> binary;
+  CHECK(bytes.Finish(&binary).ok());
+  const auto context = arrow::key_value_metadata({"jsonld:context"}, {R"({"@vocab":"urn:x:","data":{"@type":"@id"}})"});
+  const auto binary_schema = arrow::schema({arrow::field("data", arrow::binary())}, context);
+  const auto binary_batch = arrow::RecordBatch::Make(binary_schema, 2, {binary});
+  DecodeReport binary_report;
+  document.max_bytes = 200;
+  CHECK(DecodeFramedEntities(*binary_schema, {binary_batch}, document, &binary_report).ok() && binary_report.rows == 1 && binary_report.cut_by_size);
+  CHECK(DecodeFramedEntities(*binary_schema, {binary_batch->Slice(1)}, document).status().IsCapacityError());
+
   // What was in the writer before counts, and exactly the limit is still within it.
   const auto text = Array(arrow::utf8(), R"(["12345678"])");
   for (const size_t limit : {size_t{12}, size_t{13}, size_t{14}}) {
