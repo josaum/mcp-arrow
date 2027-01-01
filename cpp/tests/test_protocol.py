@@ -333,7 +333,7 @@ def test_calls_that_do_not_end_are_stopped(place, start, gate):
 async def test_a_client_that_hangs_up_during_a_call_leaves_nothing_behind(place, gate):
     """The SDK gives a server two seconds to leave, then two more after a signal, and then kills it. Its sockets are gone by then."""
     held = gate()
-    async with Client(StdioServerParameters(command=str(BINARY), env={**os.environ, "XDG_RUNTIME_DIR": str(place)})) as client:
+    async with Client(StdioServerParameters(command=str(BINARY), args=["--allow", "flightsql://"], env={**os.environ, "XDG_RUNTIME_DIR": str(place)})) as client:
         async with anyio.create_task_group() as calls:
             calls.start_soon(client.call_tool, "query_database", held.query["arguments"])
             assert await anyio.to_thread.run_sync(lambda: held.waiting.acquire(timeout=60)), "the query did not get to its database"
@@ -386,7 +386,7 @@ def test_drivers_written_in_go_find_their_setting(start):
         server.result("server/discover")
         process = f"/proc/{server.process.pid}"
         assert f"GODEBUG={wanted}".encode() in open(f"{process}/environ", "rb").read().split(b"\0")
-        assert open(f"{process}/cmdline", "rb").read().split(b"\0")[1:] == [b"--lease-seconds", b"7", b""]
+        assert open(f"{process}/cmdline", "rb").read().split(b"\0")[1:] == [b"--allow", b"*", b"--lease-seconds", b"7", b""]
         assert open(f"{process}/comm").read().strip() == BINARY.name[:15]
 
 

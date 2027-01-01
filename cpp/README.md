@@ -158,8 +158,8 @@ CSV means commas, or tabs in `.tsv` files, and a first line with the names. The 
 ## Options
 
 ```
---allow SOURCE           Only open this source, to read or to write. A SOURCE ending in '/' allows everything under it, and
-                         one like profile:// everything of its kind.
+--allow SOURCE           Open this source, to read or to write. A SOURCE ending in '/' allows everything under it, and
+                         one like profile:// everything of its kind. Without it, only databases in memory. '*' is everything.
 --allow-flight-host HOST A handle from another server may be fetched from Flight on HOST. Without it, only this machine.
 --allow-context URL      A JSON-LD context may refer to the context at URL.
 --private-tickets        Do not accept a handle id as a Flight ticket.
@@ -182,8 +182,8 @@ CSV means commas, or tabs in `.tsv` files, and a first line with the names. The 
 ## Before you give it to a model
 
 - `query_database` runs whatever SQL it is given, including `DROP`. Connect it with a database user that may only do what the model should. The tool is marked destructive so that hosts ask.
-- Without `--allow` every database and path the process can reach is open to the model. List the sources. A listed place may be written with or without the `/` at its end, and a local one as a path or as `file://`. A URI under a listed one is refused if a parameter in it could lead somewhere else (`host`, `endpoint_override` and the like) or changes how the connection is encrypted (`sslmode`), or if a link on its path leads out. What Azure needs to sign in, such as a SAS token, may be added. Give the whole URI with its parameters to allow any other. For an S3-compatible store, set `AWS_ENDPOINT_URL` in the server's `env` and list `s3://bucket/`: the URIs then need no `endpoint_override`.
-- SQL can open files too. With `--allow`, DuckDB is started with `enable_external_access = false`. SQLite has no such setting, so it only gets statements that are known to stay in their file, and `ATTACH` and `VACUUM INTO` are not among them. A profile is opened as its author wrote it, and what a database server lets SQL do is up to that server.
+- Without `--allow` only databases in memory are open (`sqlite://` and `duckdb://`), and SQL there is kept from files. List the sources that the model is to have. `--allow '*'` opens every database and path that the process can reach: that is for a machine with nothing on it that the model should not see. A listed place may be written with or without the `/` at its end, and a local one as a path or as `file://`. A URI under a listed one is refused if a parameter in it could lead somewhere else (`host`, `endpoint_override` and the like) or changes how the connection is encrypted (`sslmode`), or if a link on its path leads out. What Azure needs to sign in, such as a SAS token, may be added. Give the whole URI with its parameters to allow any other. For an S3-compatible store, set `AWS_ENDPOINT_URL` in the server's `env` and list `s3://bucket/`: the URIs then need no `endpoint_override`.
+- SQL can open files too. Unless `--allow '*'` was given, DuckDB is started with `enable_external_access = false`. SQLite has no such setting, so it only gets statements that are known to stay in their file, and `ATTACH` and `VACUUM INTO` are not among them. A profile is opened as its author wrote it, and what a database server lets SQL do is up to that server.
 - A URI in a call can carry a password. It is taken out of every answer and of `prov:hadPrimarySource`, as are the values of parameters that are not known to be harmless, but it has been in the conversation. Use profiles.
 - Handles are bearer references with 80 random bits. Flight listens on loopback unless you say otherwise, without TLS. On a shared machine, `--flight-uri grpc+unix:///path` keeps other users out.
 - Everything read from files, from other servers and from Flight is validated in full before it is used, and reading is bounded by the memory options above.

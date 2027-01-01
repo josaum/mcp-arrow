@@ -42,7 +42,7 @@ def numbers(rows: int = ROWS) -> pa.Table:
 
 
 def stdio(*args, **env) -> StdioServerParameters:
-    return StdioServerParameters(command=str(BINARY), args=list(args), env={**os.environ, **env})
+    return StdioServerParameters(command=str(BINARY), args=["--allow", "*", *args], env={**os.environ, **env})
 
 
 def offer(*kinds, **more) -> dict:
