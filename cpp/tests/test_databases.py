@@ -1235,6 +1235,7 @@ def test_calls_that_never_end_do_not_keep_others_waiting(server, tmp_path):
         server.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": call}})
     answer = server.read()
     assert answer["id"] == waiting and '{"one":1}' in text_of(answer["result"])
+    assert server.result("ping", modern=False) == {}  # the server has read every cancellation by now: one was enough for the answer above
     # Their client has given them up, so the server does not stay for them, and does not call its end a failure. It says what it left.
     server.process.terminate()
     assert server.process.wait(20) == 0
