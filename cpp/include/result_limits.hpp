@@ -365,19 +365,40 @@ class OrderedParts {
   /// Offers the next batch of partition `part`. False when its reader should stop.
   bool Add(size_t part, std::shared_ptr<arrow::RecordBatch> batch) {
     if (batch->num_rows() == 0) return true;
+    Part& own = parts_[part];
     arrow::Status taken;
+    bool cut = false;
     if (pool_ != nullptr) {
-      auto moved = TakeOver(batch, pool_);
-      taken = moved.status();
-      if (moved.ok()) batch = std::move(*moved);
+      // What is before this batch only grows, so what does not fit now never will, and is not copied: there may be no
+      // memory for all of the batch, where there is for the rows that are wanted.
+      Limits left = limits_;
+      int64_t added = 0;
+      {
+        const std::lock_guard lock(mutex_);
+        const Held held = Before(part);
+        if (Full({held.rows + own.rows, held.bytes + own.bytes, held.ended})) {
+          more_ = true;
+          return false;
+        }
+        left.max_rows -= held.rows + own.rows;
+        left.max_bytes -= held.bytes + own.bytes;
+        added = own.ledger.Add(*batch);
+        own.ledger.Remove(*batch);
+      }
+      if (batch->num_rows() > left.max_rows || added > left.max_bytes) {
+        left.max_bytes += BufferLedger().Add(*batch) - added;  // the dictionary that it shares with those before it
+        Collector first(left, pool_);
+        cut = !first.Add(batch);
+        taken = first.failure();
+        Fetched rows = first.Finish(nullptr);
+        batch = rows.batches.empty() ? nullptr : std::move(rows.batches.front());
+      } else {
+        auto moved = TakeOver(batch, pool_);
+        taken = moved.status();
+        batch = moved.ok() ? std::move(*moved) : nullptr;
+      }
     }
     const std::lock_guard lock(mutex_);
-    Part& own = parts_[part];
-    if (!taken.ok()) {  // the result ends here: the rows of later partitions cannot stand in for these
-      own.failure = std::move(taken);
-      more_ = true;
-      return false;
-    }
     Held held = Before(part);
     held.rows += own.rows;
     held.bytes += own.bytes;
@@ -385,25 +406,31 @@ class OrderedParts {
       more_ = true;
       return false;
     }
-    const int64_t rows = batch->num_rows(), bytes = own.ledger.Add(*batch);
-    own.rows += rows;
-    own.bytes += bytes;
-    own.batches.push_back(std::move(batch));
-    held.rows += rows;
-    held.bytes += bytes;
+    if (batch != nullptr) {
+      const int64_t rows = batch->num_rows(), bytes = own.ledger.Add(*batch);
+      own.rows += rows;
+      own.bytes += bytes;
+      own.batches.push_back(std::move(batch));
+      held.rows += rows;
+      held.bytes += bytes;
+    }
+    // The rows of later partitions cannot stand in for those that were left out here.
+    own.failure = std::move(taken);
+    own.ended = cut || !own.failure.ok();
+    held.ended = own.ended;
     // When the result ends inside this batch, there is nothing more to learn from this partition. When it
     // ends exactly with it, the next batch is what tells whether the source had more.
-    const bool ends_inside = held.rows > limits_.max_rows || held.bytes > limits_.max_bytes;
+    const bool ends_inside = held.ended || held.rows > limits_.max_rows || held.bytes > limits_.max_bytes;
     if (ends_inside) more_ = true;
 
     // What later partitions hold may have lost the room it was in.
     for (size_t later = part + 1; later < parts_.size(); ++later) {
       Part& other = parts_[later];
       // With its last batch it is not full, so without it neither: the usual case, and nothing to look at.
-      while (!other.batches.empty() && Full({held.rows + other.rows, held.bytes + other.bytes})) {
+      while (!other.batches.empty() && Full({held.rows + other.rows, held.bytes + other.bytes, held.ended})) {
         const arrow::RecordBatch& last = *other.batches.back();
         const int64_t freed = other.ledger.Remove(last);
-        if (!Full({held.rows + other.rows - last.num_rows(), held.bytes + other.bytes - freed})) {
+        if (!Full({held.rows + other.rows - last.num_rows(), held.bytes + other.bytes - freed, held.ended})) {
           other.ledger.Add(last);  // the result reaches into this batch, or past it: it stays
           break;
         }
@@ -433,7 +460,7 @@ class OrderedParts {
       for (auto& batch : part.batches) {
         if (room) room = collector.Add(std::move(batch));
       }
-      if (room && !part.failure.ok()) {
+      if (room && part.ended) {
         room = false;
         failure_ = part.failure;
       }
@@ -455,11 +482,13 @@ class OrderedParts {
     BufferLedger ledger;
     int64_t rows = 0;
     int64_t bytes = 0;
-    arrow::Status failure;  // there was no memory for its next batch
+    bool ended = false;     // the result ends after its batches, whatever later partitions have
+    arrow::Status failure;  // why, if there was no memory for its next batch
   };
   struct Held {
     int64_t rows = 0;
     int64_t bytes = 0;
+    bool ended = false;
   };
 
   /// What the partitions before `part` hold.
@@ -468,11 +497,12 @@ class OrderedParts {
     for (size_t i = 0; i < part; ++i) {
       held.rows += parts_[i].rows;
       held.bytes += parts_[i].bytes;
+      held.ended = held.ended || parts_[i].ended;
     }
     return held;
   }
 
-  [[nodiscard]] bool Full(Held held) const { return held.rows >= limits_.max_rows || held.bytes >= limits_.max_bytes; }
+  [[nodiscard]] bool Full(Held held) const { return held.ended || held.rows >= limits_.max_rows || held.bytes >= limits_.max_bytes; }
 
   const Limits limits_;
   arrow::MemoryPool* const pool_;

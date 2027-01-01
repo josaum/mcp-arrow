@@ -466,6 +466,21 @@ inline std::string DriverOfProfile(const std::string& text) {
   return {};
 }
 
+/// Whether a profile has an option of that name on a line of its own. What a comment or another value says does not count.
+inline bool ProfileSets(const std::string& text, std::string_view option) {
+  std::istringstream lines(text);
+  for (std::string line; std::getline(lines, line);) {
+    const size_t equals = line.find('=');
+    if (equals == std::string::npos) continue;
+    std::string key;
+    for (const char c : std::string_view(line).substr(0, equals)) {
+      if (std::isspace(static_cast<unsigned char>(c)) == 0 && c != '"' && c != '\'') key += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (!key.starts_with('#') && (key == option || key.ends_with("." + std::string(option)))) return true;
+  }
+  return false;
+}
+
 inline arrow::Result<Target> ResolveTarget(std::string_view uri) {
   const std::string scheme = SchemeOf(uri);
   if (scheme.empty()) return arrow::Status::Invalid("'uri' must look like scheme://..., for example postgresql://host/db or profile://name");
@@ -655,6 +670,7 @@ class Database {
   arrow::Status Init(const Target& target, const std::string* driver, bool* driver_missing) {
     profile_ = target.profile;
     engine_bytes_ = target.engine_bytes;
+    share_ = target.share;
     Problem problem;
     ARROW_RETURN_NOT_OK(problem.ToStatus(AdbcDatabaseNew(&database_, problem.slot()), "Could not start ADBC"));
     live_ = true;
@@ -684,6 +700,7 @@ class Database {
   }
 
   std::unique_ptr<detail::Hold> hold_;  // given back when the database has been released
+  std::shared_ptr<const void> share_;  // what is set aside for `engine_bytes_`: until then as well, whichever call ends first
   AdbcDatabase database_{};
   bool live_ = false;
   std::mutex connecting_;  // ADBC allows one thread at a time in a database, and connecting is a call into it
@@ -811,10 +828,10 @@ class Connection {
     if (dialect() == Dialect::kSqlite) Execute(("PRAGMA hard_heap_limit = " + std::to_string(bytes)).c_str());
     if (dialect() != Dialect::kDuckDb || profile.empty()) return;
     const std::string text = TextOfProfile(profile);
-    if (text.find("memory_limit") == std::string::npos && text.find("max_memory") == std::string::npos) {
+    if (!ProfileSets(text, "memory_limit") && !ProfileSets(text, "max_memory")) {
       Execute(("SET memory_limit = '" + DuckDbMemory(bytes) + "'").c_str());
     }
-    if (text.find("temp_directory") == std::string::npos) Execute("SET temp_directory = ''");
+    if (!ProfileSets(text, "temp_directory")) Execute("SET temp_directory = ''");
   }
 
   /// Runs a statement that sets something. Where the database has no such setting, nothing is lost.

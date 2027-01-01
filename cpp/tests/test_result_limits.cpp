@@ -437,6 +437,21 @@ void TestTakingOver() {
     const Fetched fetched = parts.Finish(nullptr, &poor, std::make_shared<Counted>());
     CHECK(fetched.rows == 1000 && fetched.truncated && fetched.no_memory && parts.failure().IsOutOfMemory());
   }
+  {  // of a batch that there is no memory for, the rows that are wanted are copied, and no others
+    arrow::ProxyMemoryPool own(arrow::default_memory_pool());
+    arrow::CappedMemoryPool poor(&own, 20000);
+    const auto large = Foreign(*Numbers(0, 10000));
+    OrderedParts few(2, {10, kNoLimit}, &poor);
+    CHECK(few.Add(1, numbers->Slice(0, 5)) && !few.Add(0, large) && !few.Wanted(1) && few.bytes() == 80);
+    const Fetched ten = few.Finish(nullptr, &poor, std::make_shared<Counted>());
+    CHECK(ten.truncated && !ten.no_memory && few.failure().ok() && Values(ten) == Range(0, 10));
+    // The limit in bytes falls inside the batch. What comes after it is not put where the rest of it would be.
+    OrderedParts small(2, {kNoLimit, 8100}, &poor);
+    CHECK(small.Add(1, Foreign(*Numbers(5, 1))) && small.Add(0, Foreign(*Numbers(0, 1))) && !small.Add(0, Foreign(*Numbers(1, 10000))));
+    CHECK(!small.Add(1, Foreign(*Numbers(6, 1))));
+    const Fetched cut = small.Finish(nullptr, &poor, std::make_shared<Counted>());
+    CHECK(cut.truncated && !cut.no_memory && cut.rows > 900 && cut.bytes <= 8100 && Values(cut) == Range(0, cut.rows));
+  }
 }
 
 void TestOrderedParts() {

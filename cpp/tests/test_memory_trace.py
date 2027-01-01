@@ -78,3 +78,25 @@ def test_all_that_handles_keep_counts(start, tmp_path, need):
     server.result(RELEASE, {"handleIds": [each["handleId"] for each in made], "reason": "consumed"})
     until(lambda: last(trace)["handles"] == 0)
     assert last(trace)["pool"] == 0
+
+
+def test_a_shared_database_keeps_its_share(start, tmp_path, need):
+    """Calls with one profile may lead to one DuckDB file, and are then in one database. It has the limit of the first of them, which may end before the others."""
+    need("duckdb")
+    (tmp_path / "lake.toml").write_text(f'profile_version = 1\ndriver = "duckdb"\n\n[Options]\npath = "{tmp_path}/lake.duckdb"\n')
+    trace = tmp_path / "memory.trace"
+    server = start("--max-result-bytes", 400_000_000, "--max-held-bytes", 500_000_000, env={"ARROW_MCP_MEMORY_TRACE": str(trace), "ADBC_PROFILE_PATH": str(tmp_path)})
+    lake = {"uri": "profile://lake"}
+    server.ok("query_database", {**lake, "sql": "create table t as select 1 as n"})  # from now on the server knows which file that is
+    until(lambda: last(trace)["pool"] < 1000)
+    endless = {"name": "query_database", "arguments": {**lake, "sql": "select count(*) as n from range(1000000000) a(i), range(100000) b(j) where hash(i, j) = 0"}}
+    first = server.post("tools/call", endless)
+    until(lambda: last(trace)["pool"] >= 336_000_000)  # 400 MB, and 64 of them are in what is set aside for the process
+    second = server.post("tools/call", endless)
+    until(lambda: last(trace)["pool"] >= 400_000_000)
+    time.sleep(1)  # until it is in the database as well
+    server.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": first}})
+    time.sleep(2)  # until the first has left it
+    assert last(trace)["pool"] >= 336_000_000, last(trace)
+    server.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": second}})
+    until(lambda: last(trace)["pool"] < 1000)

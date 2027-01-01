@@ -276,9 +276,11 @@ def test_duckdb_has_a_share_of_the_memory_and_no_more(start, tmp_path, need, mon
     # Behind a profile it is the same DuckDB. What the profile says about its memory is the operator's, and stays.
     (tmp_path / "lake.toml").write_text('profile_version = 1\ndriver = "duckdb"\n\n[Options]\npath = ":memory:"\n')
     (tmp_path / "pond.toml").write_text('profile_version = 1\ndriver = "duckdb"\n\n[Options]\npath = ":memory:"\nmemory_limit = "3GiB"\n')
+    (tmp_path / "mere.toml").write_text('profile_version = 1\ndriver = "duckdb"\n# no memory_limit = and no temp_directory\n# memory_limit = "3GiB"\n\n[Options]\npath = ":memory:"  # max_memory = "3GiB"\n')
     server = start("--max-result-bytes", 100_000_000, env={"ADBC_PROFILE_PATH": str(tmp_path)})
     assert "Out of Memory Error" in server.refused("query_database", {"uri": "profile://lake", **sort}, timeout=300)
     assert '{"setting":"memory_limit=95.3 MiB"}\n{"setting":"temp_directory="}' in text_of(server.ok("query_database", {"uri": "profile://lake", "sql": settings}))
+    assert '{"setting":"memory_limit=95.3 MiB"}\n{"setting":"temp_directory="}' in text_of(server.ok("query_database", {"uri": "profile://mere", "sql": settings}))  # a comment is no setting
     assert '{"setting":"memory_limit=3.0 GiB"}\n{"setting":"temp_directory="}' in text_of(server.ok("query_database", {"uri": "profile://pond", "sql": settings}))
     assert [name for name in os.listdir(tmp_path) if name.endswith(".tmp")] == []
 
@@ -324,6 +326,12 @@ def test_a_result_that_ends_for_want_of_memory(start, warehouse):
     asked = {"uri": f"flightsql://127.0.0.1:{source.port}", "sql": "select price"}
     assert "more memory than the server allows (20.0 MB" in server.refused("query_database", asked)
     assert server.ok("query_database", {**asked, "maxRows": 1000})["structuredContent"]["rowCount"] == 1000
+    # The rows that are wanted are enough, also where the batch that they come in does not fit at all.
+    numbers = pa.table({"price": pa.array(range(1_500_000), pa.int64())})  # 12 MB, and no other type is made of it here
+    source.schema, source.do_get = numbers.schema, lambda context, ticket: flight.RecordBatchStream(numbers)
+    small = start("--max-result-bytes", 4_000_000, "--max-held-bytes", 4_000_000)
+    assert small.ok("query_database", {**asked, "maxRows": 1})["structuredContent"]["rowCount"] == 1
+    source.schema, source.do_get = prices.schema, lambda context, ticket: flight.RecordBatchStream(prices)
     # A statement that changes data has run. It is not said to have failed: the answer has no rows, or the first ones, and says why.
     changed = server.ok("query_database", {**asked, "sql": "insert into prices values (1) returning price"})
     assert changed["structuredContent"]["truncated"] is True and "the memory of this server is full" in text_of(changed) and "limit" not in text_of(changed)
