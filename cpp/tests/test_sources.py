@@ -1158,6 +1158,22 @@ def test_a_listed_source_as_an_operator_writes_it(start, tmp_path, monkeypatch, 
     assert "--allow . is the root of the file system from here" in refused_at_start(".", "/")  # which is everything, and nobody has said so
 
 
+def test_an_exact_directory_does_not_allow_its_files(start, tmp_path, monkeypatch):
+    (tmp_path / "nested").mkdir()
+    pa.parquet.write_table(pa.table({"n": [1]}), tmp_path / "nested" / "one.parquet")
+    monkeypatch.chdir(tmp_path)
+    for entry in (".", str(tmp_path), f"file://{tmp_path}"):
+        server = start("--allow", entry)
+        for uri in (str(tmp_path), f"{tmp_path}/", f"file://{tmp_path}"):
+            assert "scanning this directory needs a recursive grant" in server.refused("scan_object_storage", {"uri": uri}), (entry, uri)
+    assert fetch(start("--allow", "./").ok("scan_object_storage", {"uri": str(tmp_path)})).num_rows == 1
+    assert fetch(start("--allow", "./nested/one.parquet").ok("scan_object_storage", {"uri": str(tmp_path / "nested" / "one.parquet")})).num_rows == 1
+    odd = tmp_path / "v1..v2"
+    odd.mkdir()
+    pa.parquet.write_table(pa.table({"n": [2]}), odd / "one.parquet")
+    assert fetch(start("--allow", f"{odd}/").ok("scan_object_storage", {"uri": f"{odd}/"})).num_rows == 1
+
+
 def test_only_listed_sources(start, tmp_path):
     """With --allow, the server opens what the operator listed and nothing else, whatever a prompt says."""
     inside, outside = tmp_path / "inside", tmp_path / "outside"
@@ -1203,6 +1219,8 @@ def test_a_bucket_is_listed_with_or_without_its_slash(start, s3):
         assert fetch(server.ok("scan_object_storage", {"uri": uri})).equals(SALES), uri
     for elsewhere in ("s3://lake", "s3://lake/", "s3://lake/listed-too/one.parquet", s3("listed/one.parquet")):
         assert "sources" in server.refused("scan_object_storage", {"uri": elsewhere}), elsewhere
+    exact = start("--allow", "s3://lake/listed", env={"AWS_ENDPOINT_URL": f"http://{address}", "AWS_ACCESS_KEY_ID": "AKIDEXAMPLE", "AWS_SECRET_ACCESS_KEY": "sekret-key-value"})
+    assert "scanning this directory needs a recursive grant" in exact.refused("scan_object_storage", {"uri": "s3://lake/listed"})
 
 
 def test_a_list_of_sources_is_not_left_by_other_ways(start, tmp_path, need):

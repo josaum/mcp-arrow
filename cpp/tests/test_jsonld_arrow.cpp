@@ -205,6 +205,26 @@ void TestBudget() {
   CHECK(DecodeFramedEntities(*binary_schema, {binary_batch}, document, &binary_report).ok() && binary_report.rows == 1 && binary_report.cut_by_size);
   CHECK(DecodeFramedEntities(*binary_schema, {binary_batch->Slice(1)}, document).status().IsCapacityError());
 
+  // Every item of an @id list is written, so repeated dictionary values count repeatedly against validation work.
+  const auto dictionary_type = arrow::dictionary(arrow::int8(), arrow::utf8());
+  const auto dictionary_values = Array(arrow::utf8(), R"(["urn:x:)" + std::string(116, 'x') + R"(", "not-an-iri"])");
+  const auto dictionary_items =
+      arrow::DictionaryArray::FromArrays(dictionary_type, Array(arrow::int8(), "[0, 0, 1]"), dictionary_values).ValueOrDie();
+  const auto list = arrow::ListArray::FromArrays(*Array(arrow::int32(), "[0, 3]"), *dictionary_items).ValueOrDie();
+  const auto list_schema = arrow::schema({arrow::field("data", list->type())}, context);
+  const auto list_batch = arrow::RecordBatch::Make(list_schema, 1, {list});
+  document.max_bytes = 250;
+  CHECK(DecodeFramedEntities(*list_schema, {list_batch}, document).status().IsCapacityError());
+  document.max_bytes = 1000;
+  CHECK(DecodeFramedEntities(*list_schema, {list_batch}, document).status().IsInvalid());
+  const auto valid_list = arrow::ListArray::FromArrays(*Array(arrow::int32(), "[0, 2]"), *dictionary_items).ValueOrDie();
+  const auto valid_batch = arrow::RecordBatch::Make(list_schema, 1, {valid_list});
+  const std::string valid = DecodeFramedEntities(*list_schema, {valid_batch}, document).ValueOrDie();
+  document.max_bytes = valid.size();
+  CHECK_EQ(DecodeFramedEntities(*list_schema, {valid_batch}, document).ValueOrDie(), valid);
+  --document.max_bytes;
+  CHECK(DecodeFramedEntities(*list_schema, {valid_batch}, document).status().IsCapacityError());
+
   // What was in the writer before counts, and exactly the limit is still within it.
   const auto text = Array(arrow::utf8(), R"(["12345678"])");
   for (const size_t limit : {size_t{12}, size_t{13}, size_t{14}}) {
