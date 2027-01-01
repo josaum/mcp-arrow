@@ -17,7 +17,7 @@ import pytest
 from conftest import BINARY, EXT, MODERN, SERVER_INFO, text_of
 from mcp import Client, StdioServerParameters
 
-TOOLS = ["query_database", "scan_object_storage", "ingest_arrow_handle", "export_handle_jsonld"]
+TOOLS = ["query_database", "scan_object_storage", "query_handles", "ingest_arrow_handle", "export_handle_jsonld"]
 ONE = {"uri": "sqlite://", "sql": "select 1 as one"}
 
 
