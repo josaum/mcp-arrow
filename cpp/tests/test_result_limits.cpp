@@ -532,6 +532,48 @@ void TestTakingOver() {
     foreign.reset();
     CHECK(released && moved->Equals(*batch));
   }
+  {  // an empty foreign dictionary still keeps the whole imported batch alive
+    struct Release {
+      static void Call(ArrowArray* array) {
+        auto* own = static_cast<std::pair<ArrowArray, bool*>*>(array->private_data);
+        *own->second = true;
+        own->first.release(&own->first);
+        delete own;
+        array->release = nullptr;
+      }
+    };
+    for (const bool nested : {false, true}) {
+      const auto numbers = Numbers(0, 2);
+      const auto empty = arrow::MakeArray(arrow::ArrayData::Make(arrow::int64(), 0, {nullptr, arrow::SliceBuffer(numbers->column_data(0)->buffers[1], 0, 0)}, 0));
+      const auto indices = MUST(arrow::json::ArrayFromJSONString(arrow::int8(), "[null, null]"));
+      auto coded = MUST(arrow::DictionaryArray::FromArrays(arrow::dictionary(arrow::int8(), arrow::int64()), indices, empty));
+      std::shared_ptr<arrow::Array> column = coded;
+      if (nested) column = MUST(arrow::StructArray::Make({column}, {arrow::field("d", column->type())}));
+      const auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("n", arrow::int64()), arrow::field("d", column->type())}), 2, {numbers->column(0), column});
+      bool released = false;
+      ArrowArray inner{};
+      ArrowSchema schema{};
+      CHECK(arrow::ExportRecordBatch(*batch, &inner, &schema).ok());
+      ArrowArray outer = inner;
+      outer.private_data = new std::pair<ArrowArray, bool*>(inner, &released);
+      outer.release = &Release::Call;
+      auto foreign = MUST(arrow::ImportRecordBatch(&outer, &schema));
+      const auto& data = nested ? foreign->column_data(1)->child_data[0] : foreign->column_data(1);
+      const auto& buffer = data->dictionary->buffers[1];
+      CHECK(buffer != nullptr && buffer->size() == 0 && is_foreign(*buffer));
+      arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+      const auto account = std::make_shared<Counted>();
+      {
+        Collector collector({kNoLimit, kNoLimit}, &pool, Origin::kDriver, account);
+        CHECK(collector.Add(foreign) && pool.bytes_allocated() == 0 && account->bytes == BufferLedger(true).Add(*foreign, is_foreign));
+        auto fetched = collector.Finish(nullptr);
+        CHECK(fetched.batches[0] == foreign && fetched.batches[0]->ValidateFull().ok() && fetched.batches[0]->Equals(*batch));
+        foreign.reset();
+        CHECK(!released);
+      }
+      CHECK(released);
+    }
+  }
   {  // a piece of a buffer keeps all of it
     const auto whole = Foreign(*Numbers(0, 1000))->column_data(0)->buffers[1];
     const auto piece = OneColumn("n", arrow::MakeArray(arrow::ArrayData::Make(arrow::int64(), 10, {nullptr, arrow::SliceBuffer(whole, 80, 80)}, 0)));

@@ -278,7 +278,7 @@ struct Moves {
   [[nodiscard]] bool All(const arrow::ArrayData& data, bool movable = true) const {
     movable = movable && Takes(data);
     for (const auto& buffer : data.buffers) {
-      if (!movable && Takes(buffer.get())) return false;
+      if (!movable && buffer != nullptr && buffer->is_cpu() && IsForeign(*buffer, pool)) return false;
     }
     return std::ranges::all_of(data.child_data, [&](const auto& child) { return All(*child, movable); }) && (data.dictionary == nullptr || All(*data.dictionary, false));
   }
