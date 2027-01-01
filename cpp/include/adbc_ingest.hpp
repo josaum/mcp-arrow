@@ -86,8 +86,12 @@ inline arrow::Result<std::string> IpcFileDigest(std::string_view file) {
 /// A read-only mapping of memory that can no longer change, as a buffer Arrow arrays can point into.
 class MmapSealedBuffer final : public arrow::Buffer {
  public:
-  MmapSealedBuffer(const uint8_t* data, int64_t size) : Buffer(data, size) {}
+  /// `with` is kept until the memory is unmapped.
+  MmapSealedBuffer(const uint8_t* data, int64_t size, std::shared_ptr<const void> with = {}) : Buffer(data, size), with_(std::move(with)) {}
   ~MmapSealedBuffer() override { ::munmap(const_cast<uint8_t*>(data()), static_cast<size_t>(size())); }
+
+ private:
+  const std::shared_ptr<const void> with_;
 };
 
 /// The batches of an Arrow IPC file, one after the other.

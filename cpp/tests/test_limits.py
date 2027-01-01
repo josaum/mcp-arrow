@@ -211,7 +211,7 @@ def resident(server, what="VmRSS") -> float:
 @pytest.mark.parametrize("source", ["a file", "a database"])
 def test_memory_of_handles_that_are_gone_goes_back(start, tmp_path, source, ending):
     """An allocator keeps what was freed for the next request, and the process stays as large as it ever was. The server gives it back, within ten seconds."""
-    lease = 2 if ending == "expired" else 600
+    lease = 10 if ending == "expired" else 600  # all five below have to be there at one time, also on a slow machine
     server = start("--max-result-bytes", 100_000_000, "--max-held-bytes", 400_000_000, "--lease-seconds", lease)
     if source == "a file":  # in the memory of Arrow's pool
         pa.parquet.write_table(numbers(3_600_000), tmp_path / "big.parquet", row_group_size=100_000)  # 86 MB once it is read
@@ -220,7 +220,7 @@ def test_memory_of_handles_that_are_gone_goes_back(start, tmp_path, source, endi
         rows_of = "with recursive n(i) as (select 0 union all select i + 1 from n limit {}) select i, hex(randomblob(40)) as body from n"  # 95 MB of them
         make = lambda rows: server.ok("query_database", {"uri": "sqlite://", "sql": rows_of.format(rows // 4), "previewRows": 0})  # noqa: E731
 
-    def gone(made):
+    def gone(made, ending="released"):
         if ending == "released":
             assert server.result("io.github.josaum/arrow/release", {"handleIds": [each["structuredContent"]["handleId"] for each in made]})["released"] == len(made)
         else:
@@ -233,7 +233,7 @@ def test_memory_of_handles_that_are_gone_goes_back(start, tmp_path, source, endi
     made = [make(3_600_000) for _ in range(5)]  # the first of them has to go for the last
     full = resident(server)
     assert full > idle + 300 or not SIZES_TELL, (idle, full)
-    gone(made[1:])
+    gone(made[1:], ending)
     # Four fifths of it at least. How near it comes to what it was depends on the allocator: with Arrow's own it is within
     # 15% and 8 MB, with glibc's the end of each thread's heap stays, which was up to 48 MB here.
     most, seen = idle + (full - idle) / 5, []

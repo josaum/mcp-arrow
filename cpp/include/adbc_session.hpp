@@ -297,7 +297,7 @@ inline std::vector<std::string_view> Statements(std::string_view sql) {
 inline bool ChangesBeforeTheLast(std::string_view sql) {
   auto statements = Statements(sql);
   if (!statements.empty()) statements.pop_back();
-  return std::ranges::any_of(statements, MayChangeData);
+  return std::ranges::any_of(statements, [](std::string_view statement) { return !OneOf(SqlWords(statement).Next(), {"set", "reset", "use", "load"}) && MayChangeData(statement); });
 }
 
 /// The last statement of a SQL text, for a database that runs all of them and returns what the last one does.

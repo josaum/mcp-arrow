@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pyarrow as pa
 import pyarrow.csv
+import pyarrow.flight as flight
 import pyarrow.parquet
 import pytest
 import memory_profile
@@ -111,6 +112,28 @@ def test_rows_count_once_whoever_allocates_them(start, tmp_path, form):
         assert made["byteSize"] <= now["pool"] < 1.3 * made["byteSize"] and now["arrow"] < 1.3 * now["pool"], (arguments, made["byteSize"], now)
         server.result(RELEASE, {"handleIds": [made["handleId"]], "reason": "consumed"})
         until(lambda: last(trace)["handles"] == 0 and last(trace)["pool"] == 0)
+
+
+def test_shared_memory_counts_until_it_is_unmapped(start, tmp_path):
+    """The handle of a client that has stopped fetching goes when its memory is needed. A batch that is on its way to that client still keeps all of the shared memory."""
+    with pa.ipc.new_file(tmp_path / "held.arrow", pa.schema({"x": pa.binary()})) as writer:
+        writer.write_table(pa.table({"x": pa.array([b"x" * (1 << 20)] * 32)}), max_chunksize=1)
+    trace = tmp_path / "memory.trace"
+    server = start("--max-result-bytes", 40 << 20, "--max-held-bytes", 40 << 20, "--lease-seconds", 1, env={"ARROW_MCP_MEMORY_TRACE": str(trace)})
+    offer = {"io.github.josaum/arrow": {"version": "1.0.0", "transports": ["shm-memfd"]}}
+    scan = {"uri": str(tmp_path / "held.arrow"), "previewRows": 0}
+    held = server.ok("scan_object_storage", scan, meta=offer)["structuredContent"]
+    until(lambda: last(trace)["shared"] > 32 << 20 and last(trace)["pool"] < 40 << 20)
+    # A client whose window does not grow: otherwise gRPC may have all the rows before anything is asked of them.
+    slow = flight.connect(held["flightLocation"], generic_options=[("grpc.http2.bdp_probe", 0), ("grpc.http2.lookahead_bytes", 1 << 16)])
+    reader = slow.do_get(flight.Ticket(held["handleId"].encode()))
+    assert reader.read_chunk().data.num_rows == 1
+    time.sleep(2)  # its lease is over, and it is quiet
+    for meta in (None, offer):  # the second in shared memory needs the room that the rows of the quiet client have
+        assert server.ok("scan_object_storage", {**scan, "maxRows": 31}, meta=meta)["structuredContent"]["rowCount"] == 31
+    time.sleep(0.1)
+    assert last(trace)["pool"] >= 63 << 20, last(trace)  # 32 MB that are still mapped, and 31
+    slow.close()
 
 
 @pytest.mark.parametrize("second_profile", ["lake", "pond"])

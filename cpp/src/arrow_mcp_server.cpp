@@ -746,10 +746,7 @@ struct Handle {
   Handle(const Handle&) = delete;
   Handle& operator=(const Handle&) = delete;
   ~Handle() {
-    if (memfd >= 0) {
-      ::close(memfd);  // clients that mapped the memory keep their pages
-      Trimmer::Instance().Shared(-bytes);
-    }
+    if (memfd >= 0) ::close(memfd);  // clients that mapped the memory keep their pages
     Trimmer::Instance().Freed();
   }
 };
@@ -781,14 +778,16 @@ Result<int64_t> WriteIpcFile(const std::shared_ptr<arrow::Schema>& schema, const
 Status ShareSealed(Handle& handle) {
   arrow::io::MockOutputStream counter;
   ARROW_ASSIGN_OR_RAISE(const int64_t size, WriteIpcFile(handle.schema, handle.batches, &counter));
-  auto account = BudgetPool::Instance()->Open();
-  ARROW_RETURN_NOT_OK(account->Grow(size));  // next to the table, which goes when this has been written
-  // Counted before it is there: several of these may be written at one time.
+  // Counted before it is there, as several of these may be written at one time, and until it is unmapped: a batch on its
+  // way to a client keeps all of it, also when the handle is gone.
   struct Counted {
+    std::shared_ptr<mcp::results::Account> account = BudgetPool::Instance()->Open();
     int64_t bytes;
     explicit Counted(int64_t size) : bytes(size) { Trimmer::Instance().Shared(bytes); }
     ~Counted() { Trimmer::Instance().Shared(-bytes); }
-  } counted{size};
+  };
+  const auto counted = std::make_shared<Counted>(size);
+  ARROW_RETURN_NOT_OK(counted->account->Grow(size));  // next to the table, which goes when this has been written
 
   int fd = ::memfd_create("mcp-arrow", MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL);
   if (fd < 0 && errno == EINVAL) fd = ::memfd_create("mcp-arrow", MFD_CLOEXEC | MFD_ALLOW_SEALING);  // kernels before 6.3
@@ -822,7 +821,7 @@ Status ShareSealed(Handle& handle) {
   }
   memory = ::mmap(nullptr, static_cast<size_t>(size), PROT_READ, MAP_SHARED, fd, 0);
   if (memory == MAP_FAILED) return Status::IOError("Could not map the sealed memory: ", std::strerror(errno));
-  auto region = std::make_shared<mcp::adbc::MmapSealedBuffer>(static_cast<const uint8_t*>(memory), size);
+  auto region = std::make_shared<mcp::adbc::MmapSealedBuffer>(static_cast<const uint8_t*>(memory), size, counted);
 
   // Read the file back in place: these batches are views of the shared pages, so the heap copy can go.
   ARROW_ASSIGN_OR_RAISE(auto reader, arrow::ipc::RecordBatchFileReader::Open(std::make_shared<arrow::io::BufferReader>(region)));
@@ -840,9 +839,8 @@ Status ShareSealed(Handle& handle) {
   handle.schema = reader->schema();
   handle.batches = std::move(shared);
   handle.bytes = size;
-  handle.account = std::move(account);
+  handle.account = nullptr;  // what the table took elsewhere. The shared memory counts for itself
   handle.memfd = std::exchange(closer.fd, -1);
-  counted.bytes = 0;  // ~Handle takes it back
   return Status::OK();
 }
 #endif  // __linux__

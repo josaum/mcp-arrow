@@ -384,6 +384,7 @@ void TestStatements() {
   CHECK(ChangesBeforeTheLast("insert into t values (1); select * from t"));
   CHECK(!ChangesBeforeTheLast("select * from t; update t set a = 1"));
   CHECK(!ChangesBeforeTheLast("select 1; WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a"));
+  CHECK(!ChangesBeforeTheLast("SET threads = 4; select 1") && ChangesBeforeTheLast("SET threads = 4; delete from t; select 1"));
   CHECK(!ChangesBeforeTheLast("select 1;") && !ChangesBeforeTheLast("") && !ChangesBeforeTheLast("insert into t values (1);"));
   CHECK(ChangesBeforeTheLast("select 1; WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a; select 2; "));
   CHECK(!ChangesBeforeTheLast("select 1; -- insert into t"));
