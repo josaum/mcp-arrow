@@ -619,6 +619,10 @@ def test_a_column_that_its_context_reads_as_iris(server, tmp_path):
     links = sorted((p, o) for _, _, p, o, _ in triples(good) if "name" not in p)  # a reader gives blank nodes names of its own
     assert links[1:] == [("https://example.org/friends", "https://example.org/p/2"), ("https://example.org/homepage", "https://ada.example/")]
     assert links[0][0] == "https://example.org/friends" and links[0][1].startswith("_:") and len(links) == 3
+    # That is said of texts. A struct is a node of its own, and a number stays a number.
+    nodes = pa.table({"homepage": pa.array([{"name": "Ada's page"}]), "friends": pa.array([[{"name": "Bob"}]]), "n": [7]})
+    nested = export(server, hold(server, tmp_path / "nodes.arrow", nodes.replace_schema_metadata({"jsonld:context": json.dumps({"@vocab": "https://example.org/", "homepage": {"@type": "@id"}, "friends": {"@type": "@id"}, "n": {"@type": "@id"}})})))
+    assert {o for _, _, p, o, _ in triples(nested) if p.endswith("/name")} == {"Ada's page", "Bob"} and any(o == "7" for _, _, _, o, _ in triples(nested))
     said = server.refused("export_handle_jsonld", {"handleId": held(["https://ada.example/", "not a link"], [[], []])})
     assert "Row 1 of the table has 'not a link' in column 'homepage', which the context reads as an IRI" in said, said
     assert "has 'bob' in column 'friends'" in server.refused("export_handle_jsonld", {"handleId": held(["https://ada.example/"], [["_:b1", "bob"]])})

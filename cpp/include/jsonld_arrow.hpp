@@ -1629,8 +1629,18 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
       const auto& reference = references[static_cast<size_t>(c)];
       if (!reference && terms.iris[static_cast<size_t>(c)] && !HasBase(*context)) {
         // The context reads these values as IRIs. A reader drops the statement of one that is none, and says nothing.
+        // That is said of texts only: a struct is a node of its own, and a number stays a number.
         const auto items = detail::ListItems(*cell.array, cell.row);
-        for (int64_t k = 0; k < (items ? items->length() : 1); ++k) {
+        const auto is_text = [](const arrow::DataType& type) {
+          const arrow::DataType* inner = &type;
+          while (inner->id() == arrow::Type::DICTIONARY || inner->id() == arrow::Type::RUN_END_ENCODED || inner->id() == arrow::Type::EXTENSION) {
+            inner = inner->id() == arrow::Type::DICTIONARY        ? static_cast<const arrow::DictionaryType&>(*inner).value_type().get()
+                    : inner->id() == arrow::Type::RUN_END_ENCODED ? static_cast<const arrow::RunEndEncodedType&>(*inner).value_type().get()
+                                                                  : static_cast<const arrow::ExtensionType&>(*inner).storage_type().get();
+          }
+          return arrow::is_base_binary_like(inner->id()) || arrow::is_binary_view_like(inner->id());
+        };
+        for (int64_t k = 0; k < (items ? items->length() : 1) && is_text(items ? *items->type() : *cell.array->type()); ++k) {
           ARROW_ASSIGN_OR_RAISE(const auto text, items ? detail::CellText(*items, k, scratch) : detail::CellText(*cell.array, cell.row, scratch));
           if (!text || detail::IsNodeName(*text)) continue;
           return arrow::Status::Invalid("Row ", written, " of the table has '", text->substr(0, 64), "' in column '", keys[static_cast<size_t>(c)],

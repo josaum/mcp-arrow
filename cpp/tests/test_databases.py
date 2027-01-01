@@ -441,6 +441,21 @@ def test_calls_on_one_duckdb_file(server, tmp_path, duck):
     assert "read-only" in server.refused("query_database", {"uri": f"{duck.uri}?access_mode=read_only", "sql": "create table x (a int)"})
 
 
+def test_a_commit_that_duckdb_refuses(server, tmp_path, duck):
+    """Loads of the same keys at one time: DuckDB finds out at the commit, and has ended the transaction by then. Nothing was written, and that is said."""
+    uri = f"duckdb://{tmp_path}/keys.duckdb"
+    server.ok("query_database", {"uri": uri, "sql": "create table t (id bigint primary key, v varchar)"})
+    held = server.ok("query_database", {"uri": "duckdb://", "sql": "select i as id, 'x' as v from range(200000) r(i)"})["structuredContent"]["handleId"]
+    load = {"name": "ingest_arrow_handle", "arguments": {"handleId": held, "uri": uri, "table": "t", "mode": "append"}}
+    answers = answers_to(server, [server.post("tools/call", load) for _ in range(4)])
+    said = [text_of(answer) for answer in answers.values() if answer.get("isError")]
+    assert len(said) == 3, said  # one of them wins
+    for text in said:
+        assert "duplicate key" in text and "not known" not in text, text
+        assert "COMMIT" not in text or "the database refused the commit: nothing was written" in text, text
+    assert '{"n":200000}' in text_of(server.ok("query_database", {"uri": uri, "sql": "select count(*) as n from t"}))
+
+
 def test_a_duckdb_file_is_open_in_one_way_at_a_time(server, duck, producer):
     """Who asks to read only does not get the database of somebody who writes: it would let him write, too."""
     duck.run("create table kept as select 1 as id")
@@ -1029,6 +1044,13 @@ def test_sqlite_whole_numbers_beside_real_ones(server, tmp_path):
     assert '{"fine":1e+300}' in text_of(server.ok("query_database", {"uri": uri, "sql": "select fine from pay order by id", "previewRows": 3}))  # large, and real
     assert '{"amount":"9007199254740993"}' in text_of(server.ok("query_database", {"uri": uri, "sql": "select cast(amount as text) as amount from pay order by id"}))
     assert '{"amount":"9007199254740993"}' in text_of(server.ok("query_database", {"uri": uri, "sql": "select amount from pay where id < 3"}))  # whole numbers only
+    # SQLite is asked about the rows that were fetched, and no more: this question has no end.
+    endless = "with recursive c(i) as (select 1 union all select i + 1 from c) select 1e20 + i as far, i from c"
+    assert '{"far":1e+20,"i":1}' in text_of(server.ok("query_database", {"uri": uri, "sql": endless, "maxRows": 2, "previewRows": 1}, timeout=20))
+    # A whole number after those rows changed nothing in them.
+    late = "select amount from (select 1e300 as amount, 0 as o union all select 9007199254740993, 1) order by o"
+    assert '{"amount":1e+300}' in text_of(server.ok("query_database", {"uri": uri, "sql": late, "maxRows": 1}))
+    assert "whole numbers beyond 2^53" in text_of(ask(late))
 
 
 def test_two_columns_of_one_name_are_told_apart(server, tmp_path):

@@ -276,9 +276,26 @@ function cellsOf(vector: Vector, type: DataType, spend: (text: number) => void):
       continue;
     }
     if (DataType.isDictionary(type)) {
-      const values = data.dictionary ? cellsOf(data.dictionary, type.dictionary, spend) : [];
+      // Only the entries that rows name are read, each once, and each costs what it has whenever a row names it:
+      // an entry that no row names is in no row.
+      const entries = new Map<number, [unknown, number]>();
       const indices = data.values as ArrayLike<number | bigint>;
-      for (let i = 0; i < data.length; i++) out.push(data.getValid(i) ? values[Number(indices[i])] ?? null : null);
+      for (let i = 0; i < data.length; i++) {
+        const at = Number(indices[i]);
+        if (!data.getValid(i) || !data.dictionary || at < 0 || at >= data.dictionary.length) {
+          out.push(null);
+          continue;
+        }
+        let entry = entries.get(at);
+        if (!entry) {
+          let cost = 0;
+          entry = [cellsOf(data.dictionary.slice(at, at + 1), type.dictionary, (text) => { cost += text; })[0] ?? null, 0];
+          entry[1] = cost;
+          entries.set(at, entry);
+        }
+        spend(entry[1]);
+        out.push(entry[0]);
+      }
       continue;
     }
     const children = data.children.map((child, k) => cellsOf(new Vector([child]), type.children[k].type, spend));

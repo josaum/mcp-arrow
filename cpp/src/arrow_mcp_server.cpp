@@ -1567,6 +1567,10 @@ Status CheckRounding(mcp::adbc::Connection& connection, const std::string& sql, 
   // A column of whole numbers and real ones comes as doubles, and a double holds no whole number beyond 2^53 exactly:
   // 9007199254740993 arrives as 9007199254740992. Only SQLite knows whether a large value was whole.
   constexpr double kExact = 9007199254740992.0;
+  // Asked about the rows that were fetched and no more: the question may have no end, and the answer was cut.
+  int64_t kept = 0;
+  for (const auto& batch : fetched.batches) kept += batch->num_rows();
+  const std::string rows = std::format("(select * from r limit {})", kept);
   for (int c = 0; c < fetched.schema->num_fields(); ++c) {
     if (fetched.schema->field(c)->type()->id() != arrow::Type::DOUBLE) continue;
     const bool large = std::any_of(fetched.batches.begin(), fetched.batches.end(), [&](const auto& batch) {
@@ -1575,7 +1579,7 @@ Status CheckRounding(mcp::adbc::Connection& connection, const std::string& sql, 
     });
     if (!large) continue;
     const std::string& name = fetched.schema->field(c)->name();
-    const std::string what = std::format("select coalesce((select 'whole' from r where typeof(c{0}) = 'integer' and (c{0} > 9007199254740992 or c{0} < -9007199254740992) limit 1), 'real')", c);
+    const std::string what = std::format("select coalesce((select 'whole' from {1} where typeof(c{0}) = 'integer' and (c{0} > 9007199254740992 or c{0} < -9007199254740992) limit 1), 'real')", c, rows);
     const std::string found = can_ask ? AskAbout(connection, sql, fetched.schema->num_fields(), what) : std::string();
     if (found == "whole") {
       return Status::Invalid("Column '", name, "' has whole numbers beyond 2^53 next to real numbers, and SQLite's driver makes doubles of all of them, which do not hold ",
@@ -1591,7 +1595,7 @@ Status CheckRounding(mcp::adbc::Connection& connection, const std::string& sql, 
     });
     if (!rounded) continue;
     const std::string& name = fetched.schema->field(c)->name();
-    const std::string what = std::format("select coalesce((select 'number' from r where typeof(c{}) = 'real' limit 1), 'text')", c);
+    const std::string what = std::format("select coalesce((select 'number' from {} where typeof(c{}) = 'real' limit 1), 'text')", rows, c);
     const std::string found = can_ask ? AskAbout(connection, sql, fetched.schema->num_fields(), what) : std::string();
     if (found == "number") {
       return Status::Invalid("Column '", name, "' has numbers and texts, and SQLite's driver rounds the numbers to 7 digits then. ",

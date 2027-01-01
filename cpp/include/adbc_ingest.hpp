@@ -1689,7 +1689,7 @@ inline arrow::Result<IngestOutcome> IngestStream(const Target& target, std::shar
       const bool undone = transaction && AdbcConnectionRollback(main.get(), problem.slot()) == ADBC_STATUS_OK;
       // A database that refuses a commit, over a key that another load has taken meanwhile, has ended the transaction by
       // that: there is nothing left to roll back, and the connection still answers.
-      const bool refused = committing && !undone && main.TextOf("select 1") == "1";
+      const bool refused = committing && !undone && main.TextOf("select '1'") == "1";  // a text, which is what TextOf reads
       return failed(status, !outcome.transactional ? "there was no transaction to undo: rows written before the failure stay there"
                             : undone               ? "the transaction was rolled back: nothing was written"
                             : refused              ? "the database refused the commit: nothing was written"
