@@ -55,11 +55,11 @@ export function Hero() {
           </div>
           <div>
             <dt>Model context size</dt>
-            <dd><strong>866 chars</strong><span>Summary + handle instead of ~104M JSON chars</span></dd>
+            <dd><strong>866 chars</strong><span>For those embeddings. As JSON they are about 1 billion</span></dd>
           </div>
           <div>
             <dt>10,000-row tool call</dt>
-            <dd><strong>1.7 ms</strong><span>Native Arrow columns vs 23 ms as JSON</span></dd>
+            <dd><strong>1.7 ms</strong><span>Read as columns. As JSON 23 ms, as Arrow turned into rows 40 ms</span></dd>
           </div>
           <div>
             <dt>Native coverage</dt>
@@ -125,7 +125,7 @@ export function Architecture() {
           </p>
           <ul className="card-list">
             <li>Strict <code>--allow</code> source allow-list and TOML credential profiles</li>
-            <li>Hard memory budget across handles, drivers, and read-ahead scans</li>
+            <li>One memory budget for handles, scans, shared memory and DuckDB. Drivers written in Go, such as Flight SQL, are not counted</li>
             <li><code>ingest_arrow_handle</code> and JSON-LD 1.1 metadata export</li>
           </ul>
           <a className="card-link" href={`${REPO}/blob/main/cpp/ARCHITECTURE.md`} target="_blank" rel="noreferrer">Read cpp/ARCHITECTURE.md →</a>
