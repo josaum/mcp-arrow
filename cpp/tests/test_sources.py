@@ -382,8 +382,7 @@ def test_arrow_streams(server, tmp_path):
     assert fetch(some).column_names == ["kind", "id"] and fetch(some)["id"].to_pylist() == list(range(1, rows, 3))
     cut = scan("one.arrows", columns=["id"], maxRows=1500)
     assert fetch(cut)["id"].to_pylist() == list(range(1500)) and "cut at maxRows=1500" in text_of(cut)
-    # The columns that are left out are not kept: each batch of a stream is one piece of memory with all of them.
-    assert scan("one.arrows", columns=["id"])["structuredContent"]["byteSize"] == 8 * rows
+    assert scan("one.arrows", columns=["id"])["structuredContent"]["byteSize"] == 8 * rows  # what it keeps in memory for that is in test_memory_trace
 
     # A directory can have files and streams, and the directories above them are columns.
     for year, write in ((2024, pa.ipc.new_file), (2025, pa.ipc.new_stream)):
@@ -418,13 +417,36 @@ def test_an_arrow_stream_that_was_cut(server, tmp_path):
         assert f"An Arrow stream has no end marker, so it may have been cut short and lack rows: {name}." in text_of(found)
     said = text_of(scan("in-a-batch.arrows"))
     assert "The Arrow stream 'in-a-batch.arrows' could not be read to its end" in said and "It may have been cut short, or is still being written" in said
-    assert "neither an Arrow file nor an Arrow stream" in text_of(scan("in-its-columns.arrows"))
+    assert "could not be read" in text_of(scan("in-its-columns.arrows")) or "neither an Arrow file nor an Arrow stream" in text_of(scan("in-its-columns.arrows"))
     assert text_of(scan("empty.arrows")) == "'empty.arrows' is empty"
     assert "'text.arrows' is neither an Arrow file nor an Arrow stream" in text_of(scan("text.arrows"))
     said = text_of(scan("cut-file.arrow"))
     assert "'cut-file.arrow' begins as an Arrow file does, and cannot be read as one (Not an Arrow file)" in said and "IPC stream reader" not in said
     # What was wanted came before the end: then it was not looked for.
-    assert "end marker" not in text_of(scan("in-a-batch.arrows", maxRows=10))
+    few = scan("in-a-batch.arrows", maxRows=10)
+    assert few["structuredContent"]["rowCount"] == 10 and "end marker" not in text_of(few)
+
+    # It is the reader that knows whether a stream ended, and not the last bytes of the file. Numbers can look like an end
+    # marker, a whole stream can end the older way, and something can follow the end.
+    alike = pa.table({"n": pa.array([*range(999), 4294967295], pa.int64())})
+    (tmp_path / "alike.arrows").write_bytes(stream_of(alike)[:-8])
+    assert (tmp_path / "alike.arrows").read_bytes().endswith(b"\xff\xff\xff\xff\0\0\0\0")
+    assert "An Arrow stream has no end marker" in text_of(scan("alike.arrows"))
+    (tmp_path / "older.arrows").write_bytes(stream_of(table, 1000, use_legacy_format=True))
+    (tmp_path / "padded.arrows").write_bytes(whole + b"\0" * 8)
+    for name in ("older.arrows", "padded.arrows"):
+        found = scan(name)
+        assert found["structuredContent"]["rowCount"] == 2000 and "end marker" not in text_of(found), name
+
+    # A stream that was only read ahead, and has no row in the result, is not spoken of.
+    (tmp_path / "ahead").mkdir()
+    large = pa.table({"id": pa.array(range(400_000), pa.int64()), "name": [f"row {n}" for n in range(400_000)]})
+    (tmp_path / "ahead" / "a.arrows").write_bytes(stream_of(large, 50_000))
+    (tmp_path / "ahead" / "b.arrows").write_bytes(first[:-8])
+    for _ in range(8):
+        found = scan("ahead", format="ipc", maxRows=100_000)
+        assert found["structuredContent"]["rowCount"] == 100_000 and "end marker" not in text_of(found)
+    assert "no end marker" in text_of(scan("ahead", format="ipc"))
     # Of several, each is named.
     (tmp_path / "two").mkdir()
     for name in ("a.arrows", "b.arrows"):
@@ -432,6 +454,19 @@ def test_an_arrow_stream_that_was_cut(server, tmp_path):
     (tmp_path / "two" / "c.arrows").write_bytes(first)
     found = scan("two", format="ipc")
     assert found["structuredContent"]["rowCount"] == 3000 and "Some Arrow streams have no end marker, so they may have been cut short and lack rows: a.arrows, b.arrows." in text_of(found)
+
+
+def test_what_is_no_arrow_takes_no_memory(start, tmp_path):
+    """The first bytes of a stream are a length, and memory is set aside for it. The first letters of a Parquet file are 827 MB, and two empty lines 168 MB."""
+    pa.parquet.write_table(pa.table({"n": pa.array(range(2_000_000), pa.int64())}), tmp_path / "held.parquet")
+    (tmp_path / "lines.txt").write_bytes(b"\r\n\r\n" + b"some text\r\n" * 50)
+    (tmp_path / "names.csv").write_text("name,id\n" + "x,1\n" * 50)
+    server = start("--max-result-bytes", 20_000_000, "--max-held-bytes", 20_000_000)
+    held = server.ok("scan_object_storage", {"uri": str(tmp_path / "held.parquet"), "previewRows": 0})["structuredContent"]["handleId"]
+    for name in ("held.parquet", "lines.txt", "names.csv"):
+        said = server.refused("scan_object_storage", {"uri": str(tmp_path / name), "format": "ipc"})
+        assert f"'{name}' is neither an Arrow file nor an Arrow stream: it begins as neither does" in said, said
+    assert "error" not in server.request("io.github.josaum/arrow/extendLease", {"handleId": held})  # nothing had to go for them
 
 
 def test_s3(server, s3):

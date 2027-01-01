@@ -2454,12 +2454,48 @@ struct Reading {
   std::shared_ptr<ScanNotes> notes;                      // what the readers found that the answer has to say
 };
 
+/// What an Arrow stream is read through. It gives out no more bytes than the file has, whatever a length in the file says:
+/// Arrow (27.0.0) sets memory aside for a whole message before it reads it. And it knows whether its reader ran out of
+/// bytes, which is how a stream ends that has no end marker. The last bytes of the file do not tell: data can look like
+/// a marker, and a whole stream can have an older kind of marker, or something after it.
+class StreamInput final : public arrow::io::InputStream {
+ public:
+  StreamInput(std::shared_ptr<arrow::io::InputStream> from, int64_t size) : from_(std::move(from)), left_(size) {}
+
+  [[nodiscard]] bool ran_out() const { return ran_out_; }
+
+  Status Close() override { return from_->closed() ? Status::OK() : from_->Close(); }
+  bool closed() const override { return from_->closed(); }
+  Result<int64_t> Tell() const override { return from_->Tell(); }
+  Result<int64_t> Read(int64_t size, void* out) override {
+    ARROW_ASSIGN_OR_RAISE(const int64_t read, from_->Read(std::min(size, left_), out));
+    return Count(size, read);
+  }
+  Result<std::shared_ptr<arrow::Buffer>> Read(int64_t size) override {
+    ARROW_ASSIGN_OR_RAISE(auto read, from_->Read(std::min(size, left_)));
+    Count(size, read->size());
+    return read;
+  }
+
+ private:
+  int64_t Count(int64_t asked, int64_t read) {
+    left_ -= read;
+    if (read < asked) ran_out_ = true;
+    return read;
+  }
+
+  const std::shared_ptr<arrow::io::InputStream> from_;
+  int64_t left_;
+  bool ran_out_ = false;
+};
+
 /// An Arrow file, or an Arrow stream, open. A stream has the same batches as a file, one after the other, and no footer
 /// that says where each of them is: it is what a program writes that cannot go back in what it has written.
 struct OpenArrow {
   std::shared_ptr<arrow::io::RandomAccessFile> raw;
   std::shared_ptr<arrow::ipc::RecordBatchFileReader> file;  // one of these two
   std::shared_ptr<arrow::RecordBatchReader> stream;
+  std::shared_ptr<StreamInput> input;  // of the stream
 
   [[nodiscard]] std::shared_ptr<arrow::Schema> schema() const { return file != nullptr ? file->schema() : stream->schema(); }
 
@@ -2476,31 +2512,37 @@ struct OpenArrow {
     }
     if (file.status().IsOutOfMemory()) return file.status();
     const std::string name = std::filesystem::path(source.path()).filename().string();
-    const auto start = open.raw->ReadAt(0, 6);
+    ARROW_ASSIGN_OR_RAISE(const int64_t size, open.raw->GetSize());
+    const auto start = open.raw->ReadAt(0, 8);
     if (start.ok() && (*start)->size() == 0) return Status::Invalid("'", name, "' is empty");
-    if (start.ok() && std::string_view(**start) == "ARROW1") {
+    if (start.ok() && std::string_view(**start).starts_with("ARROW1")) {
       const std::string& said = file.status().message();  // Arrow's advice is for a stream, which this is not
       return Status::Invalid("'", name, "' begins as an Arrow file does, and cannot be read as one (", said.substr(0, said.find(". If this is")),
                              "). It may have been cut short, or is still being written");
     }
+    // A stream begins with the length of the message that has its columns, after a marker in all but the oldest ones. What is
+    // no stream has anything there: the first letters of a Parquet file are 827 MB as a length, and memory would be set aside for it.
+    int32_t first[2] = {0, 0};
+    if (start.ok()) std::memcpy(first, (*start)->data(), std::min<size_t>(static_cast<size_t>((*start)->size()), sizeof(first)));
+    const int64_t columns = first[0] == -1 ? first[1] : first[0];
+    if (!start.ok() || columns <= 0 || columns > std::min<int64_t>(size, kMostStreamSchema)) {
+      return Status::Invalid("'", name, "' is neither an Arrow file nor an Arrow stream: it begins as neither does");
+    }
     ARROW_RETURN_NOT_OK(open.raw->Seek(0));
     ARROW_ASSIGN_OR_RAISE(const auto buffered, arrow::io::BufferedInputStream::Create(buffer_bytes, options.memory_pool, open.raw));
-    auto stream = arrow::ipc::RecordBatchStreamReader::Open(buffered, options);
+    open.input = std::make_shared<StreamInput>(buffered, size);
+    auto stream = arrow::ipc::RecordBatchStreamReader::Open(open.input, options);
     if (stream.status().IsOutOfMemory()) return stream.status();
     if (!stream.ok()) return Status::Invalid("'", name, "' is neither an Arrow file nor an Arrow stream (read as a stream: ", stream.status().message(), ")");
     open.stream = std::move(*stream);
     return open;
   }
 
-  /// Whether a stream that has been read to its end ends as a writer ends one. A stream that was cut between two of its
-  /// messages reads like a whole one.
-  [[nodiscard]] bool HasEnd() const {
-    static constexpr std::string_view kEnd("\xFF\xFF\xFF\xFF\0\0\0\0", 8);
-    const auto size = raw->GetSize();
-    if (!size.ok() || *size < static_cast<int64_t>(kEnd.size())) return !size.ok();
-    const auto end = raw->ReadAt(*size - static_cast<int64_t>(kEnd.size()), static_cast<int64_t>(kEnd.size()));
-    return !end.ok() || std::string_view(**end) == kEnd;  // what cannot be looked at is not said to be cut
-  }
+  /// Whether a stream that has been read to its end ended with a marker, as a writer ends one, and not because there were
+  /// no more bytes. A stream that was cut between two of its messages reads like a whole one.
+  [[nodiscard]] bool HasEnd() const { return !input->ran_out(); }
+
+  static constexpr int64_t kMostStreamSchema = 64 << 20;
 };
 
 /// Arrow's format for files, which reads streams as well. The dataset layer of Arrow (27.0.0) knows files only.
@@ -2515,13 +2557,27 @@ class ArrowFileOrStream final : public arrow::dataset::IpcFileFormat {
   Result<bool> IsSupported(const arrow::dataset::FileSource& source) const override { return Inspect(source).ok(); }
 };
 
+/// Whether texts or bytes are stored as views somewhere in a type. To concatenate such a column copies the views, and
+/// leaves what they point at where it is.
+bool HasViews(const arrow::DataType& type) {
+  if (arrow::is_binary_view_like(type.id())) return true;
+  if (type.id() == arrow::Type::DICTIONARY) return HasViews(*static_cast<const arrow::DictionaryType&>(type).value_type());
+  if (type.id() == arrow::Type::EXTENSION) return HasViews(*static_cast<const arrow::ExtensionType&>(type).storage_type());
+  return std::ranges::any_of(type.fields(), [](const auto& field) { return HasViews(*field->type()); });
+}
+
 /// The same rows in memory of their own. The batches of a stream are pieces of the message that they came in, and keep
 /// all of it: also the columns that nobody asked for.
 Result<std::shared_ptr<arrow::RecordBatch>> Detached(const arrow::RecordBatch& batch, arrow::MemoryPool* pool) {
   arrow::ArrayVector columns;
   columns.reserve(static_cast<size_t>(batch.num_columns()));
   for (const auto& column : batch.columns()) {
-    ARROW_ASSIGN_OR_RAISE(auto copy, arrow::Concatenate({column}, pool));
+    std::shared_ptr<arrow::Array> copy;
+    if (HasViews(*column->type())) {
+      ARROW_ASSIGN_OR_RAISE(copy, column->CopyTo(arrow::CPUDevice::memory_manager(pool)));  // every buffer, and a dictionary with them
+    } else {
+      ARROW_ASSIGN_OR_RAISE(copy, arrow::Concatenate({column}, pool));
+    }
     columns.push_back(std::move(copy));
   }
   return arrow::RecordBatch::Make(batch.schema(), batch.num_rows(), std::move(columns));
@@ -3000,6 +3056,7 @@ Result<Fetched> ReadFiles(const Reading& reading, Files files, Limits limits, si
   struct Rows {
     std::shared_ptr<mcp::results::Account> account;  // for those of their buffers that did not come from BudgetPool
     BatchVector batches;
+    std::shared_ptr<ScanNotes> notes;  // of this piece alone: it may not become a part of the result
   };
   struct Ahead {
     Piece piece;
@@ -3014,10 +3071,12 @@ Result<Fetched> ReadFiles(const Reading& reading, Files files, Limits limits, si
   // However small a CSV file is when compressed.
   const auto queued = [](const Piece& piece) { return piece.file->type_name() == "csv" ? kCsvQueuedBytes : int64_t{0}; };
   const auto read_ahead = [&others](const Piece& piece) -> Result<Rows> {
-    Rows rows{.account = BudgetPool::Modest()->Open(), .batches = {}};
+    Rows rows{.account = BudgetPool::Modest()->Open(), .batches = {}, .notes = std::make_shared<ScanNotes>()};
+    Reading own = others;
+    own.notes = rows.notes;
     mcp::results::BufferLedger counted(true);
     Status room;
-    ARROW_RETURN_NOT_OK(ReadPiece(others, piece, [&](std::shared_ptr<arrow::RecordBatch> batch) {
+    ARROW_RETURN_NOT_OK(ReadPiece(own, piece, [&](std::shared_ptr<arrow::RecordBatch> batch) {
       room = rows.account->Grow(counted.Add(*batch, [&](const arrow::Buffer& buffer) { return mcp::results::IsForeign(buffer, others.options->pool); }));
       rows.batches.push_back(std::move(batch));
       return room.ok();
@@ -3087,6 +3146,10 @@ Result<Fetched> ReadFiles(const Reading& reading, Files files, Limits limits, si
           Collector::Counted counted{*rows->account, handed.Add(*rows->batches[i], [&](const arrow::Buffer& buffer) { return mcp::results::IsForeign(buffer, reading.options->pool); })};
           full = !collector.Add(std::move(rows->batches[i]), &counted);
           rows->account->Shrink(counted.bytes);
+        }
+        if (!full) {  // all of it is in the result
+          const std::scoped_lock lock(reading.notes->mutex, rows->notes->mutex);
+          reading.notes->cut.insert(rows->notes->cut.begin(), rows->notes->cut.end());
         }
       }
     }
@@ -4390,7 +4453,7 @@ class Server {
   /// A table with decimals where PostgreSQL's driver gave numbers as text. A numeric without fixed digits has no Arrow type,
   /// so it comes as text, and as text 10 is before 2: a MIN or an ORDER BY over it would be wrong without a word. Where every
   /// value of such a column fits one decimal exactly, it becomes that. NaN, an infinity or more than 38 digits leave it as it is.
-  static Result<std::shared_ptr<arrow::RecordBatchReader>> WithExactNumbers(const Handle& table) {
+  static Result<std::shared_ptr<arrow::RecordBatchReader>> WithExactNumbers(const Handle& table, std::string* made) {
     std::shared_ptr<arrow::Schema> schema = table.schema;
     BatchVector batches = table.batches;
     arrow::compute::ExecContext context(BudgetPool::Instance());
@@ -4420,7 +4483,11 @@ class Server {
         }
       }
       if (!exact || whole + scale > arrow::Decimal128Type::kMaxPrecision) continue;
-      const auto decimal = arrow::field(field->name(), arrow::decimal128(whole + scale, scale), field->nullable());
+      // As wide as a decimal is, and with digits after the point to spare. A text in the SQL that is compared with the column
+      // becomes its type: in the narrowest type that holds these values '2.6' would be 3, and '10' an error.
+      scale = std::max(scale, std::min(kSpareScale, arrow::Decimal128Type::kMaxPrecision - whole));
+      const auto decimal = arrow::field(field->name(), arrow::decimal128(arrow::Decimal128Type::kMaxPrecision, scale), field->nullable());
+      *made += std::format("{}{} (DECIMAL(38,{}))", made->empty() ? "" : ", ", field->name(), scale);
       for (auto& batch : batches) {
         ARROW_ASSIGN_OR_RAISE(const auto numbers, arrow::compute::Cast(*text_of(*batch->column(c)), decimal->type(), arrow::compute::CastOptions::Safe(), &context));
         ARROW_ASSIGN_OR_RAISE(batch, batch->SetColumn(c, decimal, numbers));
@@ -4431,6 +4498,8 @@ class Server {
     for (auto& batch : batches) batch = arrow::RecordBatch::Make(schema, batch->num_rows(), batch->columns());
     return arrow::RecordBatchReader::Make(std::move(batches), schema);
   }
+
+  static constexpr int32_t kSpareScale = 10;
 
   /// Runs SQL over tables that are behind handles, whatever sources they came from: this is how those are joined.
   ///
@@ -4497,7 +4566,11 @@ class Server {
         mcp::adbc::IngestOptions options;
         options.table = name;
         options.stop = call.stop;
-        if (source.local != nullptr) ARROW_ASSIGN_OR_RAISE(source.reader, WithExactNumbers(*source.local));
+        if (std::string decimals; source.local != nullptr) {
+          ARROW_ASSIGN_OR_RAISE(source.reader, WithExactNumbers(*source.local, &decimals));
+          // Whoever saw the table before saw text there, and would write '10' for a number.
+          if (!decimals.empty()) remark += std::format(" In '{}', what PostgreSQL has as numeric is a decimal here: {}. Write numbers for it without quotes.", name, decimals);
+        }
         if (const auto distinct = WithDistinctNames(*source.reader->schema())) {
           // The names of a stream cannot be changed, and those of a table can.
           if (source.local == nullptr) return Status::Invalid("Table '", name, "' has two columns of one name. Give them different names where it is made");

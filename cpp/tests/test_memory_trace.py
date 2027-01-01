@@ -135,6 +135,24 @@ def test_rows_count_once_whoever_allocates_them(start, tmp_path, form):
         until(lambda: last(trace)["handles"] == 0 and last(trace)["pool"] == 0)
 
 
+def test_a_stream_keeps_only_the_columns_that_are_wanted(start, tmp_path):
+    """Each batch of a stream is one piece of memory with all its columns. Texts that are stored as views point into it, and a copy of the views alone would keep all of it."""
+    trace = tmp_path / "memory.trace"
+    server = start(env={"ARROW_MCP_MEMORY_TRACE": str(trace)})
+    rows = 20_000
+    table = pa.table({"id": pa.array(range(rows), pa.int64()), "view": pa.array([f"a text that is too long to be in its view: {n}" for n in range(rows)], pa.string_view()),
+                      "text": [f"row {n}" for n in range(rows)], "pad": pa.array([b"x" * 1000] * rows, pa.binary())})  # 20 MB of pad
+    with pa.ipc.new_stream(tmp_path / "wide.arrows", table.schema) as writer:
+        writer.write_table(table)  # one batch: a writer puts all the texts of a view column into every batch that is a part of it
+    for columns in (["view"], ["text"], ["id", "view"]):
+        made = server.ok("scan_object_storage", {"uri": str(tmp_path / "wide.arrows"), "columns": columns, "previewRows": 0})["structuredContent"]
+        until(lambda: last(trace)["handles"] == 1)
+        time.sleep(0.05)
+        assert made["rowCount"] == rows and last(trace)["pool"] < 3_000_000, (columns, made["byteSize"], last(trace))
+        server.result(RELEASE, {"handleIds": [made["handleId"]], "reason": "consumed"})
+        until(lambda: last(trace)["handles"] == 0 and last(trace)["pool"] == 0)
+
+
 def test_shared_memory_counts_until_it_is_unmapped(start, tmp_path):
     """The handle of a client that has stopped fetching goes when its memory is needed. A batch that is on its way to that client still keeps all of the shared memory."""
     with pa.ipc.new_file(tmp_path / "held.arrow", pa.schema({"x": pa.binary()})) as writer:
