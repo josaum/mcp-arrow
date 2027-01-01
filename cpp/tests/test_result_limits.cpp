@@ -558,9 +558,11 @@ void TestTakingOver() {
       outer.private_data = new std::pair<ArrowArray, bool*>(inner, &released);
       outer.release = &Release::Call;
       auto foreign = MUST(arrow::ImportRecordBatch(&outer, &schema));
-      const auto& data = nested ? foreign->column_data(1)->child_data[0] : foreign->column_data(1);
-      const auto& buffer = data->dictionary->buffers[1];
-      CHECK(buffer != nullptr && buffer->size() == 0 && is_foreign(*buffer));
+      {  // on their own, as `data` keeps the batch too
+        const auto data = nested ? foreign->column_data(1)->child_data[0] : foreign->column_data(1);
+        const auto& buffer = data->dictionary->buffers[1];
+        CHECK(buffer != nullptr && buffer->size() == 0 && is_foreign(*buffer));
+      }
       arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
       const auto account = std::make_shared<Counted>();
       {
