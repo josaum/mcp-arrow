@@ -1329,36 +1329,46 @@ inline ColumnTerms TermsOfColumns(const VerifiedContext& context, const std::vec
   simdjson::dom::element document;
   const simdjson::padded_string padded(context.json);
   if (parser.parse(padded).get(document) != simdjson::SUCCESS) return terms;
-  // What each word of the contexts so far stands for, as far as that is one more word: "id" may be called "identifier",
-  // and that "@id".
-  std::map<std::string, std::string, std::less<>> stands_for;
-  const auto keyword_of = [&](std::string_view text) {
-    for (int step = 0; step < 8 && !text.starts_with('@'); ++step) {
-      const auto next = stands_for.find(text);
-      if (next == stands_for.end()) return std::string();
-      text = next->second;
-    }
-    return text.starts_with('@') ? std::string(text) : std::string();
-  };
+  // What each word of the contexts before this one came to: a keyword, or nothing. A context settles its words when it
+  // is read, so one that later gives "a" another meaning does not change what "b": "a" has meant since.
+  std::map<std::string, std::string, std::less<>> settled;
   const auto id_of = [](simdjson::dom::element value, std::string_view* text) {
     if (value.get_string().get(*text) == simdjson::SUCCESS) return true;
     return value.type() == element_type::OBJECT && value.at_key("@id").get_string().get(*text) == simdjson::SUCCESS;
   };
   const auto read = [&](simdjson::dom::element one) {
     if (one.type() != element_type::OBJECT) return;
-    for (const auto member : simdjson::dom::object(one)) {  // all of them first: the order in a context says nothing
+    // What the words of this context stand for, as far as that is one more word: "id" may be called "identifier", and
+    // that "@id". All of them first: the order in a context says nothing.
+    std::map<std::string, std::string, std::less<>> here;
+    for (const auto member : simdjson::dom::object(one)) {
       std::string_view text;
-      stands_for.erase(std::string(member.key));
-      if (id_of(member.value, &text)) stands_for.emplace(std::string(member.key), std::string(text));
+      if (id_of(member.value, &text)) here.insert_or_assign(std::string(member.key), std::string(text));
     }
+    const auto keyword_of = [&](std::string_view text) {
+      for (int step = 0; step < 8 && !text.starts_with('@'); ++step) {
+        if (const auto next = here.find(text); next != here.end()) {
+          text = next->second;
+          continue;
+        }
+        const auto before = settled.find(text);
+        return before == settled.end() ? std::string() : before->second;
+      }
+      return text.starts_with('@') ? std::string(text) : std::string();
+    };
+    std::vector<std::pair<std::string, std::string>> now;
+    for (const auto member : simdjson::dom::object(one)) {
+      std::string_view text;
+      now.emplace_back(std::string(member.key), id_of(member.value, &text) ? keyword_of(text) : std::string());
+    }
+    for (auto& [word, keyword] : now) settled.insert_or_assign(std::move(word), std::move(keyword));
     for (const auto member : simdjson::dom::object(one)) {
       const auto name = std::find(names.begin(), names.end(), member.key);
       if (name == names.end()) continue;
       const size_t at = static_cast<size_t>(name - names.begin());
-      terms.keywords[at].clear();  // a later definition takes the place of an earlier one
+      terms.keywords[at] = settled.find(member.key)->second;  // a later definition takes the place of an earlier one
       terms.iris[at] = false;
       std::string_view text;
-      if (id_of(member.value, &text)) terms.keywords[at] = keyword_of(text);
       if (member.value.type() == element_type::OBJECT && member.value.at_key("@type").get_string().get(text) == simdjson::SUCCESS && text == "@id") terms.iris[at] = true;
     }
   };
@@ -1367,7 +1377,7 @@ inline ColumnTerms TermsOfColumns(const VerifiedContext& context, const std::vec
       // A null among the contexts takes back all that the ones before it have said.
       if (one.is_null()) {
         terms = ColumnTerms{std::vector<std::string>(names.size()), std::vector<bool>(names.size(), false)};
-        stands_for.clear();
+        settled.clear();
       }
       read(one);
     }
@@ -1833,13 +1843,17 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
       next();
       w.WriteRaw(headers[static_cast<size_t>(c)]);
       const auto& reference = references[static_cast<size_t>(c)];
-      if (!reference && terms.iris[static_cast<size_t>(c)] && !has_base) {
+      // A term can have a context of its own, and that a base: then a relative value is a name all the same.
+      const auto* own = terms.iris[static_cast<size_t>(c)] ? find_term(nested_context, keys[static_cast<size_t>(c)]) : nullptr;
+      const bool based = has_base || (own != nullptr && own->scoped && scoped_context(nested_context, *own).base);
+      if (!reference && terms.iris[static_cast<size_t>(c)] && !based) {
         // The context reads these values as IRIs. A reader drops the statement of one that is none, and says nothing.
         // That is said of what is written as a text: a struct is a node of its own, and a number stays a number.
         const auto items = detail::ListItems(*cell.array, cell.row);
         // A list can say that it has more items than there are bytes for, at no cost to itself. The writer refuses such a
         // one below, and nothing is looked at here that it would not write.
         if (items && !detail::HasRoom(w, cells.max_bytes, static_cast<size_t>(items->length()))) return detail::NoRoom(cells.max_bytes);
+        size_t looked_at = 0;  // the texts of one row, which the writer would have to have room for together
         for (int64_t k = 0; k < (items ? items->length() : 1); ++k) {
           const auto one = items ? detail::Resolve(*items, k) : cell;
           if (one.array == nullptr) continue;
@@ -1861,6 +1875,8 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
             if (scratch.size() < 2 || scratch.front() != '"') continue;
             text = std::string_view(scratch).substr(1, scratch.size() - 2);
           }
+          looked_at += text.size();
+          if (!detail::HasRoom(w, cells.max_bytes, looked_at)) return detail::NoRoom(cells.max_bytes);
           if (detail::IsNodeName(text)) continue;
           return arrow::Status::Invalid("Row ", written, " of the table has '", text.substr(0, 64), "' in column '", keys[static_cast<size_t>(c)],
                                         "', which the context reads as an IRI (\"@type\": \"@id\"): an absolute IRI (https://example.org/7) or a blank node label (_:b0) belongs there");

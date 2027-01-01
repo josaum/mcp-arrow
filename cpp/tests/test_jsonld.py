@@ -617,6 +617,10 @@ def test_a_context_that_makes_a_keyword_of_a_column(server, tmp_path):
     for chained in ({"id": "identifier", "identifier": "@id"}, [{"identifier": {"@id": "@id"}}, {"id": "identifier", "@vocab": "http://schema.org/"}]):
         held = server.ok("query_database", {"uri": "sqlite://", "sql": "select 1 as id, 'Ada' as name", "jsonldContext": chained})
         assert "The context calls column 'id' @id" in text_of(held), text_of(held)
+    # A context settles its words when it is read: "b" stays what "a" was then, whatever a later context makes of "a".
+    settled = [{"a": "https://example.org/a", "b": "a"}, {"a": "@id", "id": "b", "@vocab": "http://schema.org/"}]
+    kept = server.ok("query_database", {"uri": "sqlite://", "sql": "select 1 as id, 'Ada' as name", "jsonldContext": settled, "jsonldSubjectTemplate": "https://example.org/p/{id}"})
+    assert "description" not in text_of(kept), text_of(kept)
     # And it means inside a struct what it means in a row.
     inside = pa.table({"author": [{"id": 1, "name": "Ada"}], "title": ["Notes"]}).replace_schema_metadata({"jsonld:context": json.dumps(context)})
     assert "The context calls field 'id' @id" in server.refused("export_handle_jsonld", {"handleId": hold(server, tmp_path / "inside.arrow", inside)})
@@ -652,6 +656,10 @@ def test_a_column_that_its_context_reads_as_iris(server, tmp_path):
     nodes = pa.table({"homepage": pa.array([{"name": "Ada's page"}]), "friends": pa.array([[{"name": "Bob"}]]), "n": [7]})
     nested = export(server, hold(server, tmp_path / "nodes.arrow", nodes.replace_schema_metadata({"jsonld:context": json.dumps({"@vocab": "https://example.org/", "homepage": {"@type": "@id"}, "friends": {"@type": "@id"}, "n": {"@type": "@id"}})})))
     assert {o for _, _, p, o, _ in triples(nested) if p.endswith("/name")} == {"Ada's page", "Bob"} and any(o == "7" for _, _, _, o, _ in triples(nested))
+    # A term may have a context of its own with a base: then a relative value names something.
+    scoped = json.dumps({"@vocab": "https://example.org/", "homepage": {"@type": "@id", "@context": {"@base": "https://example.org/"}}})
+    relative = pa.table({"homepage": ["people/7"]}).replace_schema_metadata({"jsonld:context": scoped})
+    assert export(server, hold(server, tmp_path / "scoped-base.arrow", relative))["@graph"][0]["homepage"] == "people/7"
     # A date is written as a text, so it is read as an IRI, which it is not.
     dated = pa.table({"homepage": [dt.date(2024, 5, 1)]}).replace_schema_metadata({"jsonld:context": context})
     assert "has '2024-05-01' in column 'homepage'" in server.refused("export_handle_jsonld", {"handleId": hold(server, tmp_path / "dated.arrow", dated)})
