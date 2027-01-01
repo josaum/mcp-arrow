@@ -554,6 +554,33 @@ void TestTakingOver() {
   }
 }
 
+/// A slice of a buffer keeps all of it alive, and what is given a batch keeps its account.
+void TestKeeping() {
+  const auto all = [](const arrow::Buffer&) { return true; };
+  const std::shared_ptr<arrow::Buffer> shared = MUST(arrow::AllocateBuffer(8000));
+  const auto part = [&](int64_t offset) {
+    return arrow::RecordBatch::Make(arrow::schema({arrow::field("a", arrow::int64())}), 10,
+                                    {arrow::MakeArray(arrow::ArrayData::Make(arrow::int64(), 10, {nullptr, arrow::SliceBuffer(shared, offset, 80)}, 0))});
+  };
+  BufferLedger seen, roots(true);
+  CHECK(seen.Add(*part(0), all) == 80 && seen.Add(*part(800), all) == 80);
+  CHECK(roots.Additional(*part(0), all) == 8000 && roots.Add(*part(0), all) == 8000 && roots.Add(*part(800), all) == 0);
+  CHECK(roots.Remove(*part(0)) == 0 && roots.Remove(*part(800)) == 8000 && roots.total() == 0);
+
+  auto account = std::make_shared<int>(1);
+  const std::weak_ptr<int> watch = account;
+  const auto names = arrow::DictionaryArray::FromArrays(arrow::dictionary(arrow::int8(), arrow::utf8()), MUST(arrow::json::ArrayFromJSONString(arrow::int8(), "[1, 0]")),
+                                                        MUST(arrow::json::ArrayFromJSONString(arrow::utf8(), R"(["x", "y"])")));
+  auto batch = mcp::results::KeptWith(*OneColumn("d", MUST(names)), account);
+  account.reset();
+  CHECK(batch->ValidateFull().ok() && batch->Equals(*OneColumn("d", MUST(names))) && !watch.expired());
+  std::shared_ptr<arrow::Buffer> held = static_cast<const arrow::DictionaryArray&>(*batch->column(0)).dictionary()->data()->buffers[2];
+  batch.reset();
+  CHECK(!watch.expired());  // a buffer of the dictionary is still there
+  held.reset();
+  CHECK(watch.expired());
+}
+
 void TestOrderedParts() {
   const auto offer = [](OrderedParts& parts, size_t part, int64_t first, int64_t count) { return parts.Add(part, Numbers(first, count)); };
 
@@ -702,6 +729,7 @@ int main() {
     return 1;
   }
   TestLedger();
+  TestKeeping();
   TestCollector();
   TestTakingOver();
   TestOrderedParts();

@@ -95,6 +95,38 @@ inline const arrow::Buffer& WholeOf(const arrow::Buffer& buffer) {
   return *whole;
 }
 
+namespace detail {
+
+/// A buffer that keeps something else alive, for as long as it or a slice of it is there.
+class KeepingBuffer final : public arrow::Buffer {
+ public:
+  KeepingBuffer(std::shared_ptr<arrow::Buffer> of, std::shared_ptr<const void> kept) : Buffer(of->data(), of->size()), of_(std::move(of)), kept_(std::move(kept)) {}
+
+ private:
+  const std::shared_ptr<arrow::Buffer> of_;
+  const std::shared_ptr<const void> kept_;
+};
+
+inline std::shared_ptr<arrow::ArrayData> KeptWith(const arrow::ArrayData& data, const std::shared_ptr<const void>& kept) {
+  auto copy = data.Copy();
+  for (auto& buffer : copy->buffers) {
+    if (buffer != nullptr && buffer->is_cpu()) buffer = std::make_shared<KeepingBuffer>(std::move(buffer), kept);
+  }
+  for (auto& child : copy->child_data) child = KeptWith(*child, kept);
+  if (copy->dictionary != nullptr) copy->dictionary = KeptWith(*copy->dictionary, kept);
+  return copy;
+}
+
+}  // namespace detail
+
+/// The same batch, whose buffers keep `kept` alive: what counts their memory, say, for as long as anyone has them.
+inline std::shared_ptr<arrow::RecordBatch> KeptWith(const arrow::RecordBatch& batch, const std::shared_ptr<const void>& kept) {
+  arrow::ArrayDataVector columns;
+  columns.reserve(static_cast<size_t>(batch.num_columns()));
+  for (const auto& column : batch.column_data()) columns.push_back(detail::KeptWith(*column, kept));
+  return arrow::RecordBatch::Make(batch.schema(), batch.num_rows(), std::move(columns));
+}
+
 /// Counts the memory that batches keep alive.
 ///
 /// A buffer counts once, however many batches, columns or slices point at it. A scanner hands a large

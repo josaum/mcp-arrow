@@ -30,7 +30,7 @@ def test_the_server_says_where_its_memory_is(start, tmp_path):
     server = start("--max-result-bytes", 10_000_000, env={"ARROW_MCP_MEMORY_TRACE": str(trace)})
     until(lambda: last(trace))
     idle = last(trace)
-    assert idle["pool"] == idle["arrow"] == idle["handles"] == idle["released"] == 0
+    assert idle["pool"] == idle["pooled"] == idle["arrow"] == idle["handles"] == idle["released"] == 0
     assert idle["rss"] == idle["anon"] + idle["file"] + idle["shmem"] > 0 and (idle["malloc_used"] > 0 or idle["malloc_used"] == -1 or not SIZES_TELL) and idle["t"] > 0
 
     # What a scan keeps is in the server's pool, which is a part of Arrow's.
@@ -39,7 +39,7 @@ def test_the_server_says_where_its_memory_is(start, tmp_path):
     until(lambda: last(trace)["handles"] == 1)
     held = last(trace)
     assert held["heap"] == scanned["byteSize"] and held["shared"] == 0
-    assert held["arrow"] >= held["pool"] >= scanned["byteSize"]
+    assert held["arrow"] >= held["pooled"] and held["pool"] >= scanned["byteSize"]
 
     # What a driver allocated is moved there, and what a client can map counts as well.
     asked = server.ok("query_database", {"uri": "sqlite://", "sql": "select 1 as one"})["structuredContent"]

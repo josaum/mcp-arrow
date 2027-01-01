@@ -96,6 +96,37 @@ def test_a_batch_is_answered_with_a_batch(server):
     assert server.read()["error"]["code"] == -32600
 
 
+def test_the_answers_of_a_batch_count_as_memory(start):
+    """They are kept until the last of them is there. A call whose answer there is no memory for is answered with an error."""
+    server = start("--max-held-bytes", 700_000, "--max-result-bytes", 700_000)
+    handshake(server, "2025-03-26")
+    rows = "with recursive n(i) as (select 0 union all select i + 1 from n limit 100) select i, hex(randomblob(40)) as body from n"
+    arguments = {"uri": "sqlite://", "sql": rows, "previewRows": 50}
+    server.send([{"jsonrpc": "2.0", "id": call, "method": "tools/call", "params": {"name": "query_database", "arguments": arguments}} for call in range(600)])
+    answers = server.read(timeout=180)
+    assert sorted(answer["id"] for answer in answers) == list(range(600))
+    lost = [answer for answer in answers if "error" in answer]
+    assert lost and all(answer["error"]["code"] == -32000 and "more memory than the server allows" in answer["error"]["message"] for answer in lost), lost[:1]
+    assert sum(len(json.dumps(answer, separators=(",", ":"))) for answer in answers if "result" in answer) < 1_400_000  # the two limits together
+    server.send([{"jsonrpc": "2.0", "id": "after", "method": "ping"}])  # the memory of the batch is free again
+    assert server.read() == [{"jsonrpc": "2.0", "id": "after", "result": {}}]
+
+
+def test_requests_that_wait_are_bounded(server):
+    """Calls are kept until they are answered. Once their messages take 64 MiB in all, the next one is not taken."""
+    handshake(server, "2025-11-25")
+    endless = "with recursive n(i) as (select 1 union all select i + 1 from n) select count(*) as c from n -- " + "x" * (40 << 20)
+    call = lambda number: {"jsonrpc": "2.0", "id": number, "method": "tools/call", "params": {"name": "query_database", "arguments": {"uri": "sqlite://", "sql": endless}}}
+    server.send(call(1))
+    server.send(call(2))
+    refused = server.read(timeout=60)
+    assert refused["id"] == 2 and refused["error"]["code"] == -32000 and "did not run" in refused["error"]["message"], refused
+    server.send({key: value for key, value in call(0).items() if key != "id"})  # a notification gets no answer, refused or not
+    server.send({"jsonrpc": "2.0", "id": 3, "method": "ping"})  # what is answered at once still is
+    assert server.read(timeout=60)["id"] == 3
+    server.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})
+
+
 def test_a_batch_does_not_hold_anything_up(server, gate):
     """The calls in a batch run side by side, and what is sent after it is answered while they do."""
     handshake(server, "2025-03-26")
