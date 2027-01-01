@@ -456,6 +456,8 @@ struct Target {
   std::function<arrow::Status(Dialect)> check_dialect = {};
   /// How much that was, for who asked.
   std::shared_ptr<std::atomic<int64_t>> granted = {};
+  /// Whether the profile has a limit or a directory of its own, for who asked. Known once the database is open.
+  std::shared_ptr<std::atomic<bool>> own_limits = {};
 };
 
 namespace detail {
@@ -777,6 +779,11 @@ class Database {
   static arrow::Result<std::shared_ptr<Database>> Open(const Target& target, const std::stop_token& stop = {});
 
   AdbcDatabase* get() { return &database_; }
+
+  /// Tells `target` what its profile says about memory, also when another call has opened the database.
+  void Describe(const Target& target) const {
+    if (target.own_limits != nullptr) *target.own_limits = profile_settings_.memory || profile_settings_.directory;
+  }
 
  private:
   friend class Connection;

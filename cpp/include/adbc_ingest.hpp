@@ -1557,6 +1557,7 @@ inline arrow::Result<IngestOutcome> IngestStream(const Target& target, std::shar
   if (options.table.empty()) return arrow::Status::Invalid("'table' is required");
 
   ARROW_ASSIGN_OR_RAISE(const auto database, Database::Open(target, options.stop));
+  database->Describe(target);
   // What has to be asked first is asked on a connection of its own, which is closed again before the load gets one.
   // PostgreSQL's driver 1.12 begins no transaction on a connection that has answered a question, and does not say so. Every
   // statement of the load would then stay, whatever became of the rest, and a table that was to be replaced would be gone.

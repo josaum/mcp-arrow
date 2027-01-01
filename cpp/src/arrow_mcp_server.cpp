@@ -2002,6 +2002,7 @@ Result<Fetched> ExecuteSql(mcp::adbc::Target target, const std::string& sql, Lim
   using mcp::adbc::Dialect;
   target.attaches = mcp::adbc::Mentions(sql, "attach");
   ARROW_ASSIGN_OR_RAISE(const auto database, mcp::adbc::Database::Open(target, stop));
+  database->Describe(target);
   ARROW_ASSIGN_OR_RAISE(const auto connection, mcp::adbc::Connection::Open(database, target.check_dialect));
   const Dialect dialect = connection->dialect();
   const bool sqlite = dialect == Dialect::kSqlite, changes = mcp::adbc::MayChangeData(dialect == Dialect::kDuckDb ? mcp::adbc::LastStatement(sql) : sql, dialect);
@@ -3811,10 +3812,7 @@ class Server {
   /// server's, and what helps is to ask for less. DuckDB goes on for lines about settings that are refused here.
   [[nodiscard]] static std::string WithEngineHint(std::string_view uri, const mcp::adbc::Target& target, std::string said) {
     if (const size_t full = said.find("Out of Memory Error"); (target.share != nullptr || !target.profile.empty()) && full != std::string::npos) {
-      const std::string profile = target.profile.empty() ? std::string() : mcp::adbc::TextOfProfile(target.profile);
-      for (const char* own : {"memory_limit", "max_memory", "temp_directory"}) {
-        if (mcp::adbc::ProfileSets(profile, own)) return said;  // it is not this server's limit
-      }
+      if (target.own_limits != nullptr && *target.own_limits) return said;  // it is not this server's limit
       const int64_t bytes = target.granted != nullptr ? target.granted->load() : target.engine_bytes;  // 0 if another call has opened the database
       return said.substr(0, said.find('\n', full)) +
              std::format(". This server gave DuckDB {} for this call: as much as one result may have (--max-result-bytes), less while other calls need memory, and 64 MB at least. "
@@ -3842,6 +3840,7 @@ class Server {
     const bool duckdb = SchemeOf(uri) == "duckdb";
     if (!target.profile.empty()) {
       target.granted = std::make_shared<std::atomic<int64_t>>(0);
+      target.own_limits = std::make_shared<std::atomic<bool>>(false);
       target.reserve_engine = [this, granted = target.granted, most = config_.max_result_bytes](std::string_view file) -> Result<std::pair<int64_t, std::shared_ptr<const void>>> {
         ARROW_ASSIGN_OR_RAISE(auto share, engines_.Take(std::string(file), most));
         *granted = share->bytes;
