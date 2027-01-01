@@ -346,6 +346,7 @@ void TestSharedCursor() {
 void TestStatements() {
   using mcp::adbc::HasSeveralStatements;
   using mcp::adbc::MayChangeData;
+  using mcp::adbc::MayChangeAnyStatement;
   for (const char* question : {"select 1", "  SELECT * from t", "-- delete\nselect 1", "/* update; */ (select 1)", "values (1)", "from t", "explain delete from t", "show tables",
                                "with a as (select 1) select * from a", "pragma table_info(t)", "with a as (select updated_at, is_deleted, replace(x, 'a', 'b') from t) select * from a",
                                "with a as (select 'delete' as \"insert\") /* update */ select * from a -- merge"}) {
@@ -378,6 +379,40 @@ void TestStatements() {
   CHECK(!Mentions("select \u00e9attach, \u4ef7attach from t", "attach"));  // letters stay letters
   using mcp::adbc::LastStatement;
   CHECK(LastStatement("set threads = 4; select ';' from t; -- done") == " select ';' from t; -- done" && LastStatement("select 1;;") == "select 1;;" && LastStatement("").empty());
+  CHECK(!MayChangeAnyStatement("select 1; select ';insert into t'; -- delete"));
+  CHECK(!MayChangeAnyStatement("select 1 /* ; update t */; with a as (select 'delete from t') select * from a"));
+  CHECK(MayChangeAnyStatement("insert into t values (1); select * from t"));
+  CHECK(MayChangeAnyStatement("select * from t; update t set a = 1"));
+  CHECK(MayChangeAnyStatement("select 1; WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a"));
+  CHECK(!MayChangeAnyStatement("select 1;"));
+  CHECK(!MayChangeAnyStatement("select 1; -- insert into t"));
+  using mcp::adbc::PragmaSets;
+  CHECK(PragmaSets("select 1; PRAGMA heap_limit = 1", "heap_limit"));
+  CHECK(PragmaSets("PRAGMA main.heap_limit(1); select 1", "heap_limit"));
+  CHECK(PragmaSets("PRAGMA hard_heap_limit = 1", "hard_heap_limit"));
+  CHECK(PragmaSets("PRAGMA main.\"soft_heap_limit\"(1)", "soft_heap_limit"));
+  CHECK(PragmaSets("PRAGMA hard_heap_limit /* comment */ = 1", "hard_heap_limit"));
+  CHECK(!PragmaSets("select current_setting('heap_limit'); PRAGMA table_info(t)", "heap_limit"));
+  CHECK(!PragmaSets("select 1 /* PRAGMA heap_limit = 1 */", "heap_limit"));
+  using mcp::adbc::DuckDbSettingChanged;
+  CHECK(DuckDbSettingChanged("SET memory_limit = '1GiB'"));
+  CHECK(DuckDbSettingChanged("SET \"memory_limit\" = '1GiB'; SELECT 1"));
+  CHECK(DuckDbSettingChanged("SET threads = 1; RESET temp_directory"));
+  CHECK(DuckDbSettingChanged("RESET \"memory_limit\""));
+  CHECK(DuckDbSettingChanged("SET GLOBAL /* scope */ \"temp_directory\" = ''"));
+  CHECK(DuckDbSettingChanged("SET GLOBAL\tmemory_limit = '1GB'"));
+  CHECK(DuckDbSettingChanged("SET GLOBAL memory_limit TO '1GiB'"));
+  CHECK(DuckDbSettingChanged("SET temp_directory TO '/tmp'"));
+  CHECK(DuckDbSettingChanged("SET \"memory_limit\" /* comment */ TO '1GiB'"));
+  CHECK(DuckDbSettingChanged("SET memory_limit TO CASE WHEN 1=1 THEN '1GB' ELSE '2GB' END"));
+  CHECK(!DuckDbSettingChanged("SET threads TO CASE WHEN 1=1 THEN 1 ELSE 2 END; SELECT 'memory_limit'"));
+  CHECK(DuckDbSettingChanged("SET GLOBAL  \n  memory_limit = '1GB'"));
+  CHECK(DuckDbSettingChanged("SET\u00a0GLOBAL\u00a0memory_limit = '1GB'"));
+  CHECK(DuckDbSettingChanged("RESET LOCAL memory_limit"));
+  CHECK(DuckDbSettingChanged("SET SESSION max_memory = '1GiB'"));
+  CHECK(DuckDbSettingChanged("SELECT 1 /* ; */; PRAGMA \"max_memory\"='1GiB'"));
+  CHECK(!DuckDbSettingChanged("SET threads = 1; SELECT current_setting('memory_limit')"));
+  CHECK(!DuckDbSettingChanged("SELECT 'SET memory_limit = 1', 'memory_limit' /* = */"));
   using mcp::adbc::WithoutEnd;
   CHECK(WithoutEnd("select 1;") == "select 1" && WithoutEnd("select 1 ; ;\n -- done; or\n") == "select 1 " && WithoutEnd("select ';'") == "select ';'");
   CHECK(WithoutEnd("select E'a\\'; '") == "select E'a\\'; '" && WithoutEnd("select 1 -- one") == "select 1 -- one" && WithoutEnd("select 1; select 2") == "select 1; select 2");

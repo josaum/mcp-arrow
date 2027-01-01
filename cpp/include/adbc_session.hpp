@@ -121,20 +121,21 @@ class SqlWords {
   /// Where the text goes on after the last word.
   [[nodiscard]] size_t at() const { return at_; }
 
- private:
-  static bool IsLetter(char c) { return std::isalpha(static_cast<unsigned char>(c)) || c == '_' || static_cast<unsigned char>(c) >= 0x80; }
-
   /// The length of a blank beyond ASCII here, or 0. SQLite skips a byte order mark wherever it stands, and DuckDB the
   /// other ones, which come along when a statement is copied from a page: U+00A0, U+2000 to U+200D, U+202F, U+205F,
   /// U+2060, U+3000.
-  [[nodiscard]] size_t Blank() const {
-    const auto byte = [&](size_t i) { return at_ + i < sql_.size() ? static_cast<unsigned char>(sql_[at_ + i]) : 0; };
+  [[nodiscard]] static size_t Blank(std::string_view text, size_t at) {
+    const auto byte = [&](size_t i) { return at + i < text.size() ? static_cast<unsigned char>(text[at + i]) : 0; };
     if (byte(0) == 0xC2) return byte(1) == 0xA0 ? 2 : 0;
     if (byte(0) == 0xE2 && byte(1) == 0x80) return (byte(2) >= 0x80 && byte(2) <= 0x8D) || byte(2) == 0xAF ? 3 : 0;
     if (byte(0) == 0xE2 && byte(1) == 0x81) return byte(2) == 0x9F || byte(2) == 0xA0 ? 3 : 0;
     if (byte(0) == 0xE3) return byte(1) == 0x80 && byte(2) == 0x80 ? 3 : 0;
     return byte(0) == 0xEF && byte(1) == 0xBB && byte(2) == 0xBF ? 3 : 0;
   }
+
+ private:
+  static bool IsLetter(char c) { return std::isalpha(static_cast<unsigned char>(c)) || c == '_' || static_cast<unsigned char>(c) >= 0x80; }
+  [[nodiscard]] size_t Blank() const { return Blank(sql_, at_); }
 
   /// Whether the rest of the line is a comment.
   [[nodiscard]] bool StartsComment() const {
@@ -164,6 +165,65 @@ class SqlWords {
   Quoting quoting_;
   size_t at_ = 0;
 };
+
+template<typename Function>
+inline bool AnySqlStatement(std::string_view sql, Function&& process) {
+  SqlWords words(sql);
+  size_t start = 0;
+  for (std::string word = words.Next(); !word.empty(); word = words.Next()) {
+    if (word != ";") continue;
+    const size_t end = words.at();
+    if (process(sql.substr(start, end - 1 - start))) return true;
+    start = end;
+  }
+  return !SqlWords(sql.substr(start)).Next().empty() && process(sql.substr(start));
+}
+
+/// The protected setting named by the target of a PRAGMA or SET/RESET statement. Comments, quotes,
+/// optional schema prefixes and SET scope qualifiers do not become part of the key.
+inline std::string SettingKey(std::string_view text) {
+  std::string normalized;
+  bool quote = false, apostrophe = false, line_comment = false, block_comment = false;
+  for (size_t at = 0; at < text.size(); ++at) {
+    if (line_comment) { if (text[at] == '\n') line_comment = false; continue; }
+    if (block_comment) { if (text.substr(at).starts_with("*/")) { block_comment = false; ++at; } continue; }
+    if (quote) {
+      if (text[at] == '"') quote = false;
+      else if (text[at] != '"' && !std::isspace(static_cast<unsigned char>(text[at]))) normalized += static_cast<char>(std::tolower(static_cast<unsigned char>(text[at])));
+      continue;
+    }
+    if (apostrophe) {
+      if (text[at] == '\'') apostrophe = false;
+      else if (!std::isspace(static_cast<unsigned char>(text[at]))) normalized += static_cast<char>(std::tolower(static_cast<unsigned char>(text[at])));
+      continue;
+    }
+    if (text.substr(at).starts_with("--")) { line_comment = true; ++at; continue; }
+    if (text.substr(at).starts_with("/*")) { block_comment = true; ++at; continue; }
+    if (text[at] == '"') { quote = true; continue; }
+    if (text[at] == '\'') { apostrophe = true; continue; }
+    if (const size_t blank = SqlWords::Blank(text, at); blank != 0) {
+      if (normalized.empty() || normalized.back() != ' ') normalized += ' ';
+      at += blank - 1;
+      continue;
+    }
+    if (text[at] == '.') normalized += '.';
+    else if (text[at] == '[' || text[at] == ']') continue;
+    else if (std::isspace(static_cast<unsigned char>(text[at]))) {
+      if (normalized.empty() || normalized.back() != ' ') normalized += ' ';
+    }
+    else {
+      normalized += static_cast<char>(std::tolower(static_cast<unsigned char>(text[at])));
+    }
+  }
+  while (!normalized.empty() && std::isspace(static_cast<unsigned char>(normalized.front()))) normalized.erase(normalized.begin());
+  while (!normalized.empty() && std::isspace(static_cast<unsigned char>(normalized.back()))) normalized.pop_back();
+  if (const size_t dot = normalized.rfind('.'); dot != std::string_view::npos) normalized.erase(0, dot + 1);
+  for (std::string_view qualifier : {"global ", "local ", "session "}) {
+    if (normalized.starts_with(qualifier)) normalized.erase(0, qualifier.size());
+  }
+  normalized.erase(std::remove_if(normalized.begin(), normalized.end(), [](unsigned char c) { return std::isspace(c) != 0; }), normalized.end());
+  return normalized;
+}
 
 inline bool OneOf(std::string_view word, std::initializer_list<std::string_view> words) { return std::find(words.begin(), words.end(), word) != words.end(); }
 
@@ -229,6 +289,23 @@ inline bool MayChangeData(std::string_view sql) {
     }
   }
   return false;
+}
+
+/// Whether any complete statement in a SQL request may change data. This is for databases that execute all
+/// statements but return only the last statement's result. Semicolons in comments and quoted or dollar-quoted
+/// text do not split requests.
+inline bool MayChangeAnyStatement(std::string_view sql) {
+  SqlWords words(sql);
+  size_t start = 0;
+  for (std::string word = words.Next(); !word.empty(); word = words.Next()) {
+    if (word == ";") {
+      const std::string_view statement = sql.substr(start, words.at() - 1 - start);
+      if (!SqlWords(statement).Next().empty() && MayChangeData(statement)) return true;
+      start = words.at();
+    }
+  }
+  const std::string_view statement = sql.substr(start);
+  return !SqlWords(statement).Next().empty() && MayChangeData(statement);
 }
 
 /// Whether more than one statement is in a SQL text for SQLite.
@@ -378,6 +455,11 @@ struct Target {
   int64_t engine_bytes = 0;
   /// What has set that aside. It goes with the last copy of this.
   std::shared_ptr<const void> share = {};
+  /// A profile learns its engine and file only after connecting. Acquires the process's engine share
+  /// from the canonical file, and retains it with the shared Database.
+  std::function<arrow::Result<std::pair<int64_t, std::shared_ptr<const void>>>(std::string_view)> reserve_engine = {};
+  /// Validates a query after detecting the actual dialect, before reserving an engine share.
+  std::function<arrow::Status(Dialect)> check_dialect = {};
 };
 
 namespace detail {
@@ -479,6 +561,75 @@ inline bool ProfileSets(const std::string& text, std::string_view option) {
     if (!key.starts_with('#') && (key == option || key.ends_with("." + std::string(option)))) return true;
   }
   return false;
+}
+
+/// Whether a PRAGMA statement in a SQL request assigns a named setting. The assignment and comments in
+/// other statements or text do not count.
+inline bool PragmaSets(std::string_view sql, std::string_view setting) {
+  const std::string wanted = Lower(setting);
+  return AnySqlStatement(sql, [&](std::string_view statement) {
+    SqlWords inside(statement);
+    if (inside.Next() != "pragma") return false;
+    std::string_view rest = statement.substr(std::min(statement.size(), inside.at()));
+    size_t assign = std::string_view::npos;
+    bool quote = false, apostrophe = false, line_comment = false, block_comment = false;
+    for (size_t at = 0; at < rest.size(); ++at) {
+      if (line_comment) { if (rest[at] == '\n') line_comment = false; continue; }
+      if (block_comment) { if (rest.substr(at).starts_with("*/")) { block_comment = false; ++at; } continue; }
+      if (quote) { if (rest[at] == '"') quote = false; continue; }
+      if (apostrophe) { if (rest[at] == '\'') apostrophe = false; continue; }
+      if (rest.substr(at).starts_with("--")) { line_comment = true; ++at; continue; }
+      if (rest.substr(at).starts_with("/*")) { block_comment = true; ++at; continue; }
+      if (rest[at] == '"') { quote = true; continue; }
+      if (rest[at] == '\'') { apostrophe = true; continue; }
+      if (rest[at] == '=' || rest[at] == '(') { assign = at; break; }
+    }
+    return assign != std::string_view::npos && SettingKey(rest.substr(0, assign)) == wanted;
+  });
+}
+
+/// Whether a DuckDB SET/RESET/PRAGMA targets a protected setting. Strings, comments and expressions
+/// elsewhere in the request are not setting targets; quoted identifiers are accepted.
+inline bool DuckDbSettingChanged(std::string_view sql) {
+  return AnySqlStatement(sql, [&](std::string_view statement) {
+    SqlWords inside(statement);
+    std::string first = inside.Next();
+    if (first == "set") {
+      std::string_view rest = statement.substr(std::min(statement.size(), inside.at()));
+      size_t assign = std::string_view::npos;
+      bool quote = false, apostrophe = false, line_comment = false, block_comment = false;
+      for (size_t at = 0; at < rest.size(); ++at) {
+        if (line_comment) { if (rest[at] == '\n') line_comment = false; continue; }
+        if (block_comment) { if (rest.substr(at).starts_with("*/")) { block_comment = false; ++at; } continue; }
+        if (quote) { if (rest[at] == '"') quote = false; continue; }
+        if (apostrophe) { if (rest[at] == '\'') apostrophe = false; continue; }
+        if (rest.substr(at).starts_with("--")) { line_comment = true; ++at; continue; }
+        if (rest.substr(at).starts_with("/*")) { block_comment = true; ++at; continue; }
+        if (rest[at] == '"') { quote = true; continue; }
+        if (rest[at] == '\'') { apostrophe = true; continue; }
+        if (rest[at] == '=') { assign = at; break; }
+      }
+      SqlWords tokens(rest);
+      for (std::string token = tokens.Next(); !token.empty(); token = tokens.Next()) {
+        if (token == "to") {
+          const size_t end = tokens.at();
+          assign = std::min(assign, end - token.size());
+          break;
+        }
+      }
+      if (assign == std::string_view::npos) return false;
+      const std::string key = SettingKey(rest.substr(0, assign));
+      if (OneOf(key, {"memory_limit", "max_memory", "temp_directory"})) return true;
+    } else if (first == "reset") {
+      std::string_view rest = statement.substr(std::min(statement.size(), inside.at()));
+      const std::string key = SettingKey(rest);
+      if (key == "all" || OneOf(key, {"memory_limit", "max_memory", "temp_directory"})) return true;
+    }
+    if (first == "pragma") {
+      return PragmaSets(statement, "memory_limit") || PragmaSets(statement, "max_memory") || PragmaSets(statement, "temp_directory");
+    }
+    return false;
+  });
 }
 
 inline arrow::Result<Target> ResolveTarget(std::string_view uri) {
@@ -671,6 +822,7 @@ class Database {
     profile_ = target.profile;
     engine_bytes_ = target.engine_bytes;
     share_ = target.share;
+    reserve_engine_ = target.reserve_engine;
     Problem problem;
     ARROW_RETURN_NOT_OK(problem.ToStatus(AdbcDatabaseNew(&database_, problem.slot()), "Could not start ADBC"));
     live_ = true;
@@ -707,6 +859,7 @@ class Database {
   std::optional<Dialect> dialect_;  // known from the first connection on
   std::string driver_;
   std::string profile_;
+  std::function<arrow::Result<std::pair<int64_t, std::shared_ptr<const void>>>(std::string_view)> reserve_engine_;
   int64_t engine_bytes_ = 0;
 };
 
@@ -723,7 +876,7 @@ class Connection {
     if (live_) AdbcConnectionRelease(&connection_, ignored.slot());
   }
 
-  static arrow::Result<std::unique_ptr<Connection>> Open(std::shared_ptr<Database> database) {
+  static arrow::Result<std::unique_ptr<Connection>> Open(std::shared_ptr<Database> database, const std::function<arrow::Status(Dialect)>& check_dialect = {}) {
     std::unique_ptr<Connection> connection(new Connection(std::move(database)));
     Database& source = *connection->database_;
     Problem problem;
@@ -740,6 +893,18 @@ class Connection {
         return arrow::Status::Invalid("The DuckDB driver on this machine is ", version, ", and this server needs ", kOldestDuckDb, ".0 or newer: `dbc install duckdb` gets the current one");
       }
       source.dialect_ = dialect;
+    }
+    if (check_dialect) ARROW_RETURN_NOT_OK(check_dialect(*source.dialect_));
+    if (source.engine_bytes_ == 0 && source.reserve_engine_) {
+      if (source.dialect_ == Dialect::kDuckDb) {
+        std::string file = connection->TextOf("select path from duckdb_databases() where database_name = current_database()");
+        if (!file.empty()) file = CanonicalPath(file);
+        ARROW_ASSIGN_OR_RAISE(auto reservation, source.reserve_engine_(file));
+        source.engine_bytes_ = reservation.first;
+        source.share_ = std::move(reservation.second);
+      } else if (source.dialect_ == Dialect::kSqlite) {
+        source.engine_bytes_ = 64'000'000;
+      }
     }
     if (source.dialect_ == Dialect::kSqlite) connection->Execute("PRAGMA busy_timeout = 5000");  // two calls may want to write to one file
     if (source.engine_bytes_ > 0) connection->Limit(source.engine_bytes_, source.profile_);
@@ -921,7 +1086,7 @@ inline arrow::Result<std::shared_ptr<Database>> Database::Open(const Target& tar
     detail::Places::Profile learnt;
     {
       // The connection keeps the database through a pointer that does not own it.
-      ARROW_ASSIGN_OR_RAISE(const auto connection, Connection::Open(std::shared_ptr<Database>(opened.get(), [](Database*) {})));
+      ARROW_ASSIGN_OR_RAISE(const auto connection, Connection::Open(std::shared_ptr<Database>(opened.get(), [](Database*) {}), target.check_dialect));
       learnt.duckdb = connection->dialect() == Dialect::kDuckDb;
       if (learnt.duckdb) learnt.file = connection->TextOf("select path from duckdb_databases() where database_name = current_database()");
     }

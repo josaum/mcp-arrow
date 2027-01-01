@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -378,6 +379,7 @@ struct Counted final : Account {
     bytes += more;
     return arrow::Status::OK();
   }
+  void Shrink(int64_t less) override { bytes -= less; }
 };
 
 /// The same rows in memory that Arrow cannot write to, as what a driver hands over the C interface.
@@ -393,6 +395,146 @@ void TestTakingOver() {
   const auto numbers = Foreign(*Numbers(0, 1000));
   const auto names = arrow::json::ArrayFromJSONString(arrow::dictionary(arrow::int32(), arrow::utf8()), R"(["a", "b", "a", null])").ValueOrDie();
   const auto coded = Foreign(*OneColumn("name", names));
+  {
+    arrow::ProxyMemoryPool own(arrow::default_memory_pool());
+    arrow::CappedMemoryPool exact(&own, 10000);
+    Collector collector({1000, 8000}, &exact, Origin::kDriver, std::make_shared<Counted>());
+    CHECK(collector.Add(numbers) && exact.bytes_allocated() == 8000);
+    const Fetched fetched = collector.Finish(nullptr);
+    CHECK(fetched.rows == 1000 && fetched.bytes == 8000 && !fetched.no_memory);
+    CHECK_WHOLE(fetched);
+  }
+  {
+    const auto source = arrow::RecordBatch::Make(arrow::schema({arrow::field("a", arrow::int64()), arrow::field("b", arrow::int64())}), 1,
+                                                {Numbers(0, 1)->column(0), Numbers(1, 1)->column(0)});
+    const auto foreign = Foreign(*source);
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    auto account = std::make_shared<Counted>();
+    Collector collector({1, 16}, &pool, Origin::kDriver, account);
+    CHECK(collector.Add(foreign) && pool.bytes_allocated() == 0);
+    const Fetched fetched = collector.Finish(nullptr);
+    CHECK(fetched.bytes == 16 && account->bytes == 16 && fetched.batches[0] == foreign);
+    CHECK_WHOLE(fetched);
+  }
+  {
+    const auto source = arrow::RecordBatch::Make(arrow::schema({arrow::field("a", arrow::int64()), arrow::field("b", arrow::int64())}), 8,
+                                                {Numbers(0, 8)->column(0), Numbers(10, 8)->column(0)});
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    Collector collector({8, 128}, &pool, Origin::kDriver, std::make_shared<Counted>());
+    CHECK(collector.Add(Foreign(*source)) && pool.bytes_allocated() == 128);
+    const Fetched fetched = collector.Finish(nullptr);
+    CHECK(fetched.bytes == 128 && fetched.batches.size() == 1 && fetched.batches[0]->ValidateFull().ok());
+    for (const auto& column : fetched.batches[0]->columns()) {
+      CHECK(reinterpret_cast<std::uintptr_t>(column->data()->buffers[1]->data()) % 64 == 0);
+    }
+    CHECK_WHOLE(fetched);
+  }
+  {
+    const auto source = Foreign(*Numbers(0, 1000));
+    const auto shared = arrow::RecordBatch::Make(
+        arrow::schema({arrow::field("a", arrow::int64()), arrow::field("b", arrow::int64())}), 999,
+        {source->column(0)->Slice(0, 999), source->column(0)->Slice(1, 999)});
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    auto account = std::make_shared<Counted>();
+    Collector collector({999, 10000}, &pool, Origin::kDriver, account);
+    CHECK(collector.Add(shared) && pool.bytes_allocated() == 0);
+    const Fetched fetched = collector.Finish(nullptr);
+    CHECK(fetched.rows == 999 && fetched.bytes == 8000 && account->bytes == 8000 && fetched.batches[0] == shared);
+  }
+  {
+    using arrow::json::ArrayFromJSONString;
+    const auto dictionary = MUST(ArrayFromJSONString(arrow::dictionary(arrow::int8(), arrow::utf8()), R"(["a", "b", "a", null])"));
+    const auto foreign_dictionary = Foreign(*OneColumn("name", dictionary));
+    const auto mixed = arrow::RecordBatch::Make(
+        arrow::schema({arrow::field("plain", arrow::int64()), arrow::field("name", dictionary->type())}), 4,
+        {Numbers(0, 4)->column(0), foreign_dictionary->column(0)});
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    const auto detached = MUST(mcp::results::TakeOver(mixed, &pool, std::numeric_limits<int64_t>::max(), true));
+    CHECK(detached != mixed && detached->ValidateFull().ok());
+    CHECK(detached->column(0)->Equals(*mixed->column(0)) && detached->column(1)->Equals(*mixed->column(1)));
+    CHECK(detached->column_data(0)->buffers[1] == mixed->column_data(0)->buffers[1]);
+    CHECK(!mcp::results::detail::Moves::HasForeign(*detached->column_data(0)) &&
+          !mcp::results::detail::Moves::HasForeign(*detached->column_data(1)));
+    CHECK(detached->column_data(1)->dictionary != foreign_dictionary->column_data(0)->dictionary);
+
+    const auto foreign_source = Foreign(*Numbers(0, 8));
+    const auto foreign_slice = foreign_source->Slice(1, 4);
+    const auto unchanged = MUST(mcp::results::TakeOver(foreign_slice, &pool));
+    CHECK(unchanged == foreign_slice);
+    const auto detached_slice = MUST(mcp::results::TakeOver(foreign_slice, &pool, std::numeric_limits<int64_t>::max(), true));
+    CHECK(detached_slice != foreign_slice && detached_slice->Equals(*foreign_slice));
+    CHECK(detached_slice->column_data(0)->offset == foreign_slice->column_data(0)->offset);
+    CHECK(!mcp::results::detail::Moves::HasForeign(*detached_slice->column_data(0)));
+
+    const auto foreign_view = Foreign(*Texts(4, 30, true));
+    const auto detached_view = MUST(mcp::results::TakeOver(foreign_view, &pool, std::numeric_limits<int64_t>::max(), true));
+    CHECK(detached_view != foreign_view && detached_view->Equals(*foreign_view) && detached_view->ValidateFull().ok());
+    CHECK(!mcp::results::detail::Moves::HasForeign(*detached_view->column_data(0)));
+  }
+  {
+    using arrow::json::ArrayFromJSONString;
+    const auto nested = MUST(ArrayFromJSONString(
+        arrow::struct_({arrow::field("value", arrow::int64())}),
+        R"([{"value":0},{"value":1},{"value":2},{"value":3},{"value":4},{"value":5},{"value":6},{"value":7}])"));
+    const auto source = arrow::RecordBatch::Make(arrow::schema({arrow::field("nested", nested->type()), arrow::field("plain", arrow::int64())}), nested->length(),
+                                                 {nested, Numbers(100, 8)->column(0)});
+    const auto sliced = Foreign(*source)->Slice(4, 2);
+    CHECK(sliced->column_data(0)->offset > 0 && sliced->column_data(0)->child_data[0]->length == 8);
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    auto account = std::make_shared<Counted>();
+    Collector collector({kNoLimit, kNoLimit}, &pool, Origin::kDriver, account);
+    CHECK(collector.Add(sliced));
+    const Fetched fetched = collector.Finish(nullptr);
+    BufferLedger foreign;
+    const int64_t expected = foreign.Add(*sliced, mcp::results::IsForeign);
+    CHECK(pool.bytes_allocated() == 0 && account->bytes == expected && expected > 0);
+    CHECK(fetched.batches.size() == 1 && fetched.batches[0]->Equals(*sliced));
+    CHECK_WHOLE(fetched);
+  }
+  {
+    using arrow::json::ArrayFromJSONString;
+    arrow::Int8Builder indices;
+    for (int64_t row = 0; row < 1000; ++row) (void)indices.Append(0);
+    const auto dictionary = MUST(ArrayFromJSONString(arrow::utf8(), R"(["a shared dictionary value"])"));
+    const auto encoded = MUST(arrow::DictionaryArray::FromArrays(arrow::dictionary(arrow::int8(), arrow::utf8()), MUST(indices.Finish()), dictionary));
+    const auto source = arrow::RecordBatch::Make(
+        arrow::schema({arrow::field("encoded", encoded->type()), arrow::field("plain", arrow::int64())}), 1000,
+        {encoded, Numbers(0, 1000)->column(0)});
+    const auto foreign = Foreign(*source);
+    BufferLedger source_buffers;
+    const int64_t source_bytes = source_buffers.Add(*foreign, mcp::results::IsForeign);
+    CHECK(source_bytes > 8000);
+    {
+      arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+      auto account = std::make_shared<Counted>();
+      Collector too_small({kNoLimit, 4000}, &pool, Origin::kDriver, account);
+      CHECK(!too_small.Add(foreign));
+      const Fetched fetched = too_small.Finish(nullptr);
+      CHECK(fetched.rows == 0 && fetched.batches.empty() && fetched.bytes == 0 && account->bytes == 0);
+    }
+    {
+      arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+      auto account = std::make_shared<Counted>();
+      Collector one({1, source_bytes}, &pool, Origin::kDriver, account);
+      CHECK(!one.Add(foreign));
+      const Fetched fetched = one.Finish(nullptr);
+      CHECK(fetched.rows == 1 && fetched.bytes == source_bytes && account->bytes == source_bytes && pool.bytes_allocated() == 0);
+      CHECK(fetched.batches.size() == 1 && fetched.batches[0]->Equals(*foreign->Slice(0, 1)));
+    }
+    {
+      arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+      auto account = std::make_shared<Counted>();
+      OrderedParts too_small(1, {kNoLimit, 4000}, &pool, account);
+      CHECK(!too_small.Add(0, foreign) && account->bytes == 0);
+      const Fetched none = too_small.Finish(nullptr, &pool);
+      CHECK(none.rows == 0 && none.bytes == 0 && none.account == account);
+
+      OrderedParts one(1, {1, source_bytes}, &pool, account);
+      CHECK(!one.Add(0, foreign) && account->bytes == source_bytes);
+      const Fetched first = one.Finish(nullptr, &pool);
+      CHECK(first.rows == 1 && first.bytes == source_bytes && first.account == account);
+    }
+  }
   {
     arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
     const auto account = std::make_shared<Counted>();
@@ -452,10 +594,101 @@ void TestTakingOver() {
     const Fetched cut = small.Finish(nullptr, &poor, std::make_shared<Counted>());
     CHECK(cut.truncated && !cut.no_memory && cut.rows > 900 && cut.bytes <= 8100 && Values(cut) == Range(0, cut.rows));
   }
+  {
+    using arrow::json::ArrayFromJSONString;
+    const auto dictionary = MUST(ArrayFromJSONString(arrow::utf8(), R"(["a value shared by partitions", "another shared value"])"));
+    const auto type = arrow::dictionary(arrow::int8(), arrow::utf8());
+    const auto first = Foreign(*OneColumn("d", MUST(arrow::DictionaryArray::FromArrays(type, MUST(ArrayFromJSONString(arrow::int8(), "[0, 1]")), dictionary))));
+    const auto second = Foreign(*OneColumn("d", MUST(arrow::DictionaryArray::FromArrays(type, MUST(ArrayFromJSONString(arrow::int8(), "[1, 0]")), dictionary))));
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    auto account = std::make_shared<Counted>();
+    OrderedParts parts(2, {kNoLimit, kNoLimit}, &pool, account);
+    CHECK(parts.Add(1, second) && parts.Add(0, first));
+    BufferLedger foreign;
+    const int64_t expected = foreign.Add(*second, mcp::results::IsForeign) + foreign.Add(*first, mcp::results::IsForeign);
+    CHECK(expected > 0 && account->bytes == expected);
+    const Fetched fetched = parts.Finish(first->schema(), &pool);
+    CHECK(fetched.rows == 4 && fetched.batches.size() == 2 && expected > 0 && account->bytes == expected);
+    CHECK(fetched.account == account);
+    CHECK_WHOLE(fetched);
+  }
+  {
+    using arrow::json::ArrayFromJSONString;
+    const auto dictionary = MUST(ArrayFromJSONString(arrow::utf8(), R"(["foreign dictionary bytes"])"));
+    const auto coded = Foreign(*OneColumn("d", MUST(arrow::DictionaryArray::FromArrays(
+                                                        arrow::dictionary(arrow::int8(), arrow::utf8()),
+                                                        MUST(ArrayFromJSONString(arrow::int8(), "[0]")), dictionary))));
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    auto account = std::make_shared<Counted>();
+    OrderedParts parts(2, {2, kNoLimit}, &pool, account);
+    CHECK(parts.Add(1, coded) && account->bytes > 0);
+    CHECK(parts.Add(0, Numbers(0, 2)));
+    CHECK(account->bytes == 0);
+    const Fetched fetched = parts.Finish(nullptr, &pool);
+    CHECK(fetched.rows == 2 && fetched.truncated && fetched.account == account && account->bytes == 0);
+  }
+  {
+    using arrow::json::ArrayFromJSONString;
+    const auto dictionary = MUST(ArrayFromJSONString(arrow::utf8(), R"(["held until the parts are abandoned"])"));
+    const auto coded = Foreign(*OneColumn("d", MUST(arrow::DictionaryArray::FromArrays(
+                                                        arrow::dictionary(arrow::int8(), arrow::utf8()),
+                                                        MUST(ArrayFromJSONString(arrow::int8(), "[0]")), dictionary))));
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    auto account = std::make_shared<Counted>();
+    {
+      OrderedParts parts(1, {kNoLimit, kNoLimit}, &pool, account);
+      CHECK(parts.Add(0, coded) && account->bytes > 0);
+    }
+    CHECK(account->bytes == 0);
+  }
+  {
+    using arrow::json::ArrayFromJSONString;
+    const auto dictionary = MUST(ArrayFromJSONString(arrow::utf8(), R"(["reservation is refused"])"));
+    const auto coded = Foreign(*OneColumn("d", MUST(arrow::DictionaryArray::FromArrays(
+                                                        arrow::dictionary(arrow::int8(), arrow::utf8()),
+                                                        MUST(ArrayFromJSONString(arrow::int8(), "[0]")), dictionary))));
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    auto account = std::make_shared<Counted>();
+    account->most = 0;
+    OrderedParts parts(1, {kNoLimit, kNoLimit}, &pool, account);
+    CHECK(!parts.Add(0, coded) && account->bytes == 0);
+    const Fetched fetched = parts.Finish(nullptr, &pool);
+    CHECK(fetched.no_memory && fetched.rows == 0 && account->bytes == 0);
+  }
 }
 
 void TestOrderedParts() {
   const auto offer = [](OrderedParts& parts, size_t part, int64_t first, int64_t count) { return parts.Add(part, Numbers(first, count)); };
+
+  {
+    using arrow::json::ArrayFromJSONString;
+    const auto dictionary = MUST(ArrayFromJSONString(arrow::utf8(), R"(["foreign bytes"])"));
+    const auto failed_batch = Foreign(*OneColumn("d", MUST(arrow::DictionaryArray::FromArrays(
+                                                             arrow::dictionary(arrow::int8(), arrow::utf8()),
+                                                             MUST(ArrayFromJSONString(arrow::int8(), "[0]")), dictionary))));
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    auto account = std::make_shared<Counted>();
+    account->most = 0;
+    const auto two_rows = Numbers(0, 2);
+    OrderedParts full(2, {2, kNoLimit}, &pool, account);
+    CHECK(!full.Add(1, failed_batch) && full.Add(0, two_rows));
+    const Fetched complete = full.Finish(nullptr, &pool);
+    CHECK(complete.rows == 2 && complete.truncated && !complete.no_memory && full.failure().ok());
+
+    auto byte_limited = std::make_shared<Counted>();
+    byte_limited->most = 0;
+    OrderedParts full_bytes(2, {kNoLimit, MUST(ReferencedBytes(*two_rows))}, &pool, byte_limited);
+    CHECK(!full_bytes.Add(1, failed_batch) && full_bytes.Add(0, two_rows));
+    const Fetched complete_bytes = full_bytes.Finish(nullptr, &pool);
+    CHECK(complete_bytes.rows == 2 && complete_bytes.truncated && !complete_bytes.no_memory && full_bytes.failure().ok());
+
+    auto limited = std::make_shared<Counted>();
+    limited->most = 0;
+    OrderedParts incomplete(2, {3, kNoLimit}, &pool, limited);
+    CHECK(!incomplete.Add(1, failed_batch) && incomplete.Add(0, two_rows));
+    const Fetched short_prefix = incomplete.Finish(nullptr, &pool);
+    CHECK(short_prefix.rows == 2 && short_prefix.truncated && short_prefix.no_memory && incomplete.failure().IsOutOfMemory());
+  }
 
   // A later partition that arrives first is kept only as far as the earlier ones leave room.
   {
