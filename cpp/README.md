@@ -217,6 +217,8 @@ This starts the server as a process and checks it from outside: the protocol wit
 
 CI (`.github/workflows/build.yml`) builds with GCC and Clang with warnings as errors, runs this suite on a build with AddressSanitizer and UBSan and the unit tests with ThreadSanitizer, and fails below 95% line coverage of the server.
 
+Where the memory of the process goes is measured, not tested: `python3 cpp/tests/memory_profile.py` starts the server with fixed limits for some forty runs (files, SQLite and DuckDB, ten calls at once, shared memory and Flight), and prints for each the peak of resident memory, what it was made of, and what was left after every handle was released. It takes a minute and a half, and needs the drivers of SQLite and DuckDB. The top of the file says what the columns are. It reads more from a server that was started with `ARROW_MCP_MEMORY_TRACE=<file>`, which makes the server write its own counts to that file every 10 ms; nothing else uses that.
+
 Not exercised against a live service: SQL Server and Databricks (their drivers load and try to connect), real AWS and Azure accounts, and Google Cloud Storage. macOS and Windows are not supported: the shared-memory route is Linux's.
 
 ## Notes on the design
