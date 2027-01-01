@@ -458,6 +458,8 @@ struct Target {
   std::shared_ptr<std::atomic<int64_t>> granted = {};
   /// Whether the profile has a limit or a directory of its own, for who asked. Known once the database is open.
   std::shared_ptr<std::atomic<bool>> own_limits = {};
+  /// The database, if it is open already: one in memory is another one each time it is opened. See Database::Open.
+  std::shared_ptr<class Database> opened = {};
 };
 
 namespace detail {
@@ -1044,6 +1046,7 @@ class Connection {
 };
 
 inline arrow::Result<std::shared_ptr<Database>> Database::Open(const Target& target, const std::stop_token& stop) {
+  if (target.opened != nullptr) return target.opened;
   detail::Places& places = detail::Places::All();
   const std::string text = target.profile.empty() ? std::string() : TextOfProfile(target.profile);
   const std::string profile = target.profile + "\n" + text;  // the file may be edited while this process runs

@@ -155,6 +155,8 @@ constexpr size_t kExportBytes = 256'000;
 constexpr int64_t kInlineRowsBytes = 1 << 20, kMessageRowsBytes = 16 << 20;
 /// What the rest of a message with many rows may take: the summary, the columns and the envelope.
 constexpr int64_t kAroundRows = 256 << 10;
+/// The most tables that one statement of query_handles may be given.
+constexpr size_t kMostTables = 32;
 constexpr std::string_view kShmMemfd = "shm-memfd";
 constexpr std::string_view kFlightUds = "flight-uds";
 constexpr std::string_view kFlightGrpc = "flight-grpc";
@@ -756,8 +758,6 @@ class BudgetPool final : public mcp::results::CountedPool {
   std::function<bool(int64_t)> make_room_;
 };
 
-/// What DuckDB may take in this process, which has one database in it for each call.
-///
 /// Counts the memory of one answer, from when it is written until the client has it.
 class AnswerRoom {
  public:
@@ -774,6 +774,8 @@ class AnswerRoom {
   int64_t held_ = 0;
 };
 
+/// What DuckDB may take in this process, which has one database in it for each call.
+///
 /// DuckDB says nothing of what it takes and has to be told its limit when it opens, so the limit is set aside in BudgetPool
 /// until the call ends. All databases together get half of the budget, so that there is some for rows and for files. The first
 /// gets as much of that as one result may have, and one that opens while others are open half of what is left of it. No
@@ -3359,7 +3361,7 @@ struct Offer {
 struct Call {
   std::string id;       // as JSON text
   std::stop_token stop = {};  // the client does not want the answer any more
-  std::shared_ptr<const Handle> named = {};  // the handle that a tool call names, if it was there when the call arrived
+  std::vector<std::shared_ptr<const Handle>> named = {};  // the handles that a tool call names, of those that were there when it arrived
   std::string* made = nullptr;  // where to write the id of a handle that the call makes, for whoever throws its answer away
   AnswerRoom* room = nullptr;   // what counts the answer. Every call of a tool has one
   bool modern = false;  // 2026-07-28: every request carries its own protocol envelope
@@ -3546,6 +3548,24 @@ constexpr std::string_view kTools = R"json([
     }
   },
   {
+    "name": "query_handles",
+    "title": "Query tables behind handles",
+    "description": "Runs SQL over tables that earlier calls left behind handles, and keeps the result behind a new handle. This is how to join, filter or sum up data from different places: get a table from each with query_database or scan_object_storage, then name them here. 'tables' gives each handleId a name, and 'sql' is one DuckDB statement that uses those names: {\"tables\": {\"orders\": \"hdl_...\", \"refunds\": \"hdl_...\"}, \"sql\": \"select region, sum(amount) as total from orders join refunds using (order_id) group by region order by total desc\"}. It reads nothing but those tables: no files and no other database. The handles stay as they are.",
+    "annotations": {"readOnlyHint": true, "openWorldHint": false},
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tables", "sql"],
+      "properties": {
+        "tables": {"type": "object", "minProperties": 1, "maxProperties": 32, "additionalProperties": {"type": "string"}, "description": "The handleId of each table, under the name that the SQL has for it"},
+        "sql": {"type": "string", "description": "One SQL statement in the dialect of DuckDB"},
+        "maxRows": {"type": "integer", "minimum": 1, "default": 1000000, "description": "Keep at most this many rows. The answer says when the result was cut."},
+        "previewRows": {"type": "integer", "minimum": 0, "maximum": 50, "default": 5, "description": "How many rows to show in the answer"}
+      }
+    }
+  },
+  {
     "name": "ingest_arrow_handle",
     "title": "Write a handle into a database table",
     "description": "Writes the table behind a handleId into a database table through Arrow ADBC, without the rows passing through this conversation: a query result or a file scan goes straight into PostgreSQL, DuckDB, SQL Server, MySQL, Databricks or SQLite. 'uri' names the destination as in query_database. By default the whole write is one transaction, so a failure leaves nothing behind. The answer says how many rows were written.",
@@ -3591,7 +3611,8 @@ constexpr std::string_view kTools = R"json([
 constexpr std::string_view kInstructions =
     "Tables stay on this server. query_database and scan_object_storage answer with a schema, a few rows and a handleId; "
     "the rows behind a handle expire after a few minutes. Ask for the columns and rows you need in the SQL itself, "
-    "and pass handleId values between tools instead of copying rows: ingest_arrow_handle writes a handle into a "
+    "and pass handleId values between tools instead of copying rows: query_handles runs SQL over the tables behind one or "
+    "more handles, which joins data from different places, ingest_arrow_handle writes a handle into a "
     "database table, and export_handle_jsonld returns its first rows as JSON-LD.";
 
 /// The names of the arguments each tool takes, by the tool's name.
@@ -3657,12 +3678,26 @@ class Server {
     return simdjson::minify(id);
   }
 
-  /// The handle that a tool call names, if this server has it. Taken when the call arrives and kept for as long as it
+  /// The handles that a tool call names, of those that this server has. Taken when the call arrives and kept for as long as it
   /// lasts: it may wait for its turn until the lease has ended, and a release that was sent after it is answered before.
-  std::shared_ptr<const Handle> Named(const Message& message) const {
-    std::string_view id;
-    if (!message.ok || message.doc.at_key("params").at_key("arguments").at_key("handleId").get_string().get(id) != simdjson::SUCCESS) return nullptr;
-    return store_->Find(id);
+  std::vector<std::shared_ptr<const Handle>> Named(const Message& message) const {
+    std::vector<std::shared_ptr<const Handle>> named;
+    if (!message.ok) return named;
+    const auto add = [&](simdjson::simdjson_result<dom::element> given) {
+      std::string_view id;
+      if (given.get_string().get(id) != simdjson::SUCCESS) return;
+      if (auto handle = store_->Find(id)) named.push_back(std::move(handle));
+    };
+    const auto arguments = message.doc.at_key("params").at_key("arguments");
+    add(arguments.at_key("handleId"));
+    dom::object tables;
+    if (arguments.at_key("tables").get_object().get(tables) == simdjson::SUCCESS) {
+      for (const auto table : tables) {
+        if (named.size() > kMostTables) break;
+        add(dom::element(table.value));
+      }
+    }
+    return named;
   }
 
   /// Whether this is a batch that the client may send, and the messages in it. Dispatch answers those one by one, and
@@ -3678,7 +3713,7 @@ class Server {
   /// The handle with this id, which no one drops to make room for as long as it is used.
   std::shared_ptr<const Handle> Use(const std::string& id) const { return store_->Find(id); }
 
-  std::string Dispatch(const Message& message, std::stop_token stop = {}, std::shared_ptr<const Handle> named = nullptr, std::string* made = nullptr, AnswerRoom* room = nullptr) {
+  std::string Dispatch(const Message& message, std::stop_token stop = {}, std::vector<std::shared_ptr<const Handle>> named = {}, std::string* made = nullptr, AnswerRoom* room = nullptr) {
     if (!message.ok) return Error("null", kParseError, "Parse error");
     if (message.doc.is_array() && !batches_) return Error("null", kInvalidRequest, "JSON-RPC batches are not part of MCP: send one message per line");
     if (!message.doc.is_object()) return Error("null", kInvalidRequest, "Expected a JSON-RPC object");
@@ -3963,6 +3998,7 @@ class Server {
       if (const auto wrong = UnknownArgument(tool->first, tool->second, given)) return ToolError(call, *wrong);
       if (name == "query_database") return QueryDatabase(call, args);
       if (name == "scan_object_storage") return ScanObjectStorage(call, args);
+      if (name == "query_handles") return QueryHandles(call, args);
       if (name == "ingest_arrow_handle") return IngestHandle(call, args);
       return ExportJsonLd(call, args);
     } catch (const std::exception& error) {
@@ -4054,13 +4090,16 @@ class Server {
 
   /// What went wrong, with more about it when a database in this process says that it is out of memory. The limit is this
   /// server's, and what helps is to ask for less. DuckDB goes on for lines about settings that are refused here.
-  [[nodiscard]] static std::string WithEngineHint(std::string_view uri, const mcp::adbc::Target& target, std::string said) {
-    if (const size_t full = said.find("Out of Memory Error"); (target.share != nullptr || !target.profile.empty()) && full != std::string::npos) {
+  [[nodiscard]] static std::string WithEngineHint(std::string_view uri, const mcp::adbc::Target& target, std::string said,
+                                                  std::string_view most = "as much as one result may have (--max-result-bytes)") {
+    size_t full = said.find("Out of Memory Error");
+    for (const char* words : {"could not allocate block of size", "failed to allocate data of size", "failed to pin block of size"}) full = std::min(full, said.find(words));  // while it writes rows into a table
+    if ((target.share != nullptr || !target.profile.empty()) && full != std::string::npos) {
       if (target.own_limits != nullptr && *target.own_limits) return said;  // it is not this server's limit
       const int64_t bytes = target.granted != nullptr ? target.granted->load() : target.engine_bytes;  // 0 if another call has opened the database
       return said.substr(0, said.find('\n', full)) +
-             std::format(". This server gave DuckDB {} for this call: as much as one result may have (--max-result-bytes), less while other calls need memory, and 64 MB at least. "
-                         "It has no directory for temporary files. A statement that sorts, groups or joins fewer rows at a time needs less.", bytes > 0 ? HumanBytes(bytes) : "a share of its memory");
+             std::format(". This server gave DuckDB {} for this call: {}, less while other calls need memory, and 64 MB at least. "
+                         "It has no directory for temporary files. A statement that sorts, groups or joins fewer rows at a time needs less.", bytes > 0 ? HumanBytes(bytes) : "a share of its memory", most);
     }
     if (SchemeOf(uri) == "sqlite" && said.find("out of memory") != std::string::npos) {
       return said + std::format(". This server gives SQLite {} for all that it does at one time. A database in memory counts as a whole: put less into it, or use a file",
@@ -4097,9 +4136,9 @@ class Server {
 
   /// Sets memory aside for the database that `uri` names, if that runs in this process and takes much. Handles may go for
   /// that, so it comes after all that can be wrong with a call, and after the handle that the call is about has been found.
-  Status SetAside(std::string_view uri, mcp::adbc::Target& target) {
+  Status SetAside(std::string_view uri, mcp::adbc::Target& target, std::optional<int64_t> most = std::nullopt) {
     if (SchemeOf(uri) != "duckdb") return Status::OK();
-    ARROW_ASSIGN_OR_RAISE(auto share, engines_.Take(target.file, config_.max_result_bytes));
+    ARROW_ASSIGN_OR_RAISE(auto share, engines_.Take(target.file, most.value_or(config_.max_result_bytes)));
     target.engine_bytes = share->bytes;
     target.share = std::move(share);
     target.options.emplace_back("memory_limit", mcp::adbc::DuckDbMemory(target.engine_bytes));
@@ -4215,6 +4254,117 @@ class Server {
     return Answer(call, uri, std::move(*fetched), preview_rows, max_rows, remark);
   }
 
+  /// The fields with names that DuckDB can tell apart: to it "ID" and "id" are one name, and a table has each name once. Nothing if they are as they should be.
+  static std::shared_ptr<arrow::Schema> WithDistinctNames(const arrow::Schema& schema) {
+    std::set<std::string> all, taken;
+    for (const auto& field : schema.fields()) all.insert(Lower(field->name()));
+    if (std::ssize(all) == schema.num_fields()) return nullptr;
+    arrow::FieldVector fields;
+    for (const auto& field : schema.fields()) {
+      std::string name = field->name();
+      for (int n = 2; !taken.insert(Lower(name)).second;) {
+        do name = std::format("{}_{}", field->name(), n++);
+        while (all.contains(Lower(name)));
+      }
+      fields.push_back(field->WithName(name));
+    }
+    return arrow::schema(std::move(fields), schema.metadata());
+  }
+
+  /// Runs SQL over tables that are behind handles, whatever sources they came from: this is how those are joined.
+  ///
+  /// The tables are written into a DuckDB in memory that is only there for this call. It can reach no file, no network and
+  /// nothing of another call, also when this server may open every source, so this needs no entry of --allow.
+  std::string QueryHandles(const Call& call, dom::element args) {
+    std::string_view sql;
+    dom::object given;
+    if (StringArg(args, "sql", &sql) != Arg::kGiven || args.at_key("tables").get_object().get(given) != simdjson::SUCCESS || given.size() == 0) {
+      return ToolError(call, "'sql' and 'tables' are required: a statement, and an object with the handleId of each table under the name that the statement has for it");
+    }
+    if (given.size() > kMostTables) return ToolError(call, std::format("'tables' may have at most {} tables", kMostTables));
+    int64_t max_rows = 1'000'000, preview_rows = 5;
+    if (const auto wrong = ReadSizes(args, &max_rows, &preview_rows)) return ToolError(call, *wrong);
+    if (const Status allowed = CheckMemory(mcp::adbc::Dialect::kDuckDb, sql); !allowed.ok()) return ToolError(call, allowed.message());
+
+    struct Table {
+      std::string name;
+      Source source;
+      std::string same = {};  // the table that has these rows already, if the handle is there under another name
+    };
+    std::vector<Table> tables;
+    std::vector<std::string> ids;
+    std::set<std::string> names;
+    std::string remark;
+    int64_t bytes = 0;
+    for (const auto table : given) {
+      const std::string name(table.key);
+      std::string_view id;
+      if (name.empty() || table.value.get_string().get(id) != simdjson::SUCCESS) return ToolError(call, "'tables' must have a handleId, as a string, under every name");
+      if (!names.insert(Lower(name)).second) return ToolError(call, std::format("'tables' has the name '{}' twice. Capitals make no difference in SQL", name));
+      auto source = OpenSource(call, id);
+      if (!source.ok()) return ToolError(call, std::format("Table '{}': {}", name, source.status().message()));
+      const auto known = std::find(ids.begin(), ids.end(), "urn:mcp:arrow:" + std::string(id));
+      if (known != ids.end() && source->local != nullptr) {
+        tables.push_back({name, {}, tables[static_cast<size_t>(known - ids.begin())].name});
+        ids.push_back(*known);
+        continue;
+      }
+      if (source->local != nullptr) {
+        bytes += source->local->bytes;
+        // What is counted or added up in a table that was cut is wrong, and nothing in the result would show it.
+        if (source->local->truncated) remark += std::format(" '{}' does not have all rows of its source: it was cut when it was made.", name);
+      }
+      ids.emplace_back("urn:mcp:arrow:" + std::string(id));
+      tables.push_back({name, std::move(*source)});
+    }
+
+    auto target = mcp::adbc::ResolveTarget("duckdb://");
+    if (!target.ok()) return ToolError(call, target.status().message());
+    target->options.emplace_back("enable_external_access", "false");
+    target->options.emplace_back("temp_directory", "");
+    // The tables are in there beside the handles, and a join makes tables of its own of them. Engines says how much of that it gets.
+    if (const Status room = SetAside("duckdb://", *target, std::max(config_.max_result_bytes, 4 * bytes)); !room.ok()) return ToolError(call, room.message());
+    auto fetched = [&]() -> Result<Fetched> {
+      ARROW_ASSIGN_OR_RAISE(target->opened, mcp::adbc::Database::Open(*target, call.stop));
+      for (auto& [name, source, same] : tables) {
+        if (!same.empty()) {
+          const auto quoted = [](const std::string& text) { return mcp::adbc::QuotedName(text, mcp::adbc::Dialect::kDuckDb); };
+          ARROW_ASSIGN_OR_RAISE(const auto connection, mcp::adbc::Connection::Open(target->opened));
+          ARROW_RETURN_NOT_OK(mcp::adbc::Execute(*connection, std::format("create view {} as select * from {}", quoted(name), quoted(same)), call.stop));
+          continue;
+        }
+        mcp::adbc::IngestOptions options;
+        options.table = name;
+        options.stop = call.stop;
+        if (const auto distinct = WithDistinctNames(*source.reader->schema())) {
+          // The names of a stream cannot be changed, and those of a table can.
+          if (source.local == nullptr) return Status::Invalid("Table '", name, "' has two columns of one name. Give them different names where it is made");
+          BatchVector batches;
+          for (const auto& batch : source.local->batches) batches.push_back(arrow::RecordBatch::Make(distinct, batch->num_rows(), batch->columns()));
+          ARROW_ASSIGN_OR_RAISE(source.reader, arrow::RecordBatchReader::Make(std::move(batches), distinct));
+          std::string now;
+          for (const auto& column : distinct->fields()) now += (now.empty() ? "" : ", ") + column->name();
+          remark += std::format(" '{}' has columns of one name, and they are called {} here.", name, now);
+        }
+        const auto written = mcp::adbc::IngestStream(*target, source.reader, options, /*validate=*/source.local == nullptr, BudgetPool::Instance());
+        if (!written.ok()) return written.status().WithMessage("Table '", name, "': ", written.status().message());
+      }
+      return ExecuteSql(*target, std::string(sql), {max_rows, config_.max_result_bytes}, call.stop);
+    }();
+    if (!fetched.ok()) return ToolError(call, WithEngineHint("duckdb://", *target, fetched.status().message(),
+                                                                "four times what the tables take, and at most half of --max-held-bytes and --max-result-bytes together. Tables with fewer rows or columns need less"));
+    target->opened.reset();
+    target->share.reset();  // the database is closed, and the rows may need the memory
+    tables.clear();
+    fetched->changed = false;  // whatever it has changed is gone
+    fetched->rows_affected = fetched->schema->num_fields() > 0 ? -1 : fetched->rows_affected;
+    std::vector<std::string> sources;
+    for (const auto& id : ids) {
+      if (std::find(sources.begin(), sources.end(), id) == sources.end()) sources.push_back(id);
+    }
+    return Answer(call, {}, std::move(*fetched), preview_rows, max_rows, fetched->remark + remark, sources);
+  }
+
   /// Whether a table has the columns that a description of it needs, and with types that this can read.
   static Status HasColumnsFor(const arrow::Schema& schema, bool quads, const std::optional<Rfc6570Template>& subject) {
     if (quads) {
@@ -4323,7 +4473,8 @@ class Server {
   /// (params._meta["io.github.josaum/arrow-inputs"][handleId]). The rows then never pass through the host.
   Result<Source> OpenSource(const Call& call, std::string_view id) const {
     if (!LooksLikeHandle(id)) return Status::Invalid("That is not an Arrow handle: ", id);
-    if (auto handle = call.named != nullptr && call.named->id == id ? call.named : store_->Find(id)) {
+    const auto named = std::find_if(call.named.begin(), call.named.end(), [id](const auto& handle) { return handle->id == id; });
+    if (auto handle = named != call.named.end() ? *named : store_->Find(id)) {
       ARROW_ASSIGN_OR_RAISE(auto reader, arrow::RecordBatchReader::Make(handle->batches, handle->schema));
       return Source{std::move(reader), std::move(handle)};
     }
@@ -4759,7 +4910,9 @@ class Server {
   /// The result has three readers. `content` is for the model: a summary with the first rows.
   /// `structuredContent` is the same description as data. `_meta` carries the envelope that tells the
   /// client program where the bytes are; it is only written for clients that said they can fetch.
-  std::string Answer(const Call& call, std::string_view source, Fetched fetched, int64_t preview_rows, int64_t max_rows, std::string_view remark = {}) {
+  /// `derived` are the IRIs of the tables that this one was made of, when it did not come from `source`.
+  std::string Answer(const Call& call, std::string_view source, Fetched fetched, int64_t preview_rows, int64_t max_rows, std::string_view remark = {},
+                     const std::vector<std::string>& derived = {}) {
     if (call.stop.stop_requested()) return {};  // nobody will learn of the handle, which would hold memory until its lease ends
     if (const Status admitted = Admit(fetched); !admitted.ok()) return ToolError(call, admitted.message());
     auto handle = std::make_shared<Handle>();
@@ -4909,11 +5062,19 @@ class Server {
       w.WriteRaw(",\"rowsAffected\":");
       w.WriteInt64(fetched.rows_affected);
     }
-    const std::string from = SourceIri(source);
     w.WriteRaw(",\"prov:wasDerivedFrom\":");
-    w.WriteJsonString(from);
-    w.WriteRaw(",\"prov:hadPrimarySource\":");
-    w.WriteJsonString(from);
+    if (derived.empty()) {
+      const std::string from = SourceIri(source);
+      w.WriteJsonString(from);
+      w.WriteRaw(",\"prov:hadPrimarySource\":");
+      w.WriteJsonString(from);
+    } else {
+      for (size_t i = 0; i < derived.size(); ++i) {
+        w.WriteByte(i == 0 ? '[' : ',');
+        w.WriteJsonString(derived[i]);
+      }
+      w.WriteByte(']');
+    }
     w.WriteRaw(",\"prov:generatedAtTime\":");
     w.WriteJsonString(Iso(lease.issued));
     w.WriteRaw(",\"dcterms:valid\":");

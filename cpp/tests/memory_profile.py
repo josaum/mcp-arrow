@@ -182,7 +182,7 @@ class Probe:
         """A result, or a refusal for want of memory, which is an answer as well. Anything else is a fault of this script."""
         if result.get("isError"):
             said = result["content"][0]["text"]
-            assert "more memory than the server allows" in said or "Out of Memory Error" in said, said
+            assert "more memory than the server allows" in said or "This server gave DuckDB" in said or "Out of Memory Error" in said, said
             self.refused += 1
             return result
         self.handles.append(result["structuredContent"]["handleId"])
@@ -364,6 +364,15 @@ def full(then):
     return run
 
 
+def questions(probe, data):
+    """Ten questions at once about tables that are behind handles. DuckDB has its own copy of each for that."""
+    tool, whole = data.scan(data.parquet)
+    made = [probe.call(tool, {**whole, "maxRows": 300_000, "columns": ["id", "x", "k"]}) for _ in range(2)]  # 7 MB each
+    one, other = (answer["structuredContent"]["handleId"] for answer in made)
+    sql = "select a.k, count(*) as n, sum(b.x) as x from a join b using (id) group by a.k"
+    probe.together([("query_handles", {"tables": {"a": one, "b": other}, "sql": sql, "previewRows": 0})] * 10)
+
+
 def while_fetched(call_of):
     """Four results are on their way to clients that have stopped reading while five more are made."""
 
@@ -431,6 +440,7 @@ SCENARIOS = [
     ("10 at once csv", ten(csv), ONE, False),
     ("full, 10 at once csv", full(ten(csv)), ONE, False),
     ("full, 10 long answers", full(ten(wordy, ROWS)), ONE, False),
+    ("10 at once query handles", questions, ONE, False),
     ("10 at once sqlite", ten(sqlite), BOTH, False),
     ("10 at once duckdb", ten(duckdb), BOTH, False),
     ("shm parquet x5", five(parquet, map_shared, SHM), FILES, False),
