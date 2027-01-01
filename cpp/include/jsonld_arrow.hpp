@@ -1721,8 +1721,11 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
           } else if (arrow::is_nested(one.array->type()->id())) {
             break;  // and so are the other items
           } else {  // a date or a UUID is written as a text, and a number is not
+            // Within what the document has left, as the writer below: bytes of any length are written as a text too.
+            JsonValueOptions room;
+            room.max_bytes = cells.max_bytes > w.size() ? cells.max_bytes - w.size() : 0;
             FastJsonWriter value(32);
-            ARROW_RETURN_NOT_OK(WriteJsonValue(*one.array, one.row, value));
+            ARROW_RETURN_NOT_OK(WriteJsonValue(*one.array, one.row, value, room));
             scratch = value.Finish();
             if (scratch.size() < 2 || scratch.front() != '"') continue;
             text = std::string_view(scratch).substr(1, scratch.size() - 2);

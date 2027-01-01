@@ -640,6 +640,9 @@ def test_a_column_that_its_context_reads_as_iris(server, tmp_path):
     # A date is written as a text, so it is read as an IRI, which it is not.
     dated = pa.table({"homepage": [dt.date(2024, 5, 1)]}).replace_schema_metadata({"jsonld:context": context})
     assert "has '2024-05-01' in column 'homepage'" in server.refused("export_handle_jsonld", {"handleId": hold(server, tmp_path / "dated.arrow", dated)})
+    # Bytes are written as a text as well. Those that a document has no room for are not written out to be looked at.
+    heavy = pa.table({"homepage": pa.array([b"\x00" * (8 << 20)], pa.large_binary())}).replace_schema_metadata({"jsonld:context": context})
+    assert "The first row alone does not fit" in server.refused("export_handle_jsonld", {"handleId": hold(server, tmp_path / "heavy.arrow", heavy)})
     # A list may say that it has more items than a document has bytes for. It is refused as any such list, and not gone through.
     endless = pa.table({"friends": pa.LargeListArray.from_arrays(pa.array([0, 2**31 - 1], pa.int64()), pa.nulls(2**31 - 1))}).replace_schema_metadata({"jsonld:context": context})
     assert "The first row alone does not fit" in server.refused("export_handle_jsonld", {"handleId": hold(server, tmp_path / "endless.arrow", endless)}, timeout=30)
