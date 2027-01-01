@@ -352,8 +352,8 @@ inline std::string_view LastStatement(std::string_view sql) {
 }
 
 /// A SQL text without the ";" at its end and what follows that, for a database that puts it into brackets.
-inline std::string_view WithoutEnd(std::string_view sql) {
-  SqlWords words(sql, {.nested = true});  // PostgreSQL and DuckDB
+inline std::string_view WithoutEnd(std::string_view sql, Quoting quoting = kDuckDbQuoting) {
+  SqlWords words(sql, quoting);
   size_t end = std::string_view::npos;
   for (std::string word = words.Next(); !word.empty(); word = words.Next()) {
     end = word != ";" ? std::string_view::npos : std::min(end, words.at() - 1);

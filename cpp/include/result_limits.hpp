@@ -100,11 +100,12 @@ namespace detail {
 /// A buffer that keeps something else alive, for as long as it or a slice of it is there.
 class KeepingBuffer final : public arrow::Buffer {
  public:
-  KeepingBuffer(std::shared_ptr<arrow::Buffer> of, std::shared_ptr<const void> kept) : Buffer(of->data(), of->size()), of_(std::move(of)), kept_(std::move(kept)) {}
+  KeepingBuffer(std::shared_ptr<arrow::Buffer> of, std::shared_ptr<const void> kept)
+      : Buffer(of->data(), of->size()), kept_(std::move(kept)), of_(std::move(of)) {}
 
  private:
-  const std::shared_ptr<arrow::Buffer> of_;
   const std::shared_ptr<const void> kept_;
+  const std::shared_ptr<arrow::Buffer> of_;
 };
 
 /// What has been made of each dictionary, by the dictionary it was made of.

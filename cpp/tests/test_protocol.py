@@ -112,6 +112,18 @@ def test_the_answers_of_a_batch_count_as_memory(start):
     assert server.read() == [{"jsonrpc": "2.0", "id": "after", "result": {}}]
 
 
+def test_batch_answer_refusal_keeps_invalid_id_null(start):
+    server = start("--max-held-bytes", 150_075, "--max-result-bytes", 150_075)
+    handshake(server, "2025-03-26")
+    large_ids = ["x" * 100_000 for _ in range(3)]
+    requests = [{"jsonrpc": "2.0", "id": request_id, "method": "ping"} for request_id in large_ids]
+    requests.append({"jsonrpc": "2.0", "id": {"not": "a valid request id"}, "method": "ping"})
+    server.send(requests)
+    answers = server.read()
+    assert [answer["id"] for answer in answers[:3]] == large_ids
+    assert answers[-1]["id"] is None and answers[-1]["error"]["code"] == -32000
+
+
 def test_batch_refuses_too_many_messages_before_dispatch(server):
     handshake(server, "2025-03-26")
     ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}

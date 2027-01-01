@@ -1,5 +1,9 @@
 """The measuring hook that cpp/tests/memory_profile.py reads (MemoryTrace in the server): what the server says about its own memory when it is asked to."""
 
+import ctypes
+import io
+import mmap
+import os
 import sys
 import threading
 import time
@@ -84,6 +88,21 @@ def test_all_that_handles_keep_counts(start, tmp_path, need):
     assert all(int(field.split("=")[1]) <= 40_000_000 for line in trace.read_text().split("\n")[:-1] for field in line.split() if field.startswith("pool="))
     server.result(RELEASE, {"handleIds": [each["handleId"] for each in made], "reason": "consumed"})
     until(lambda: last(trace)["handles"] == 0 and last(trace)["pool"] == 0)
+
+
+@pytest.mark.parametrize("values", [[1], []], ids=["one row", "no rows"])
+def test_small_shared_memory_counts_a_whole_page(start, tmp_path, values):
+    trace = tmp_path / "memory.trace"
+    server = start("--inline-threshold", 0, env={"ARROW_MCP_MEMORY_TRACE": str(trace)})
+    pa.parquet.write_table(pa.table({"n": pa.array(values, type=pa.int64())}), tmp_path / "one.parquet")
+    offer = {"io.github.josaum/arrow": {"version": "1.0.0", "transports": ["shm-memfd"]}}
+    shared = server.ok("scan_object_storage", {"uri": str(tmp_path / "one.parquet")}, meta=offer)["structuredContent"]
+    page = os.sysconf("SC_PAGE_SIZE")
+    assert 0 < shared["byteSize"] < page
+    until(lambda: last(trace).get("handles") == 1)
+    assert last(trace)["shared"] == shared["byteSize"] and last(trace)["pool"] >= page
+    assert server.result(RELEASE, {"handleIds": [shared["handleId"]], "reason": "consumed"})["released"] == 1
+    until(lambda: last(trace)["pool"] == 0)
 
 
 @pytest.mark.parametrize("form", ["csv", "parquet", "arrow"])
@@ -444,6 +463,12 @@ def test_memory_profile_counts_each_memfd_once(monkeypatch):
         "5": ("/memfd:unrelated (deleted)", 1, 9, 40),
         "6": ("/memfd:mcp-arrow (deleted)", 1, 10, 50),
     }
+    mappings = """100-110 r--s 00000000 00:01 8 /memfd:mcp-arrow (deleted)
+200-210 r--s 00000010 00:01 11 /memfd:mcp-arrow (deleted)
+300-308 r--s 00000020 00:01 11 /memfd:mcp-arrow (deleted)
+400-410 r--s 00000000 00:01 12 /memfd:unrelated (deleted)
+500-510 r--s 00000000 00:02 11 /memfd:mcp-arrow (deleted)
+"""
 
     def stat(path):
         if path.endswith("/6"):
@@ -451,9 +476,63 @@ def test_memory_profile_counts_each_memfd_once(monkeypatch):
         _, device, inode, size = descriptors[Path(path).name]
         return SimpleNamespace(st_dev=device, st_ino=inode, st_size=size)
 
-    monkeypatch.setattr(memory_profile, "os", SimpleNamespace(listdir=lambda path: list(descriptors),
-                                                           readlink=lambda path: descriptors[Path(path).name][0], stat=stat))
-    assert memory_profile.shared_memory(123) == 60
+    def readlink(path):
+        if path.endswith("/7"):
+            raise FileNotFoundError("descriptor closed meanwhile")
+        return descriptors[Path(path).name][0]
+
+    monkeypatch.setattr(memory_profile, "os", SimpleNamespace(listdir=lambda path: [*descriptors, "7"],
+                                                           readlink=readlink, stat=stat, makedev=os.makedev))
+    monkeypatch.setattr(memory_profile, "open", lambda path: io.StringIO(mappings), raising=False)
+    assert memory_profile.shared_memory(123) == 116
+
+
+@pytest.mark.parametrize("stage", ["listdir", "readlink", "stat", "maps"])
+def test_memory_profile_does_not_hide_memfd_inventory_errors(monkeypatch, stage):
+    failure = PermissionError("cannot inspect descriptor")
+
+    def fail(*args):
+        raise failure
+
+    fake_os = SimpleNamespace(
+        listdir=lambda path: ["1"] if path.endswith("/fd") else [],
+        readlink=lambda path: "/memfd:mcp-arrow (deleted)",
+        stat=lambda path: SimpleNamespace(st_dev=1, st_ino=1, st_size=10),
+    )
+    if stage == "maps":
+        monkeypatch.setattr(memory_profile, "open", fail, raising=False)
+    else:
+        setattr(fake_os, stage, fail)
+    monkeypatch.setattr(memory_profile, "os", fake_os)
+    with pytest.raises(PermissionError, match="cannot inspect descriptor"):
+        memory_profile.shared_memory(123)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux memfd and procfs")
+def test_memory_profile_counts_memfd_after_last_descriptor_closes():
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+    libc.mmap.restype = ctypes.c_void_p
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    libc.munmap.restype = ctypes.c_int
+    size = mmap.PAGESIZE
+    baseline = memory_profile.shared_memory(os.getpid())
+    fd = os.memfd_create("mcp-arrow", os.MFD_ALLOW_SEALING)
+    address = None
+    try:
+        os.ftruncate(fd, size * 2)
+        address = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, fd, size)
+        assert address != ctypes.c_void_p(-1).value, ctypes.get_errno()
+        assert memory_profile.shared_memory(os.getpid()) == baseline + size * 2
+        os.close(fd)
+        fd = None
+        assert memory_profile.shared_memory(os.getpid()) == baseline + size * 2
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if address is not None and address != ctypes.c_void_p(-1).value:
+            assert libc.munmap(address, size) == 0
+    assert memory_profile.shared_memory(os.getpid()) == baseline
 
 
 @pytest.fixture

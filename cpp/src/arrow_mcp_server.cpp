@@ -747,12 +747,14 @@ class Engines {
 struct Handle {
   std::string id;
   std::shared_ptr<arrow::Schema> schema;
+  std::shared_ptr<mcp::results::Account> account;  // counts what did not come from BudgetPool
   BatchVector batches;
   int64_t rows = 0;
   bool truncated = false;  // the source had more rows than these
   int64_t bytes = 0;  // what this handle keeps in memory
-  std::shared_ptr<mcp::results::Account> account;  // counts what of that did not come from BudgetPool
+  int64_t reclaimable_bytes = 0;  // budget charged for retained root buffers
   // Sealed shared memory, when the calling client could map it. `batches` then point into it.
+  std::shared_ptr<arrow::Buffer> shared_region;
   int memfd = -1;
   std::string token;  // 16 random bytes; whoever sends them to the claim socket gets the descriptor
   std::string digest_hex;
@@ -793,6 +795,11 @@ Result<int64_t> WriteIpcFile(const std::shared_ptr<arrow::Schema>& schema, const
 Status ShareSealed(Handle& handle) {
   arrow::io::MockOutputStream counter;
   ARROW_ASSIGN_OR_RAISE(const int64_t size, WriteIpcFile(handle.schema, handle.batches, &counter));
+  const int64_t page = ::sysconf(_SC_PAGESIZE);
+  if (page <= 0 || size > std::numeric_limits<int64_t>::max() - (page - 1)) {
+    return Status::CapacityError("Could not round the shared memory size to pages");
+  }
+  const int64_t resident = ((size + page - 1) / page) * page;
   // Counted before it is there, as several of these may be written at one time, and until it is unmapped: a batch on its
   // way to a client keeps all of it, also when the handle is gone.
   struct Counted {
@@ -801,8 +808,8 @@ Status ShareSealed(Handle& handle) {
     explicit Counted(int64_t size) : bytes(size) { Trimmer::Instance().Shared(bytes); }
     ~Counted() { Trimmer::Instance().Shared(-bytes); }
   };
-  const auto counted = std::make_shared<Counted>(size);
-  ARROW_RETURN_NOT_OK(counted->account->Grow(size));  // next to the table, which goes when this has been written
+  const auto counted = std::make_shared<Counted>(resident);
+  ARROW_RETURN_NOT_OK(counted->account->Grow(resident));  // next to the table, which goes when this has been written
 
   int fd = ::memfd_create("mcp-arrow", MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL);
   if (fd < 0 && errno == EINVAL) fd = ::memfd_create("mcp-arrow", MFD_CLOEXEC | MFD_ALLOW_SEALING);  // kernels before 6.3
@@ -853,7 +860,9 @@ Status ShareSealed(Handle& handle) {
   handle.digest_hex = std::move(digest);
   handle.schema = reader->schema();
   handle.batches = std::move(shared);
+  handle.shared_region = std::move(region);
   handle.bytes = size;
+  handle.reclaimable_bytes = resident;
   handle.account = nullptr;  // what the table took elsewhere. The shared memory counts for itself
   handle.memfd = std::exchange(closer.fd, -1);
   return Status::OK();
@@ -980,7 +989,7 @@ class HandleStore {
     std::unique_lock lock(mutex_);
     const auto idle = [](const Entry& entry) { return entry.handle.use_count() == 1; };
     int64_t found = 0;
-    for (const auto& [id, entry] : entries_) found += idle(entry) ? entry.handle->bytes : 0;
+    for (const auto& [id, entry] : entries_) found += idle(entry) ? entry.handle->reclaimable_bytes : 0;
 
     // A handle can be on its way to several clients. It gives memory back when all of them are quiet.
     struct Quiet {
@@ -1001,19 +1010,19 @@ class HandleStore {
         const auto all = 1 + each.to.size() + (entries_.contains(each.handle->id) ? 1 : 0);
         return static_cast<size_t>(each.handle.use_count()) > all;
       });
-      for (const auto& each : quiet) found += each.handle->bytes;
+      for (const auto& each : quiet) found += each.handle->reclaimable_bytes;
     }
     if (found < size) return false;
     for (auto it = entries_.begin(); it != entries_.end() && size > 0;) {
       const auto next = std::next(it);
       if (idle(it->second)) {
-        size -= it->second.handle->bytes;
+        size -= it->second.handle->reclaimable_bytes;
         dropped.push_back(Drop(it));
       }
       it = next;
     }
     for (auto each = quiet.begin(); each != quiet.end() && size > 0; ++each) {
-      size -= each->handle->bytes;
+      size -= each->handle->reclaimable_bytes;
       if (const auto it = entries_.find(each->handle->id); it != entries_.end()) dropped.push_back(Drop(it));
       for (const auto& rows : each->to) dropped.push_back(rows->TakeAway());
     }
@@ -1913,7 +1922,7 @@ Status CheckHuge(mcp::adbc::Connection& connection, const std::string& sql, bool
 std::string AskAbout(mcp::adbc::Connection& connection, const std::string& sql, int columns, const std::string& what) {
   std::string names;
   for (int c = 0; c < columns; ++c) names += std::format("{}c{}", c == 0 ? "" : ", ", c);
-  return connection.TextOf(std::format("with r({}) as ({}\n) {}", names, mcp::adbc::WithoutEnd(sql), what));
+  return connection.TextOf(std::format("with r({}) as ({}\n) {}", names, mcp::adbc::WithoutEnd(sql, {.brackets = true}), what));
 }
 
 /// SQLite's driver takes the type of a column from the rows of the first batch. When a text follows real numbers there, it
@@ -3400,7 +3409,11 @@ class Server {
   /// The id of a request as JSON text, or an empty text.
   static std::string IdOf(const Message& message) {
     dom::element id;
-    return message.ok && message.doc.is_object() && message.doc.at_key("id").get(id) == simdjson::SUCCESS ? simdjson::minify(id) : std::string();
+    if (!message.ok || !message.doc.is_object() || message.doc.at_key("id").get(id) != simdjson::SUCCESS ||
+        (!id.is_string() && !id.is_int64() && !id.is_uint64())) {
+      return {};
+    }
+    return simdjson::minify(id);
   }
 
   /// The handle that a tool call names, if this server has it. Taken when the call arrives and kept for as long as it
@@ -4494,6 +4507,8 @@ class Server {
     handle->rows = fetched.rows;
     handle->truncated = fetched.truncated;
     handle->bytes = fetched.bytes;
+    mcp::results::BufferLedger retained(true);
+    for (const auto& batch : handle->batches) handle->reclaimable_bytes += retained.Add(*batch);
     handle->account = std::move(fetched.account);
     const std::vector<std::string> names = UniqueFieldNames(handle->schema->fields());
 

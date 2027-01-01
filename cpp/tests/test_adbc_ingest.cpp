@@ -448,6 +448,8 @@ void TestStatements() {
   using mcp::adbc::WithoutEnd;
   CHECK(WithoutEnd("select 1;") == "select 1" && WithoutEnd("select 1 ; ;\n -- done; or\n") == "select 1 " && WithoutEnd("select ';'") == "select ';'");
   CHECK(WithoutEnd("select E'a\\'; '") == "select E'a\\'; '" && WithoutEnd("select 1 -- one") == "select 1 -- one" && WithoutEnd("select 1; select 2") == "select 1; select 2");
+  CHECK(WithoutEnd("select [a;b] from t /* a /* b */; -- done", {.brackets = true}) == "select [a;b] from t /* a /* b */");
+  CHECK(WithoutEnd("select 1 /* a /* b */; */;") == "select 1 /* a /* b */; */");
   CHECK((mcp::adbc::CalledFunctions("select Archive (id), count(*), 'no(' from s.moved(1)") == std::vector<std::string>{"archive", "count", "moved"}));
   CHECK((mcp::adbc::CalledFunctions("(select s.\"Archive\" (id), `it's`(1) from \"t\")") == std::vector<std::string>{"archive", "it's"}) && mcp::adbc::CalledFunctions("\"(").empty());
 }

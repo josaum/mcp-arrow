@@ -14,7 +14,9 @@ What is measured, and from where:
 
   From outside, for any build of the server: /proc/<pid>/status (VmHWM is the kernel's own peak; VmRSS and its parts
   RssAnon, RssFile and RssShmem are sampled every 10 ms), /proc/<pid>/smaps_rollup while the handles are held, and the
-  sizes of the `memfd:mcp-arrow` descriptors in /proc/<pid>/fd. A watcher failure or no outside samples while busy
+  sizes of the `memfd:mcp-arrow` descriptors in /proc/<pid>/fd and mapped extents in /proc/<pid>/maps.
+  Mapped extents include file offsets and are rounded to pages; they cannot reveal an unmapped tail of a closed file.
+  A watcher failure or no outside samples while busy
   fails the run, rather than omitting sealed shared memory from the ceiling check.
 
   From inside, if the server was built with the measuring hook (class MemoryTrace in arrow_mcp_server.cpp, switched on
@@ -106,16 +108,29 @@ def rollup(pid: int) -> dict:
 
 
 def shared_memory(pid: int) -> int:
-    """The size of all pieces of sealed shared memory that the process has open."""
-    folder, pieces = f"/proc/{pid}/fd", {}
+    """The size of all pieces of sealed shared memory open or mapped by the process."""
+    pieces = {}
+    folder = f"/proc/{pid}/fd"
     for descriptor in os.listdir(folder):
+        path = f"{folder}/{descriptor}"
         try:
-            link = os.readlink(f"{folder}/{descriptor}")
+            link = os.readlink(path)
             if link.lstrip("/").startswith("memfd:mcp-arrow"):
-                stat = os.stat(f"{folder}/{descriptor}")
+                stat = os.stat(path)
                 pieces[(stat.st_dev, stat.st_ino)] = stat.st_size
-        except OSError:  # closed meanwhile
+        except FileNotFoundError:  # descriptor closed meanwhile
             pass
+    with open(f"/proc/{pid}/maps") as lines:
+        for line in lines:
+            fields = line.split(maxsplit=5)
+            if len(fields) < 6 or not fields[5].lstrip("/").startswith("memfd:mcp-arrow"):
+                continue
+            addresses, _, offset, device, inode, _ = fields
+            start, end = (int(address, 16) for address in addresses.split("-"))
+            major, minor = (int(part, 16) for part in device.split(":"))
+            key = (os.makedev(major, minor), int(inode))
+            # Multiple mappings can overlap; count the furthest mapped file byte, not their sum.
+            pieces[key] = max(pieces.get(key, 0), int(offset, 16) + end - start)
     return sum(pieces.values())
 
 

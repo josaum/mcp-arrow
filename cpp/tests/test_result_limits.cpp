@@ -631,6 +631,23 @@ void TestKeeping() {
   const auto one = mcp::results::KeptWith(*sent->Slice(0, 1), kept, &dictionaries);
   const auto two = mcp::results::KeptWith(*sent->Slice(1, 1), kept, &dictionaries);
   CHECK(one->column_data(0)->dictionary == two->column_data(0)->dictionary);
+
+  struct Watch {
+    std::weak_ptr<arrow::Buffer> buffer;
+    bool* released;
+    ~Watch() { *released = buffer.expired(); }
+  };
+  bool released = false;
+  std::shared_ptr<arrow::Buffer> storage = MUST(arrow::AllocateBuffer(8));
+  const std::weak_ptr<arrow::Buffer> watched = storage;
+  auto source = OneColumn("a", arrow::MakeArray(arrow::ArrayData::Make(arrow::int64(), 1, {nullptr, storage}, 0)));
+  auto watching = std::make_shared<Watch>(Watch{watched, &released});
+  auto retained = mcp::results::KeptWith(*source, watching);
+  storage.reset();
+  source.reset();
+  watching.reset();
+  retained.reset();
+  CHECK(released);
 }
 
 void TestOrderedParts() {
