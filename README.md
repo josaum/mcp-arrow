@@ -99,7 +99,7 @@ The wire format, the checks a reader makes, the limits, platform support, and fu
 - **SQL via Arrow ADBC** — PostgreSQL, DuckDB, SQLite, MySQL, MSSQL, Databricks, and Flight SQL
 - **Object storage & local files** — Parquet, Arrow IPC, and CSV from `s3://`, `abfss://`, and local disk
 - **Handle ingestion & JSON-LD** — write handles back into database tables (`ingest_arrow_handle`) or export JSON-LD 1.1 (`export_handle_jsonld`)
-- **Explicit sandboxing & hard memory budget** — opens only sources listed with `--allow` (without any, only in-memory databases) and enforces `--max-held-bytes` / `--max-result-bytes`
+- **Explicit sandboxing & one memory budget** — opens only sources listed with `--allow` (without any, only in-memory databases) and keeps handles, scans, shared memory and DuckDB to `--max-held-bytes` / `--max-result-bytes` together. The memory of drivers written in Go, such as Flight SQL, is not counted
 
 See [`cpp/README.md`](cpp/README.md) to build and configure it, and [`cpp/ARCHITECTURE.md`](cpp/ARCHITECTURE.md) for how it is designed and tested.
 
