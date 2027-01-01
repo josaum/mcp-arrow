@@ -62,6 +62,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #if defined(__linux__)
+#include <malloc.h>  // MEASURING HOOK (spec R1): mallinfo2 and malloc_trim for MemoryTrace
 #include <sys/eventfd.h>
 #else
 #define POLLRDHUP 0  // only Linux has it
@@ -846,6 +847,21 @@ class HandleStore {
     while (!entries_.empty()) dropped.push_back(Drop(entries_.begin()));
   }
 
+  /// MEASURING HOOK (spec R1), read by MemoryTrace only. What the handles keep, by where it is: in BudgetPool, in shared
+  /// memory, or in memory that somebody else allocated (a driver, or Arrow's reader of CSV).
+  struct Usage {
+    int64_t pooled = 0, shared = 0, other = 0, handles = 0;
+  };
+  Usage Used() {
+    const std::lock_guard lock(mutex_);
+    Usage usage;
+    for (const auto& [id, entry] : entries_) {
+      (entry.handle->pooled ? usage.pooled : entry.handle->memfd >= 0 ? usage.shared : usage.other) += entry.handle->bytes;
+      ++usage.handles;
+    }
+    return usage;
+  }
+
  private:
   struct Entry {
     std::shared_ptr<Handle> handle;
@@ -901,6 +917,96 @@ class HandleStore {
   bool changed_ = false;
   std::jthread reaper_;  // last: it uses everything above
 };
+
+#if defined(__linux__)
+// ------------------------------------------------------------------------------------------------------------------
+// MEASURING HOOK (spec R1, cpp/tests/memory_profile.py). Not a feature: nothing reads it but that script and its test,
+// and a server that is started without ARROW_MCP_MEMORY_TRACE does none of this.
+//
+// With ARROW_MCP_MEMORY_TRACE=<file>, a thread writes one line to <file> every 10 ms with what only this process knows
+// about its memory, next to what the kernel says at that same moment:
+//   t         CLOCK_MONOTONIC, in ns
+//   rss anon file shmem   VmRSS and its three parts, from /proc/self/status, in bytes
+//   pool      what is allocated from BudgetPool: handles that are `pooled`, and scans that are running
+//   arrow     what is allocated from Arrow's default pool, which BudgetPool is a part of
+//   pooled shared other handles   what the handles of the store keep (HandleStore::Used)
+//   sending   streams of rows on their way to Flight clients
+//   malloc_used malloc_free   glibc's own count of what malloc has handed out, and of what it keeps that was freed
+//   released  how often the following was done
+// When a file <file>.release appears, the thread gives back what the allocators keep, removes that file, and counts:
+// its content is "arrow" (MemoryPool::ReleaseUnused), "arrow-used" (the same, after this thread has allocated from that pool
+// once), "malloc" (malloc_trim) or anything else for "arrow" and "malloc" both.
+class MemoryTrace {
+ public:
+  MemoryTrace(std::string path, std::shared_ptr<HandleStore> store, std::function<int()> sending)
+      : path_(std::move(path)), store_(std::move(store)), sending_(std::move(sending)), out_(::open(path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)) {
+    if (out_ < 0) {
+      std::fprintf(stderr, "arrow_mcp_server: ARROW_MCP_MEMORY_TRACE: %s: %s\n", path_.c_str(), std::strerror(errno));
+      return;
+    }
+    thread_ = std::jthread([this](const std::stop_token& stop) {
+      while (!stop.stop_requested()) {
+        Release();
+        Write();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+    });
+  }
+
+  ~MemoryTrace() {
+    thread_ = {};  // stops and joins
+    if (out_ >= 0) ::close(out_);
+  }
+
+ private:
+  void Release() {
+    const std::string asked = path_ + ".release";
+    std::string what;
+    {
+      std::ifstream file(asked);
+      if (!file) return;
+      file >> what;
+    }
+    auto* const pool = arrow::default_memory_pool();
+    if (what == "arrow-used") {  // this thread has allocated nothing from Arrow's pool so far. Its allocator may need that
+      uint8_t* some = nullptr;
+      if (pool->Allocate(64, &some).ok()) pool->Free(some, 64);
+    }
+    if (what != "malloc") pool->ReleaseUnused();
+    if (what != "arrow" && what != "arrow-used") ::malloc_trim(0);
+    ::unlink(asked.c_str());
+    ++released_;
+  }
+
+  void Write() {
+    int64_t rss = 0, anon = 0, file = 0, shmem = 0;
+    {
+      std::ifstream status("/proc/self/status");
+      for (std::string line; std::getline(status, line);) {
+        int64_t* const value = line.starts_with("VmRSS:") ? &rss : line.starts_with("RssAnon:") ? &anon : line.starts_with("RssFile:") ? &file : line.starts_with("RssShmem:") ? &shmem : nullptr;
+        if (value != nullptr) *value = std::strtoll(line.c_str() + line.find(':') + 1, nullptr, 10) * 1024;
+      }
+    }
+    timespec now{};
+    ::clock_gettime(CLOCK_MONOTONIC, &now);
+    const HandleStore::Usage held = store_->Used();
+    const struct mallinfo2 heap = ::mallinfo2();
+    const std::string line = std::format(
+        "t={} rss={} anon={} file={} shmem={} pool={} arrow={} pooled={} shared={} other={} handles={} sending={} malloc_used={} malloc_free={} released={}\n",
+        int64_t{now.tv_sec} * 1'000'000'000 + now.tv_nsec, rss, anon, file, shmem, BudgetPool::Instance()->bytes_allocated(), arrow::default_memory_pool()->bytes_allocated(),
+        held.pooled, held.shared, held.other, held.handles, sending_(), heap.uordblks + heap.hblkhd, heap.fordblks, released_);
+    (void)!::write(out_, line.data(), line.size());
+  }
+
+  const std::string path_;
+  const std::shared_ptr<HandleStore> store_;
+  const std::function<int()> sending_;
+  const int out_;
+  int released_ = 0;
+  std::jthread thread_;  // last: it uses everything above
+};
+// ------------------------------------------------------------------------------------------------------------------
+#endif
 
 #if defined(__linux__)
 /// The side socket of shm-memfd. A client sends the 16 token bytes and receives one status byte (0 is
@@ -4935,6 +5041,14 @@ int Run(const Config& config) {
   }
 #endif
 
+#if defined(__linux__)
+  // MEASURING HOOK (spec R1): see MemoryTrace. It ends before Flight does, whose count of streams it reads.
+  std::unique_ptr<MemoryTrace> memory_trace;
+  if (const char* trace = std::getenv("ARROW_MCP_MEMORY_TRACE"); trace != nullptr && *trace != '\0') {
+    memory_trace = std::make_unique<MemoryTrace>(trace, store, [service = flight->service.get(), uds = uds_flight.get()] { return service->sending() + (uds != nullptr ? uds->sending() : 0); });
+  }
+#endif
+
   Server server(config, store, signer, tcp_location, uds_location, claim_path);
   Output output(out_fd, g_stop_pipe[0], STDIN_FILENO, std::chrono::seconds(config.drain_seconds));
   RunningCalls calls;
@@ -5041,6 +5155,9 @@ int Run(const Config& config) {
   if (abandoned) leave_now(code);
   // Shutting Flight down takes milliseconds, except after a large table was sent: then gRPC can sleep for ten seconds over
   // it, with nothing left to wait for. So a thread of its own does it, if there is one.
+#if defined(__linux__)
+  memory_trace.reset();  // MEASURING HOOK (spec R1)
+#endif
   std::future<void> gone;
   try {
     gone = std::async(std::launch::async, [&] {
