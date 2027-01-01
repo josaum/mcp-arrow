@@ -418,6 +418,7 @@ void TestStatements() {
   CHECK(mcp::adbc::LastStatement("select 1 -- \r; select 2") == " select 2");
   CHECK(ChangesMemory(Dialect::kSqlite, "/* a /* b */ pragma hard_heap_limit = 1"));
   CHECK(mcp::adbc::LastStatement("select 1; select /* /* */ ; */ 2") == " select /* /* */ ; */ 2");
+  CHECK(!mcp::adbc::MayChangeData("--all of them\nselect 1") && !mcp::adbc::MayChangeData("--all\nwith n as (select 1) select * from n") && mcp::adbc::MayChangeData("--all\ndelete from t"));
   CHECK(mcp::adbc::MayChangeData("/* /* */ select */ delete from t") && mcp::adbc::MayChangeData("/* /* */ delete from t") && !mcp::adbc::MayChangeData("/* /* */ */ select 1"));
   CHECK(mcp::adbc::Mentions("/* /* */ ' */ attach 'x'", "attach") && mcp::adbc::Mentions("/* /* */ attach 'x'", "attach") && !mcp::adbc::Mentions("/* attach */ select 1", "attach"));
   CHECK(ChangesMemory(Dialect::kDuckDb, "SET -- to\n memory_limit = '1GiB'"));

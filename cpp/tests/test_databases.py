@@ -937,6 +937,9 @@ def test_a_question_behind_other_statements_is_not_read_to_its_end(server, need)
     need("duckdb")
     cut = server.ok("query_database", {"uri": "duckdb://", "sql": "set threads = 1; select i, i % 7 as d from range(1000000000000) r(i);", "maxRows": 10}, timeout=60)
     assert cut["structuredContent"]["rowCount"] == 10 and cut["structuredContent"]["truncated"] is True
+    for uri, sql in (("duckdb://", "--a note\nselect i from range(1000000000000) r(i)"), ("sqlite://", "--a note\nwith recursive n(i) as (select 1 union all select i + 1 from n) select i from n")):
+        cut = server.ok("query_database", {"uri": uri, "sql": sql, "maxRows": 10}, timeout=60)
+        assert cut["structuredContent"]["rowCount"] == 10 and cut["structuredContent"]["truncated"] is True
 
 
 @pytest.mark.parametrize("which", ["postgresql", "maria"], ids=["postgresql", "mysql"])

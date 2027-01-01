@@ -233,16 +233,19 @@ inline bool IsSqliteMemory(std::string_view name) {
 /// Whether a statement may change something. Everything that is not plainly a question is taken for a change. A SELECT that
 /// calls a function with side effects is not told from any other: see CalledFunctions.
 inline bool MayChangeData(std::string_view sql) {
-  // Which quotes and comments this database knows is not certain here, so a change that is there for any reading counts.
-  // One too many costs some reading, one too few would lose a change.
-  for (int reading = 0; reading < 8; ++reading) {
+  // Which comments and quotes this database knows is not certain here, so a change that is there for any reading counts. One
+  // too many costs some reading, one too few would lose a change. "--" starts a comment for all but MySQL, which wants a
+  // blank after it: the first word is not looked for its way, or a question below "--a note" would be read to its end.
+  bool with = false;
+  for (const bool nested : {false, true}) {
+    const std::string first = SqlWords(sql, {.nested = nested}).Next();
+    with = with || first == "with";
+    if (!OneOf(first, {"with", "select", "values", "table", "from", "show", "explain", "describe", "desc", "summarize", "pragma"})) return true;
+  }
+  for (int reading = 0; with && reading < 8; ++reading) {
     SqlWords words(sql, {.escapes = (reading & 1) != 0, .brackets = (reading & 2) != 0, .nested = (reading & 4) != 0});
-    std::string before, word = words.Next();
-    if (word != "with") {
-      if (!OneOf(word, {"select", "values", "table", "from", "show", "explain", "describe", "desc", "summarize", "pragma"})) return true;
-      continue;
-    }
-    for (; !word.empty(); before = std::exchange(word, words.Next())) {
+    std::string before;
+    for (std::string word = words.Next(); !word.empty(); before = std::exchange(word, words.Next())) {
       if (OneOf(word, {"insert", "update", "delete", "merge"}) || (before == "replace" && word == "into")) return true;
     }
   }

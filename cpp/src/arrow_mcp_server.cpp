@@ -4757,7 +4757,7 @@ class BatchAnswers {
     std::string refused;
     if (!room) {
       refused = std::format(
-          R"({{"jsonrpc":"2.0","id":{},"error":{{"code":-32000,"message":"The answers of this batch take more memory than the server allows. This call ran, and what it )"
+          R"({{"jsonrpc":"2.0","id":{},"error":{{"code":-32000,"message":"The answers of this batch take more memory than the server allows. This call may have run, and what it )"
           R"(changed stays, but its answer is lost: check before you send it again, and send calls one per message"}}}})",
           id);
       answer = refused;
