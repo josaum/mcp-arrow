@@ -171,15 +171,15 @@ CSV means commas, or tabs in `.tsv` files, and a first line with the names. The 
 --lease-seconds N        Default 180.
 --drain-seconds N        How long running calls and clients fetching rows may go on after the input has ended. Default 30.
 --inline-threshold N     Default 32768 bytes. The larger of this and the client's applies.
---max-result-bytes N     Default 1 GiB for one result, counted as the memory it keeps. The batch that crosses it is cut,
+--max-result-bytes N     Default 1.55 GiB for one result, counted as the memory it keeps. The batch that crosses it is cut,
                          partitions read side by side share it, and the answer says when it was cut.
---max-held-bytes N       Default 4 GiB for all handles; the oldest go first. One result can have no more than this either.
+--max-held-bytes N       Default 6.2 GiB for all handles; the oldest go first. One result can have no more than this either.
 --memory-limit N         A budget in bytes for the process as a whole, from which the two options above are checked or
                          worked out. Without it they stand alone.
 --input-timeout-seconds N  Default 60. A server that holds a handle and sends nothing for so long is given up.
 ```
 
-**One number for memory.** `--memory-limit` sets aside 256 MiB for the process itself: the program, the drivers it has loaded, gRPC. That figure is provisional. `--max-held-bytes` and `--max-result-bytes` share the rest:
+**One number for memory.** `--memory-limit` sets aside 256 MiB for the process itself: the program, the drivers it has loaded, gRPC. That figure is provisional. Without any of the three options the limits are those of 8 GiB in all, on every machine: one with less memory, or a container with a lower limit, needs `--memory-limit`. `--max-held-bytes` and `--max-result-bytes` share the rest:
 
 - With neither given, handles get four parts of the rest and one result one part. `--memory-limit 1073741824` makes them 644245095 and 161061273. Less than 80 MiB of rest is not divided, so the smallest such limit is 352321536.
 - With one given, the other gets what is left. That has to be 16 MiB or more. One result never has more than all handles, so what is left for handles has to be as much as the result given, and what is left for a result need not be more than the handles given.

@@ -471,7 +471,7 @@ def test_a_memory_limit_with_one_limit_gives_the_other_the_rest(start):
         f"and {LEAST} or more are needed. Lower --max-held-bytes, or give --memory-limit {ceiling} or more"
     )
     assert f"--memory-limit {held} leaves 0 bytes for --max-result-bytes after" in not_started("--max-held-bytes", held, "--memory-limit", held)
-    # Not the default of the other limit: 1 GiB for a result would not fit here, nor 4 GiB of handles below.
+    # Not the default of the other limit: 1.55 GiB for a result would not fit here, nor 6.2 GiB of handles below.
     assert ceiling < 1 << 30
     # A result can have no more than all handles, so where those were given little, that much is enough to be left for it.
     for ceiling in (1 << 30, OVERHEAD + 2000):
@@ -479,7 +479,7 @@ def test_a_memory_limit_with_one_limit_gives_the_other_the_rest(start):
     assert "leaves 999 bytes for --max-result-bytes after --max-held-bytes 1000 and" in (less := not_started("--memory-limit", OVERHEAD + 1999, "--max-held-bytes", 1000))
     assert less.endswith(f"and 1000 or more are needed. Lower --max-held-bytes, or give --memory-limit {OVERHEAD + 2000} or more")
 
-    result = 5 << 30  # more than the 4 GiB that all handles have when nothing is said
+    result = 7 << 30  # more than the 6.2 GiB that all handles have when nothing is said
     ceiling = OVERHEAD + 2 * result
     assert limited("--memory-limit", ceiling, "--max-result-bytes", result) == (0, memory_line(ceiling, f"sets --max-held-bytes {result} next to the given --max-result-bytes {result}"))
     assert not_started("--memory-limit", ceiling - 1, "--max-result-bytes", result) == (
@@ -558,3 +558,26 @@ def test_a_cancelled_call_is_not_waited_for_when_the_input_ends(start, tmp_path)
     server.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": call}})
     assert server.ok("query_database", ONE)  # the server has read the cancellation by now
     assert server.close(timeout=120) == 0 and "1 call was cancelled and had not stopped when the server left." in server.stderr()
+
+
+def test_the_limits_without_an_option_are_those_of_8_gib():
+    """The usage text says what a server has that was told nothing, and --memory-limit works out the same from 8 GiB."""
+    usage = subprocess.run([str(BINARY), "--help"], capture_output=True, text=True, timeout=20).stdout
+    assert "was cut. Default 1.55 GiB." in usage and "go first. Default 6.2 GiB." in usage
+    budget = (8 << 30) - OVERHEAD
+    assert (round(budget // 5 / 2**30, 2), round((budget - budget // 5) / 2**30, 2)) == (1.55, 6.2)
+    assert limited("--memory-limit", 8 << 30) == (0, memory_line(8 << 30, f"sets --max-held-bytes {budget - budget // 5} and --max-result-bytes {budget // 5}"))
+
+
+def test_arrow_takes_its_memory_from_the_system(start):
+    """Its own allocator keeps much more than is in use. Whoever names one in the environment gets that."""
+    def pool(env) -> str:
+        server = start(env=env)
+        server.ok("query_database", ONE)
+        with open(f"/proc/{server.process.pid}/environ", "rb") as environment:
+            found = [entry for entry in environment.read().split(b"\0") if entry.startswith(b"ARROW_DEFAULT_MEMORY_POOL=")]
+        return b"".join(found).decode().partition("=")[2]
+
+    if "ARROW_DEFAULT_MEMORY_POOL" not in os.environ:
+        assert pool({}) == "system"
+    assert pool({"ARROW_DEFAULT_MEMORY_POOL": "mimalloc"}) == "mimalloc"

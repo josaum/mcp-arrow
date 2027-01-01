@@ -176,6 +176,20 @@ constexpr std::string_view kResultContext =
     R"("prov:generatedAtTime":{"@type":"http://www.w3.org/2001/XMLSchema#dateTime"},"prov:startedAtTime":{"@type":"http://www.w3.org/2001/XMLSchema#dateTime"},)"
     R"("prov:endedAtTime":{"@type":"http://www.w3.org/2001/XMLSchema#dateTime"},"dcterms:valid":{"@type":"http://www.w3.org/2001/XMLSchema#dateTime"}})";
 
+/// What a budget for the whole process sets aside for the process itself before the rest goes to data: the program and its
+/// libraries, the drivers that are loaded (some bring the runtime of Go), and gRPC.
+///
+/// PROVISIONAL. An idle server was measured at 41 MB, and at 118 MB with the drivers of SQLite, DuckDB and Flight SQL
+/// loaded. The drivers written in Go were not measured under load, and the rest of the 256 MiB is for them. The usage text
+/// and cpp/README.md name the value too.
+constexpr int64_t kProvisionalFixedOverheadBytes = int64_t{256} << 20;
+/// Of what is left, handles get four parts and one result one.
+constexpr int64_t kHeldParts = 4, kResultParts = 1;
+/// The budget that the limits come from when no option says anything. It is the same on every machine.
+constexpr int64_t kDefaultBudgetBytes = int64_t{8} << 30;
+constexpr int64_t kDefaultResultBytes = (kDefaultBudgetBytes - kProvisionalFixedOverheadBytes) / (kHeldParts + kResultParts) * kResultParts;
+constexpr int64_t kDefaultHeldBytes = kDefaultBudgetBytes - kProvisionalFixedOverheadBytes - kDefaultResultBytes;
+
 struct Config {
   std::string flight_uri = "grpc+tcp://127.0.0.1:0";
   std::string flight_advertise;
@@ -185,8 +199,8 @@ struct Config {
   /// How long running calls and clients fetching rows may go on after the input has ended.
   int64_t drain_seconds = 30;
   int64_t inline_threshold = 32 * 1024;
-  int64_t max_result_bytes = int64_t{1} << 30;
-  int64_t max_held_bytes = int64_t{4} << 30;
+  int64_t max_result_bytes = kDefaultResultBytes;
+  int64_t max_held_bytes = kDefaultHeldBytes;
   /// --memory-limit: what the operator gives the process as a whole, or 0 if it was not given. The two limits above
   /// have to fit into it, and are worked out from it where they were not given themselves. See FitMemoryLimit.
   int64_t memory_limit = 0;
@@ -4659,8 +4673,8 @@ the rows are served from sealed shared memory and over Arrow Flight.
   --drain-seconds N        How long running calls and clients fetching rows may go on after the input has ended.
                            Default 30.
   --inline-threshold N     Results smaller than N bytes go to data-plane clients as plain rows. Default 32768.
-  --max-result-bytes N     One result keeps at most about this much; the answer says when it was cut. Default 1 GiB.
-  --max-held-bytes N       All handles together keep at most this much; the oldest go first. Default 4 GiB.
+  --max-result-bytes N     One result keeps at most about this much; the answer says when it was cut. Default 1.55 GiB.
+  --max-held-bytes N       All handles together keep at most this much; the oldest go first. Default 6.2 GiB.
   --memory-limit N         A budget in bytes for the process as a whole. 256 MiB of it are set aside for the process
                            itself. --max-held-bytes and --max-result-bytes have to fit into the rest, or the server
                            does not start. Where they are not given, they are worked out from the rest, four parts
@@ -4679,16 +4693,6 @@ bool IsFlightAddress(const std::string& address) {
   return mcp::adbc::OneOf(uri.scheme(), {"grpc", "grpc+tcp", "grpc+tls"}) && !uri.host().empty() && uri.port() > 0;
 }
 
-/// What --memory-limit sets aside for the process itself before the rest goes to data: the program and its libraries, the
-/// drivers that are loaded (some bring the runtime of Go), and gRPC.
-///
-/// PROVISIONAL. What this really is has not been measured; it is an open question of the specification of the memory
-/// limits, and this value is to be replaced by what the measurements give. An idle server was seen at 40 MB and one that
-/// had run queries in DuckDB at 107 MB at most; the drivers written in Go and Flight under load were not looked at, and
-/// the rest of the 256 MiB is for them. The usage text and cpp/README.md name the value too.
-constexpr int64_t kProvisionalFixedOverheadBytes = int64_t{256} << 20;
-/// Of what is left, handles get four parts and one result one, as the defaults have it (4 GiB and 1 GiB).
-constexpr int64_t kHeldParts = 4, kResultParts = 1;
 /// The least that a limit may be which the server works out. Rows go to clients about 4 MB at a time and a batch of a
 /// Parquet file takes a few megabytes, so with much less most results would be cut at their first batch. Limits that are
 /// given are the operator's, and may be smaller.
@@ -5229,6 +5233,16 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "arrow_mcp_server: %s\n\n%s", config.status().message().c_str(), std::string(kUsage).c_str());
     return 2;
   }
+  // Arrow takes its memory from the system's allocator and not from the one it brings along, which keeps far more than is
+  // in use: one client that scanned files was seen at twice the limits with it. Arrow reads this when it first allocates.
+  // Whoever has set the variable themselves has chosen.
+  ::setenv("ARROW_DEFAULT_MEMORY_POOL", "system", 0);
+#if defined(__GLIBC__)
+  // Blocks from 4 MB on are mapped one by one and go back when they are freed. glibc begins with 128 KB and raises that as
+  // it goes, and until then the buffers of a scan, which are about a megabyte, are mapped and cleared for every batch.
+  ::mallopt(M_MMAP_THRESHOLD, 4 << 20);
+  ::mallopt(M_TRIM_THRESHOLD, 32 << 20);  // what may stay free at the end of the heap; fixed as well by the line above
+#endif
 #if defined(__linux__)
   StartOverForGo(argv);
 #endif
