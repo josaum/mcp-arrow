@@ -186,9 +186,11 @@ struct Config {
   int64_t inline_threshold = 32 * 1024;
   int64_t max_result_bytes = int64_t{1} << 30;
   int64_t max_held_bytes = int64_t{4} << 30;
-  /// When not empty, the only sources tools may open. An entry ending in '/' allows everything under it, and one
-  /// that is a scheme everything of its kind. See Server::CheckSource.
+  /// The only sources tools may open. An entry ending in '/' allows everything under it, and one that is a scheme
+  /// everything of its kind. With none, only databases in memory are open. See Server::CheckSource.
   std::vector<std::string> allow;
+  /// Set by --allow '*': tools may open whatever this process can reach.
+  bool everything = false;
   /// Hosts besides this machine that another server's Flight ticket may send this one to. "*" is any host.
   std::vector<std::string> flight_hosts;
   /// Addresses of JSON-LD contexts that a table's own context may refer to.
@@ -3268,7 +3270,15 @@ class Server {
 
   /// Whether tools may open this source at all.
   [[nodiscard]] Status CheckSource(std::string_view uri) const {
-    if (config_.allow.empty() || std::find(config_.allow.begin(), config_.allow.end(), uri) != config_.allow.end()) return Status::OK();
+    if (config_.everything || std::find(config_.allow.begin(), config_.allow.end(), uri) != config_.allow.end()) return Status::OK();
+    if (config_.allow.empty()) {
+      // Nobody has said what this server is for. A database in memory is gone with its call, and SQL there is kept
+      // from files (see TargetFor and CheckSql), so that much is always open: under these names and no others. A name
+      // with parameters in it, or one that SQLite reads in a way of its own, has to be listed like any other.
+      if (mcp::adbc::OneOf(uri, {"sqlite://", "sqlite://:memory:", "duckdb://", "duckdb://:memory:"})) return Status::OK();
+      return Status::Invalid("This server was started without a list of sources it may open, so it only opens databases in memory (sqlite:// and duckdb://). ",
+                             "Whoever starts it names the others with --allow");
+    }
     // An allowed prefix must not be left through "..", in either spelling.
     const std::string lower = Lower(uri);
     if (lower.find("..") != std::string::npos || lower.find("%2e") != std::string::npos || lower.find("%2f") != std::string::npos ||
@@ -3319,17 +3329,17 @@ class Server {
   Result<mcp::adbc::Target> TargetFor(std::string_view uri) const {
     ARROW_RETURN_NOT_OK(CheckSource(uri));
     ARROW_ASSIGN_OR_RAISE(auto target, mcp::adbc::ResolveTarget(uri));
-    // SQL in DuckDB reads and writes other files, and loads extensions from the network. Where there is a list
-    // of sources, what is not on it is not for a statement to open.
-    if (!config_.allow.empty() && SchemeOf(uri) == "duckdb") target.options.emplace_back("enable_external_access", "false");
+    // SQL in DuckDB reads and writes other files, and loads extensions from the network. Unless every source is
+    // open, what is not on the list is not for a statement to open.
+    if (!config_.everything && SchemeOf(uri) == "duckdb") target.options.emplace_back("enable_external_access", "false");
     return target;
   }
 
   /// Whether a statement stays in the file that it is for. SQLite opens others with ATTACH and VACUUM INTO, and has no
-  /// setting against that. So with --allow only a statement whose first word is known to do nothing of the kind is
+  /// setting against that. So unless every source is open, only a statement whose first word is known to do nothing of the kind is
   /// let through, and not everything but those two: SQLite may read a text in another way than this program does.
   [[nodiscard]] Status CheckSql(std::string_view uri, std::string_view sql) const {
-    if (config_.allow.empty() || SchemeOf(uri) != "sqlite") return Status::OK();
+    if (config_.everything || SchemeOf(uri) != "sqlite") return Status::OK();
     mcp::adbc::SqlWords words(sql, {.brackets = true});
     std::string word = words.Next();
     while (word == ";") word = words.Next();
@@ -3475,7 +3485,7 @@ class Server {
     }
     if (const Status allowed = CheckSource(uri); !allowed.ok()) return ToolError(call, allowed.message());
     std::function<bool(const std::string&)> may_open;
-    if (const auto root = LocalPath(uri); root && !config_.allow.empty()) may_open = [this, root](const std::string& path) { return Inside(*root, path) || Listed(path); };
+    if (const auto root = LocalPath(uri); root && !config_.everything) may_open = [this, root](const std::string& path) { return Inside(*root, path) || Listed(path); };
     std::shared_ptr<void> turn;
     auto fetched = ScanStorage(std::string(uri), format, columns, filter, {max_rows, config_.max_result_bytes}, call.stop, may_open, &turn);
     if (!fetched.ok()) return ToolError(call, Redact(fetched.status().message(), uri));
@@ -4425,9 +4435,11 @@ the rows are served from sealed shared memory and over Arrow Flight.
   --private-tickets        Do not accept a handle id as a Flight ticket, and do not tell the model where
                            Flight is. Only clients that speak the io.github.josaum/arrow extension can
                            then fetch rows.
-  --allow SOURCE           Only open this source, to read or to write. Repeat for more. A SOURCE ending in '/'
+  --allow SOURCE           Open this source, to read or to write. Repeat for more. A SOURCE ending in '/'
                            allows everything under it, and a scheme everything of its kind:
                            --allow s3://reports/ --allow profile://
+                           Without it, only databases in memory are open (sqlite:// and duckdb://).
+                           --allow '*' opens every database and path that this process can reach.
   --allow-flight-host HOST A handle from another server may be fetched from Flight on HOST. Repeat for more;
                            '*' is any host. Without it, only this machine.
   --allow-context URL      A table's JSON-LD context may refer to the context at URL. Repeat for more.
@@ -4479,9 +4491,13 @@ Result<Config> ParseArguments(int argc, char** argv) {
       config.flight_advertise = value;
       if (!IsFlightAddress(value)) return Status::Invalid(name, " needs an address with its scheme and port, such as grpc+tcp://data.example:9000");
     } else if (name == "--allow") {
-      // As a variable that is not set gives it. To go on without the entry could leave no list at all, and that allows everything.
+      // As a variable that is not set gives it.
       if (*value == '\0') return Status::Invalid("--allow needs a source, and this one is empty");
-      config.allow.emplace_back(value);
+      if (std::string_view(value) == "*") {
+        config.everything = true;
+      } else {
+        config.allow.emplace_back(value);
+      }
     } else if (name == "--allow-flight-host") {
       config.flight_hosts.emplace_back(value);
     } else if (name == "--allow-context") {

@@ -18,7 +18,8 @@ Other builds go into directories of their own: `-DARROW_MCP_SANITIZE=ON`, `-DARR
 ## Start and drive
 
 The server is a process that reads one JSON-RPC message per line on stdin and answers on stdout. It needs
-`ADBC_DRIVER_PATH` to point at installed drivers (`dbc install sqlite` is enough for the calls below).
+`ADBC_DRIVER_PATH` to point at installed drivers (`dbc install sqlite` is enough for the calls below). Started
+without `--allow` it opens only databases in memory; give it `--allow <path>/` or `--allow '*'` for anything else.
 
 ```bash
 export ADBC_DRIVER_PATH=<directory with the drivers>

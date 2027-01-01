@@ -396,7 +396,7 @@ async def test_python_and_cpp_servers_pass_handles_both_ways(tmp_path, kind, par
     arrow = DataClient()
     db = tmp_path / "out.db"
     try:
-        async with Client(python, extensions=[arrow]) as py, Client(StdioServerParameters(command=str(BINARY), env=dict(os.environ)), extensions=[arrow]) as cpp:
+        async with Client(python, extensions=[arrow]) as py, Client(StdioServerParameters(command=str(BINARY), args=["--allow", "*"], env=dict(os.environ)), extensions=[arrow]) as cpp:
             # Python holds, C++ loads: the client attaches the descriptor because the handle is not the C++ server's.
             made = await arrow.call_tool(py, "make", {"rows": 30_000, "parts": parts})
             assert made.envelope["transport"]["kind"] == ("shm-memfd" if kind == "shm-memfd" else "flight")
@@ -419,7 +419,7 @@ async def test_python_and_cpp_servers_pass_handles_both_ways(tmp_path, kind, par
 async def test_a_small_result_goes_from_one_server_to_another(tmp_path, mode):
     """Its rows were in the message, but the model passes on the handle it was told about, and the host the envelope."""
     arrow, db = DataClient(), tmp_path / "out.db"
-    stdio = StdioServerParameters(command=str(BINARY), env=dict(os.environ))
+    stdio = StdioServerParameters(command=str(BINARY), args=["--allow", "*"], env=dict(os.environ))
     async with Client(stdio, mode=mode, extensions=[arrow]) as one, Client(stdio, mode=mode, extensions=[arrow]) as other:
         made = await arrow.call_tool(one, "query_database", {"uri": "sqlite://", "sql": "with recursive n(id) as (select 1 union all select id + 1 from n limit 10) select id, 'row ' || id as name from n"})
         handle = made.result.structured_content["handleId"]
@@ -438,7 +438,7 @@ async def test_shared_memory_by_name_is_not_fetched(tmp_path):
     plane, python = python_server(transports=["shm-posix"])
     arrow = DataClient(trust_posix=True)
     try:
-        async with Client(python, extensions=[arrow]) as py, Client(StdioServerParameters(command=str(BINARY), env=dict(os.environ)), extensions=[arrow]) as cpp:
+        async with Client(python, extensions=[arrow]) as py, Client(StdioServerParameters(command=str(BINARY), args=["--allow", "*"], env=dict(os.environ)), extensions=[arrow]) as cpp:
             made = await arrow.call_tool(py, "make", {"rows": 30_000})
             if made.envelope["transport"]["kind"] != "shm-posix":
                 pytest.skip("this platform did not offer shm-posix")

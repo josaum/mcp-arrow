@@ -838,8 +838,14 @@ def test_a_load_into_sqlite_waits_for_another(server, tmp_path, producer, mode, 
 
 def test_a_database_in_memory_is_no_place_for_a_table(server, tmp_path, need):
     handle = hold(server, numbers(3), tmp_path / "n.arrow")
-    for uri in ("sqlite://", "sqlite://:memory:", "sqlite://file:x?mode=memory", "duckdb://", "duckdb://:memory:"):
+    # SQLite reads escapes in a name, and ends a part of it at %00. A table would be gone under any of these.
+    odd = ("file:x?mode=memory%00ignored", "file::memory:%00tail", "file:x?mode=%6demory", "file:x?%6dode=memory", "file:x?mode=rwc&mode=memory")
+    for uri in ("sqlite://", "sqlite://:memory:", "sqlite://file:x?mode=memory", "duckdb://", "duckdb://:memory:", *(f"sqlite://{name}" for name in odd)):
         assert "gone when this call ends" in server.refused("ingest_arrow_handle", {"handleId": handle, "uri": uri, "table": "t", "releaseSourceHandle": True}), uri
+    # And one that only looks like it is a file, where the rows stay.
+    kept = f"sqlite://file:{tmp_path}/kept.db?mode=memory&mode=rwc"
+    server.ok("ingest_arrow_handle", {"handleId": handle, "uri": kept, "table": "t"})
+    assert sqlite3.connect(tmp_path / "kept.db").execute("select count(*) from t").fetchall() == [(3,)]
     assert server.ok("export_handle_jsonld", {"handleId": handle})  # and the handle is still there
 
 
