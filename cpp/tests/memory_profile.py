@@ -21,10 +21,10 @@ What is measured, and from where:
   glibc's count of what malloc has handed out, and the same /proc numbers of that moment. Without the hook the columns
   from `pool` to `named` and the last three are empty, and anonymous memory is not divided.
 
-Allocators. `default` is the server as it is: Arrow's default pool, which is mimalloc in Arrow's packages. `system` sets
-ARROW_DEFAULT_MEMORY_POOL=system: Arrow's memory then comes from malloc, and glibc counts all of it. `no-thp` is the
-default with MIMALLOC_ALLOW_THP=0, for the scenarios that read files: mimalloc asks for transparent huge pages, and
-this shows what they add (on a machine whose /sys/kernel/mm/transparent_hugepage/enabled is `madvise` or `always`).
+Allocators. `system` is the server as it is: Arrow's memory comes from malloc, and glibc counts all of it. `mimalloc` sets
+ARROW_DEFAULT_MEMORY_POOL=mimalloc, the allocator that Arrow's packages bring along and use when nobody says otherwise.
+`no-thp` is that with MIMALLOC_ALLOW_THP=0, for the scenarios that read files: mimalloc asks for transparent huge pages,
+and this shows what they add (on a machine whose /sys/kernel/mm/transparent_hugepage/enabled is `madvise` or `always`).
 
 The columns, in MB (10^6 bytes). From `code` to `other` they divide the moment at which resident memory was highest:
 
@@ -78,7 +78,7 @@ LIMITS = ("--max-result-bytes", MAX_RESULT, "--max-held-bytes", MAX_HELD)
 RELEASE = "io.github.josaum/arrow/release"
 ALL_ROWS = 1_000_000_000  # maxRows, so that results are cut by their bytes
 MB, SECOND = 1e6, 1_000_000_000
-ALLOCATORS = {"default": {}, "no-thp": {"MIMALLOC_ALLOW_THP": "0"}, "system": {"ARROW_DEFAULT_MEMORY_POOL": "system"}}
+ALLOCATORS = {"system": {}, "mimalloc": {"ARROW_DEFAULT_MEMORY_POOL": "mimalloc"}, "no-thp": {"ARROW_DEFAULT_MEMORY_POOL": "mimalloc", "MIMALLOC_ALLOW_THP": "0"}}
 GIVE_BACK = {"arrow": "after_arrow", "arrow-used": "after_arrow_used", "malloc": "after_malloc"}  # what the hook is asked for, in this order
 # Results of more than 100 MB: it is the server that cuts them.
 DUCKDB = "select i as id, i * 1.5::double as x, 'row ' || i as name from range(8000000) t(i)"
@@ -338,7 +338,7 @@ def sqlite(data):
     return data.query("sqlite://", SQLITE)
 
 
-ONE, BOTH, FILES = ("default",), ("default", "system"), ("default", "no-thp", "system")
+ONE, BOTH, FILES = ("system",), ("system", "mimalloc"), ("system", "mimalloc", "no-thp")
 # name, what it does, the allocators it runs with, whether it is watched for 10 s after the release
 SCENARIOS = [
     ("idle", idle, BOTH, False),
