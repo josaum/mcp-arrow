@@ -92,7 +92,7 @@ Almost everything is in one translation unit, `src/arrow_mcp_server.cpp`, divide
 
 **The allow-list is compared as text, conservatively.** A URI is refused if it is not written plainly enough to check (`..`, percent-escapes of separators) or carries a parameter that could redirect it. Relative entries are made absolute at start; entries containing `..` are refused. The cost is that some harmless spellings are refused.
 
-**Parquet and Arrow files are read by the server's own loop, not Arrow's scanner.** The scanner reads ahead by row count regardless of size. Reading batch by batch lets the memory limit apply; it costs code that Arrow would otherwise provide. CSV is still read through Arrow's scanner. Its batches are allocated outside the server's pool, and counted.
+**Parquet and Arrow files are read by the server's own loop, not Arrow's scanner.** The scanner reads ahead by row count regardless of size. Reading batch by batch lets the memory limit apply; it costs code that Arrow would otherwise provide. CSV has a loop of its own as well, around Arrow's streaming reader. The scanner takes what it needs for a CSV file from Arrow's own pool, where nobody counts it: ten scans at once took 867 to 978 MB of the 798 that were allowed.
 
 **No encoder from JSON-LD, no shape validation.** The server describes tables and refuses contexts that would make readers drop data. It does not parse JSON-LD into Arrow or check SHACL.
 
@@ -103,17 +103,21 @@ The README's "Notes on the design" lists further points, including the Arrow 27 
 `--max-held-bytes` and `--max-result-bytes` add up to one budget, which `BudgetPool` keeps. Two things count in it:
 
 - **What Arrow allocates through it**, which is what files are read into.
-- **Accounts** (`mcp::results::Account`) for what is allocated elsewhere: shared memory before it is created, dictionaries of a driver, what DuckDB may take (`Engines`), and what Arrow allocates from its own pool whatever pool it is given. Its CSV reader does that, and so do the filter of a scan and the conversion of a column. A buffer knows which pool it is from (`IsForeign`), so this does not depend on what kind of source it was.
+- **Accounts** (`mcp::results::Account`) for what is allocated elsewhere: shared memory before it is created, dictionaries of a driver, what DuckDB may take (`Engines`), answers with many rows in them, and what Arrow allocates from its own pool whatever pool it is given. The filter of a scan does that, and so does the conversion of a column. A buffer knows which pool it is from (`IsForeign`), so this does not depend on what kind of source it was.
 
 Rows of a driver are copied into the pool batch by batch (`TakeOver`). That costs a few percent of a query. It makes the count exact and lets the driver's memory go, which for DuckDB is 1.4 times what its rows need.
 
 When something does not fit, the oldest handles that nobody is fetching are dropped. If that is not enough, the call is refused. It is not queued: a call that waits holds what it has, and several that wait for each other would never end.
 
-**What is free has to go back.** An allocator keeps freed memory in a heap for each thread, where neither another thread nor shared memory can use it. `Trimmer` gives it back a second after things are quiet, and at once when the process is larger than its budget and half of what is set aside for the process itself. Arrow's own allocator kept the most, so the system's is used, with eight heaps at most and not eight for each core.
+**Arrow's CSV parser must not be refused.** It ends the process when an allocation fails (27.0.0). So it gets a view of the pool that always hands out and always counts (`BudgetPool::unrefusing`). `CsvInput`, the stream that it reads, and `CsvRows`, which takes its rows, ask `Settle` before they go on. That drops handles for what was taken beyond the limit, or ends the scan. `CsvInput` also keeps the parser from reading far ahead: by itself it has 32 blocks of 1 MiB waiting for each file.
+
+**An answer is written once.** Rows in a message can take a hundred times as much as JSON as they do as Arrow, up to 16 MB for each of eight calls. They are counted while they are written (`AnswerRoom`), a megabyte at a time, and until the client has read them. The rest of the message is put around them in the same memory.
+
+**What is free has to go back.** An allocator keeps freed memory in a heap for each thread, where neither another thread nor shared memory can use it. `Trimmer` gives it back a second after things are quiet, and at once when the process is larger than its budget and half of what is set aside for the process itself, or three quarters of that with its code and drivers. Arrow's own allocator kept the most, so the system's is used, with eight heaps at most and not eight for each core.
 
 **What is set aside** for the process itself is 256 MiB: 118 MB for the program and three drivers, 64 MB each for SQLite and for the first DuckDB, and what is left for batches on their way.
 
-`cpp/tests/memory_profile.py` measures twenty-two ways to use the server. With a budget of 530 MB (798 MB with what is set aside), before and after this design, on a 4-core Linux machine:
+`cpp/tests/memory_profile.py` measures twenty-five ways to use the server. With a budget of 530 MB (798 MB with what is set aside), before and after this design, on a 4-core Linux machine:
 
 | Situation | Before | Now |
 |---|---|---|
@@ -121,8 +125,10 @@ When something does not fit, the oldest handles that nobody is fetching are drop
 | A 20M-row sort in DuckDB | 1,408 MB | 196 MB, and refused |
 | Ten DuckDB calls, shared memory | 1,845 MB | up to 726 MB, and most of them refused |
 | Ten Parquet scans, shared memory | 1,382 MB | 707 MB |
+| Ten CSV scans, drivers loaded and full of handles | 978 MB | 755 MB |
+| Ten answers of 16 MB, the same | 818 MB | 710 MB |
 
-The most that any of them took in several runs was 720 MB. CI fails when one of them takes more than the 798 MB.
+"Before" is the version before each of them was fixed. The most that any of them took in several runs was 755 MB. CI fails when one of them takes more than the 798 MB.
 
 A server that has run for a while is full of handles, so little of the budget is free. What a scan may read ahead is therefore an eighth of all of it, or half of what is free if that is less. An eighth of what is free made every scan on a full server read one piece after the other.
 

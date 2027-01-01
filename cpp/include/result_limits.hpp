@@ -40,6 +40,12 @@ class Account {
   virtual arrow::Status Grow(int64_t bytes) = 0;
   /// Takes back what is not there any more.
   virtual void Shrink(int64_t bytes) = 0;
+  /// Has `other` count that much of it from now on. Where both count against one limit, nobody else can have the room
+  /// in between.
+  virtual arrow::Status Give(Account& other, int64_t bytes) {
+    Shrink(bytes);
+    return other.Grow(bytes);
+  }
 };
 
 /// Who made the batches that a source hands out.
@@ -54,6 +60,7 @@ class CountedPool : public arrow::MemoryPool {};
 /// What a source returned, before it becomes a handle.
 struct Fetched {
   std::shared_ptr<arrow::Schema> schema;
+  std::shared_ptr<Account> account = {};  // for what of the batches is not from the pool that has the limit. It goes after them
   BatchVector batches = {};
   int64_t rows = 0;
   int64_t bytes = 0;           // what the batches keep in memory
@@ -61,8 +68,8 @@ struct Fetched {
   int64_t rows_affected = -1;  // for statements that change data, when the driver says
   std::string remark = {};     // anything else the caller should know, as sentences
   std::string lost = {};       // why the rows of a statement that has changed data are not here
-  std::shared_ptr<Account> account = {};  // for what of the batches is not from the pool that has the limit
   bool no_memory = false;      // it was cut because there was no memory for more, and not at a limit
+  bool changed = false;        // it is of a statement that may have changed data, which is not undone by an error
 };
 
 /// `data` with an empty buffer wherever a union has none.
@@ -352,8 +359,15 @@ class Collector {
     out_.account = std::move(account);
   }
 
+  /// What somebody else counts of a batch. The collector takes over what it has to count itself, and leaves the rest here.
+  struct Counted {
+    Account& account;
+    int64_t bytes;
+  };
+
   /// Takes `batch`, or the first rows of it that fit. False once rows were turned away: reading can stop.
-  bool Add(std::shared_ptr<arrow::RecordBatch> batch) {
+  bool Add(std::shared_ptr<arrow::RecordBatch> batch, Counted* counted = nullptr) {
+    counted_ = counted;
     if (batch->num_rows() == 0) return true;
     const int64_t rows_left = limits_.max_rows - out_.rows, bytes_left = limits_.max_bytes - out_.bytes;
     if (rows_left > 0) {
@@ -399,7 +413,14 @@ class Collector {
     }
     if (out_.account != nullptr) {
       const auto foreign = [this](const arrow::Buffer& buffer) { return IsForeign(buffer, pool_); };
-      if (const int64_t elsewhere = foreign_.Additional(*batch, foreign); elsewhere > 0) ARROW_RETURN_NOT_OK(out_.account->Grow(elsewhere));
+      int64_t elsewhere = foreign_.Additional(*batch, foreign);
+      if (counted_ != nullptr) {
+        const int64_t given = std::min(elsewhere, counted_->bytes);
+        ARROW_RETURN_NOT_OK(counted_->account.Give(*out_.account, given));
+        counted_->bytes -= given;
+        elsewhere -= given;
+      }
+      if (elsewhere > 0) ARROW_RETURN_NOT_OK(out_.account->Grow(elsewhere));
       foreign_.Add(*batch, foreign);
     }
     Keep(std::move(batch), added);
@@ -455,6 +476,12 @@ class Collector {
     return 0;
   }
 
+  /// Whether any buffer of `data` is a driver's. An empty one counts: it keeps all of the driver's batch too.
+  [[nodiscard]] bool IsDrivers(const arrow::ArrayData& data) const {
+    return std::ranges::any_of(data.buffers, [this](const auto& buffer) { return buffer != nullptr && buffer->is_cpu() && IsForeign(*buffer, pool_); }) ||
+           std::ranges::any_of(data.child_data, [this](const auto& child) { return IsDrivers(*child); }) || (data.dictionary != nullptr && IsDrivers(*data.dictionary));
+  }
+
   /// `data` with dictionaries of its own at every depth, for those that are still a driver's.
   arrow::Result<std::shared_ptr<arrow::ArrayData>> WithOwnDictionaries(const arrow::ArrayData& data) const {
     auto copy = data.Copy();
@@ -462,8 +489,7 @@ class Collector {
       ARROW_ASSIGN_OR_RAISE(child, WithOwnDictionaries(*child));
     }
     if (auto values = copy->dictionary; values != nullptr) {
-      const auto alone = arrow::RecordBatch::Make(arrow::schema({arrow::field("", values->type)}), values->length, {values});
-      if (BufferLedger{true}.Additional(*alone, [this](const arrow::Buffer& buffer) { return IsForeign(buffer, pool_); }) > 0) {
+      if (IsDrivers(*values)) {
         ARROW_ASSIGN_OR_RAISE(const auto own, arrow::Concatenate({arrow::MakeArray(values)}, pool_));
         values = own->data();
       }
@@ -493,6 +519,7 @@ class Collector {
   const Origin origin_;
   BufferLedger ledger_;
   BufferLedger foreign_{true};  // of what is kept, what is not from the pool
+  Counted* counted_ = nullptr;  // of the batch that is being added
   arrow::Status failure_;
   Fetched out_;
 };
