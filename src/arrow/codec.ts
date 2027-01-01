@@ -12,7 +12,7 @@
  * This is an experimental mapping. MCP itself specifies JSON-RPC text on the wire.
  */
 import {
-  Bool, DataType, Dictionary, Field, Float64, Int32, IntervalUnit, RecordBatchStreamWriter,
+  Bool, DataType, DateUnit, Dictionary, Field, Float64, Int32, IntervalUnit, RecordBatchStreamWriter, TimeUnit,
   Schema, Struct, Table, UnionMode, Utf8, Utf8View, Vector, makeData, RecordBatch, tableFromIPC, vectorFromArray,
 } from 'apache-arrow';
 import { CompressedStreamWriter, type Compression } from './compression';
@@ -233,17 +233,25 @@ function keyText(type: DataType): (key: unknown) => string {
   };
 }
 
-/** Whether a type has a union somewhere in it. */
-function hasUnion(type: DataType): boolean {
-  return DataType.isUnion(type) || (type.children ?? []).some((field) => hasUnion(field.type));
+/**
+ * Whether the values of a type have to be read by their places. A value of a union does not say which of its types it
+ * has. A timestamp or a date comes from Arrow as a double, rounded: the last nanosecond of a day would be the next day.
+ * And a dictionary whose indices are 64 bits wide cannot be read as a value at all.
+ */
+function readByPlace(type: DataType): boolean {
+  if (DataType.isUnion(type) || DataType.isTimestamp(type) || DataType.isDate(type)) return true;
+  if (DataType.isDictionary(type)) return true;
+  return (type.children ?? []).some((field) => readByPlace(field.type));
 }
 
-/**
- * The values of a column in JSON form. A value of a union does not say which of its types it has, and a decimal or a
- * timestamp cannot be read without that. So what has a union in it is read by the places of its values.
- */
+/** How many of a timestamp's units are a millisecond, or how many milliseconds one of them is. */
+function perMillisecond(unit: TimeUnit): [bigint, bigint] {
+  return unit === TimeUnit.SECOND ? [1n, 1000n] : unit === TimeUnit.MILLISECOND ? [1n, 1n] : unit === TimeUnit.MICROSECOND ? [1000n, 1n] : [1000000n, 1n];
+}
+
+/** The values of a column in JSON form. What readByPlace names is read from the buffers, and the rest as Arrow hands it out. */
 function cellsOf(vector: Vector, type: DataType, spend: (text: number) => void): unknown[] {
-  if (!hasUnion(type)) {
+  if (!readByPlace(type)) {
     const plain = plainFor(type);
     return Array.from(vector, (v) => {
       spend(v?.length ?? 0);
@@ -253,6 +261,26 @@ function cellsOf(vector: Vector, type: DataType, spend: (text: number) => void):
   const out: unknown[] = [];
   for (const data of vector.data) {
     if (data.length === 0) continue; // and its children may be nothing that can be read
+    if (DataType.isTimestamp(type) || DataType.isDate(type)) {
+      // Whole milliseconds since 1970, rounded down as Python does, and as text where a double cannot hold them.
+      const [divide, multiply] = DataType.isTimestamp(type) ? perMillisecond(type.unit) : type.unit === DateUnit.DAY ? [1n, 86400000n] : [1n, 1n];
+      const values = data.values as ArrayLike<number | bigint>;
+      for (let i = 0; i < data.length; i++) {
+        if (!data.getValid(i)) {
+          out.push(null);
+          continue;
+        }
+        const value = BigInt(values[i]) * multiply;
+        out.push(plainValue(value / divide - (value % divide < 0n ? 1n : 0n)));
+      }
+      continue;
+    }
+    if (DataType.isDictionary(type)) {
+      const values = data.dictionary ? cellsOf(data.dictionary, type.dictionary, spend) : [];
+      const indices = data.values as ArrayLike<number | bigint>;
+      for (let i = 0; i < data.length; i++) out.push(data.getValid(i) ? values[Number(indices[i])] ?? null : null);
+      continue;
+    }
     const children = data.children.map((child, k) => cellsOf(new Vector([child]), type.children[k].type, spend));
     const offsets = data.valueOffsets as ArrayLike<number | bigint>;
     for (let i = 0; i < data.length; i++) {
