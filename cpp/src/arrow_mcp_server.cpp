@@ -713,6 +713,12 @@ class Engines {
     std::erase_if(files_, [](const auto& each) { return each.second.expired(); });
     if (!file.empty()) {
       if (auto shared = files_[file].lock()) return shared;
+      for (const auto& [name, existing] : files_) {
+        std::error_code ignored;
+        if (std::filesystem::equivalent(name, file, ignored)) {
+          if (auto shared = existing.lock()) return shared;
+        }
+      }
     }
     auto share = std::make_shared<Share>();
     const int64_t taken = taken_, left = BudgetPool::Instance()->limit() / 2 - taken;
@@ -891,7 +897,7 @@ class SentRows final : public arrow::RecordBatchReader {
     const int64_t rows = std::max<int64_t>(1, whole->num_rows() * kSentAtOnce / std::max<int64_t>(batch_bytes_, 1));
     *batch = from_ == 0 && rows >= whole->num_rows() ? whole : whole->Slice(from_, rows);
     // Flight may keep it after the handle has been taken away. What counts its memory stays until it lets go.
-    if (handle_->account != nullptr) *batch = mcp::results::KeptWith(**batch, handle_->account);
+    if (handle_->account != nullptr) *batch = mcp::results::KeptWith(**batch, handle_->account, &dictionaries_);
     from_ += rows;
     if (whole->num_rows() == 0) ++next_;
     return Status::OK();
@@ -905,6 +911,7 @@ class SentRows final : public arrow::RecordBatchReader {
 
   std::shared_ptr<const Handle> TakeAway() {
     const std::lock_guard lock(mutex_);
+    dictionaries_.clear();
     return std::exchange(handle_, nullptr);
   }
 
@@ -915,6 +922,7 @@ class SentRows final : public arrow::RecordBatchReader {
   size_t sized_ = std::numeric_limits<size_t>::max();  // the batch that batch_bytes_ is of
   int64_t batch_bytes_ = 0;
   std::shared_ptr<const Handle> handle_;
+  mcp::results::KeptDictionaries dictionaries_;  // of handle_, as they are sent
   size_t next_ = 0;   // the batch that is being sent
   int64_t from_ = 0;  // and its first row that was not
   bool done_ = false;
@@ -1987,7 +1995,7 @@ Result<Fetched> ExecuteSql(mcp::adbc::Target target, const std::string& sql, Lim
   ARROW_ASSIGN_OR_RAISE(const auto database, mcp::adbc::Database::Open(target, stop));
   ARROW_ASSIGN_OR_RAISE(const auto connection, mcp::adbc::Connection::Open(database, target.check_dialect));
   const Dialect dialect = connection->dialect();
-  const bool sqlite = dialect == Dialect::kSqlite, changes = mcp::adbc::MayChangeData(dialect == Dialect::kDuckDb ? mcp::adbc::LastStatement(sql) : sql);
+  const bool sqlite = dialect == Dialect::kSqlite, changes = mcp::adbc::MayChangeData(dialect == Dialect::kDuckDb ? mcp::adbc::LastStatement(sql) : sql, dialect);
   const Rest rest = changes ? Rest::kRead : Rest::kCancel;
   // A statement that changes data has run by the time its rows are here. That they make no table does not undo it.
   const auto settle = [changes](Fetched& fetched) {
@@ -4757,8 +4765,8 @@ class BatchAnswers {
     std::string refused;
     if (!room) {
       refused = std::format(
-          R"({{"jsonrpc":"2.0","id":{},"error":{{"code":-32000,"message":"The answers of this batch take more memory than the server allows. This call may have run, and what it )"
-          R"(changed stays, but its answer is lost: check before you send it again, and send calls one per message"}}}})",
+          R"({{"jsonrpc":"2.0","id":{},"error":{{"code":-32000,"message":"The answers of this batch take more memory than the server allows. What the call )"
+          R"(may have changed stays, but its answer is lost: the call may have run, so check before you send it again, and send calls one per message"}}}})",
           id);
       answer = refused;
     }
@@ -4916,14 +4924,15 @@ class RunningCalls {
 /// Bounds the requests that wait for a thread or run: they are kept as they came, and parsed, until they are answered.
 class Requests {
  public:
-  static constexpr int64_t kBytes = int64_t{64} << 20;  // of all their messages. One alone may always be as long as it can be
+  static constexpr int64_t kBytes = int64_t{64} << 20;  // of all their messages
   static constexpr int64_t kEach = 4096;                // what one takes beside its message
 
   /// Room for a message of `bytes`, until the last copy of it is gone. Null when there is none.
-  std::shared_ptr<const void> Take(int64_t bytes) {
+  std::shared_ptr<const void> Take(int64_t bytes, bool single) {
     int64_t taken = taken_->load();
     do {
-      if (taken > 0 && taken + bytes > kBytes) return nullptr;
+      if (bytes > kBytes && !(single && taken == 0 && bytes <= kBytes + kEach)) return nullptr;
+      if (taken > 0 && (bytes > kBytes || taken > kBytes - bytes)) return nullptr;
     } while (!taken_->compare_exchange_weak(taken, taken + bytes));
     return {taken_.get(), [count = taken_, bytes](const void*) { *count -= bytes; }};
   }
@@ -5414,13 +5423,13 @@ int Run(const Config& config) {
   // `made` is given the handle that the answer names, if the call makes one.
   Requests requests;
   const auto answer = [&](const std::shared_ptr<const Message>& message, const std::function<void(std::string)>& send, std::shared_ptr<const void>& room,
-                          int64_t bytes, const std::shared_ptr<std::string>& made = std::make_shared<std::string>()) {
+                          int64_t bytes, bool single, const std::shared_ptr<std::string>& made = std::make_shared<std::string>()) {
     if (std::string id = Server::Cancels(*message); !id.empty()) {
       calls.Stop(std::move(id));
       return send({});
     }
     if (!Server::IsToolCall(*message)) return send(server.Dispatch(*message));
-    if (room == nullptr) room = requests.Take(bytes);
+    if (room == nullptr) room = requests.Take(bytes, single);
     if (room == nullptr) {
       return send(std::format(
           R"({{"jsonrpc":"2.0","id":{},"error":{{"code":-32000,"message":"Too much is waiting to be answered. This call did not run: send it again when earlier ones have been answered"}}}})",
@@ -5449,7 +5458,13 @@ int Run(const Config& config) {
     dom::array parts;
     if (!server.IsBatch(*message, &parts)) {
       std::shared_ptr<const void> room;
-      answer(message, [&output](std::string text) { output.Send(std::move(text)); }, room, static_cast<int64_t>(line.size()) + Requests::kEach);
+      answer(message, [&output](std::string text) { output.Send(std::move(text)); }, room, static_cast<int64_t>(line.size()) + Requests::kEach, true);
+      continue;
+    }
+    // Bound even batches of invalid messages, which do not take a Requests reservation.
+    constexpr size_t kMaxBatchMessages = 4096;
+    if (parts.size() > kMaxBatchMessages) {
+      output.Send(R"({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"The batch has more than 4096 messages; none were run"}})");
       continue;
     }
     const auto answers = std::make_shared<BatchAnswers>(output, std::distance(parts.begin(), parts.end()));
@@ -5461,7 +5476,7 @@ int Run(const Config& config) {
       const auto keep = [&server, answers, made, id = Server::IdOf(*one)](const std::string& text) {
         if (!answers->Add(text, id.empty() ? std::string_view("null") : std::string_view(id)) && !made->empty()) server.Forget(*made);
       };
-      answer(one, keep, room, bytes, made);
+      answer(one, keep, room, bytes, false, made);
     }
   }
 

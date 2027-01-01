@@ -14,7 +14,8 @@ What is measured, and from where:
 
   From outside, for any build of the server: /proc/<pid>/status (VmHWM is the kernel's own peak; VmRSS and its parts
   RssAnon, RssFile and RssShmem are sampled every 10 ms), /proc/<pid>/smaps_rollup while the handles are held, and the
-  sizes of the `memfd:mcp-arrow` descriptors in /proc/<pid>/fd.
+  sizes of the `memfd:mcp-arrow` descriptors in /proc/<pid>/fd. A watcher failure or no outside samples while busy
+  fails the run, rather than omitting sealed shared memory from the ceiling check.
 
   From inside, if the server was built with the measuring hook (class MemoryTrace in arrow_mcp_server.cpp, switched on
   by ARROW_MCP_MEMORY_TRACE): every 10 ms the bytes in the server's pool, in Arrow's default pool and in the handles,
@@ -131,6 +132,7 @@ class Probe:
         self.outside: list[dict] = []
         self.over = threading.Event()
         self.watcher = None
+        self.watch_error = None
         try:
             self.watcher = threading.Thread(target=self._watch, daemon=True)
             self.watcher.start()
@@ -143,15 +145,19 @@ class Probe:
             raise
 
     def _watch(self):
-        while not self.over.is_set():
-            try:
+        try:
+            while not self.over.is_set():
                 kernel = status(self.pid)
                 sample = {"t": time.monotonic_ns(), "rss": kernel["VmRSS"], "anon": kernel["RssAnon"], "file": kernel["RssFile"], "shmem": kernel["RssShmem"],
                           "memfd": shared_memory(self.pid)}
-            except (OSError, KeyError, ValueError):
-                return
-            self.outside.append(sample)
-            time.sleep(0.01)
+                self.outside.append(sample)
+                time.sleep(0.01)
+        except BaseException as error:
+            self.watch_error = error
+
+    def check_watcher(self):
+        if self.watch_error is not None:
+            raise RuntimeError("memory-profile watcher failed") from self.watch_error
 
     def mark(self, name: str):
         self.marks[name] = time.monotonic_ns()
@@ -210,6 +216,7 @@ class Probe:
                     lambda: Path(str(self.trace) + ".release").unlink(missing_ok=True)]
         if self.watcher is not None:
             cleanups.insert(0, self.watcher.join)
+            cleanups.insert(1, self.check_watcher)
         for cleanup in cleanups:
             try:
                 cleanup()
@@ -442,11 +449,15 @@ class Run:
         kernel = status(probe.pid)
         probe.over.set()
         probe.watcher.join()
+        probe.check_watcher()
+        busy = [marks["start"], marks["held"]]  # from the first call until just before the release
+        outside_busy = [sample for sample in probe.outside if busy[0] <= sample["t"] <= busy[1]]
+        if not outside_busy:
+            raise RuntimeError("memory-profile has no outside samples during the busy interval")
+        with_shared = max(sample["rss"] - sample["shmem"] + sample["memfd"] for sample in outside_busy)
         samples = probe.inside() or probe.outside
         start = before(samples, marks["start"])
-        busy = [marks["start"], marks["held"]]  # from the first call until just before the release
         peak = max((sample for sample in samples if busy[0] <= sample["t"] <= busy[1]), key=lambda sample: sample["rss"])
-        with_shared = max((sample["rss"] - sample["shmem"] + sample["memfd"] for sample in probe.outside if busy[0] <= sample["t"] <= busy[1]), default=None)
         row = {
             "scenario": self.name, "allocator": self.allocator, "hook": hook, "seconds": round((marks["done"] - marks["start"]) / SECOND, 2),
             "peak": kernel["VmHWM"], "sampled_peak": peak["rss"], "code": peak["file"], "idle": start["anon"], "shm": peak["shmem"], "idle_rss": start["rss"],
@@ -603,7 +614,7 @@ def main() -> int:
     if options.json:
         Path(options.json).write_text(json.dumps(rows, indent=1))
     if options.ceiling:
-        most = {row["scenario"]: max(row["peak"], row["with_shared"] or 0) for row in rows if row["allocator"] == "system"}
+        most = {row["scenario"]: max(row["peak"], row["with_shared"]) for row in rows if row["allocator"] == "system"}
         over = {name: taken for name, taken in most.items() if taken > options.ceiling}
         worst = max(most, key=most.get)
         print(f"The ceiling is {options.ceiling / MB:.0f} MB. {len(over)} of {len(most)} scenarios took more. The most was {most[worst] / MB:.0f} MB, by {worst!r}.")

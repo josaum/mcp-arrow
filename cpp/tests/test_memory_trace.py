@@ -357,6 +357,84 @@ def test_memory_profile_rejects_missing_job_results(monkeypatch, tmp_path):
     assert stopped == [True] and not folder.exists()
 
 
+@pytest.mark.parametrize("error_type", [OSError, KeyError, ValueError, RuntimeError])
+@pytest.mark.parametrize("shutting_down", [False, True])
+def test_memory_profile_watcher_reports_sampling_failures(monkeypatch, tmp_path, error_type, shutting_down):
+    probe = memory_profile.Probe.__new__(memory_profile.Probe)
+    probe.pid, probe.outside = 123, []
+    probe.over, probe.watch_error = threading.Event(), None
+    probe.watcher = SimpleNamespace(join=lambda: None)
+    stopped = []
+    probe.server = SimpleNamespace(stop=lambda: stopped.append(True))
+    probe.trace = tmp_path / "watch.trace"
+    release = Path(str(probe.trace) + ".release")
+    probe.trace.write_text("trace")
+    release.write_text("release")
+    failure = error_type("sampling failed")
+
+    def failed_status(pid):
+        if shutting_down:
+            probe.over.set()
+        raise failure
+
+    monkeypatch.setattr(memory_profile, "status", failed_status)
+    probe._watch()
+    with pytest.raises(RuntimeError, match="cleanup failed") as raised:
+        probe.stop()
+    assert raised.value.__cause__.__cause__ is failure
+    assert stopped == [True] and not probe.trace.exists() and not release.exists()
+
+
+@pytest.mark.parametrize("hook,busy,watch_failure", [(False, False, False), (True, False, False),
+                                                    (False, True, False), (True, True, True)])
+def test_memory_profile_requires_busy_outside_samples(monkeypatch, tmp_path, hook, busy, watch_failure):
+    folder = tmp_path / "profile"
+    folder.mkdir()
+    output = tmp_path / "result.json"
+    stopped = []
+
+    def sample(t, rss=100, memfd=0):
+        return {"t": t, "rss": rss, "anon": rss, "file": 0, "shmem": 0, "memfd": memfd}
+
+    class FakeRun:
+        finish = memory_profile.Run.finish
+
+        def __init__(self, folder, name, body, allocator, watch, data):
+            self.name, self.allocator, self.watch, self.due = name, allocator, watch, 0
+            self.held = {}
+            self.probe = probe = memory_profile.Probe.__new__(memory_profile.Probe)
+            probe.pid, probe.refused = 123, 0
+            probe.marks = {"start": 10, "done": 20, "held": 30, "released": 40}
+            probe.outside = [sample(5), *([sample(15, memfd=200)] if busy else []), sample(35)]
+            probe.inside = lambda: [sample(5), sample(15), sample(35)] if hook else []
+            probe.over = threading.Event()
+            probe.watch_error = OSError("sampling failed") if watch_failure else None
+            probe.watcher = SimpleNamespace(join=lambda: None)
+            probe.server = SimpleNamespace(stop=lambda: stopped.append(True))
+            probe.trace = folder / "trace"
+
+    monkeypatch.setattr(memory_profile, "BINARY", Path(__file__))
+    monkeypatch.setattr(memory_profile, "Data", lambda folder: SimpleNamespace(bytes=0))
+    monkeypatch.setattr(memory_profile, "Run", FakeRun)
+    monkeypatch.setattr(memory_profile, "SCENARIOS", [("job", None, ("system",), False)])
+    monkeypatch.setattr(memory_profile, "status", lambda pid: {"VmHWM": 100})
+    monkeypatch.setattr(memory_profile.tempfile, "mkdtemp", lambda **kwargs: str(folder))
+    monkeypatch.setattr(sys, "argv", ["memory_profile", "--json", str(output), "--ceiling", "250"])
+
+    if busy and not watch_failure:
+        assert memory_profile.main() == 1
+        assert '"with_shared": 300' in output.read_text()
+    else:
+        with pytest.raises(RuntimeError, match="job\\(s\\) failed") as raised:
+            memory_profile.main()
+        expected = "watcher failed" if watch_failure else "no outside samples during the busy interval"
+        assert expected in str(raised.value.__cause__)
+        if watch_failure:
+            assert isinstance(raised.value.__cause__.__cause__, OSError)
+        assert not output.exists()
+    assert stopped == [True] and not folder.exists()
+
+
 def test_memory_profile_counts_each_memfd_once(monkeypatch):
     descriptors = {
         "1": ("/memfd:mcp-arrow (deleted)", 1, 7, 10),

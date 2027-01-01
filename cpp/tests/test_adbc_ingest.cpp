@@ -347,6 +347,20 @@ void TestStatements() {
   using mcp::adbc::HasSeveralStatements;
   using mcp::adbc::MayChangeData;
   using mcp::adbc::ChangesBeforeTheLast;
+  const auto words = [](std::string_view sql, mcp::adbc::Quoting quoting = {}) {
+    std::vector<std::string> result;
+    mcp::adbc::SqlWords parser(sql, quoting);
+    for (std::string word = parser.Next(); !word.empty(); word = parser.Next()) result.push_back(std::move(word));
+    return result;
+  };
+  CHECK((words("select # set\na", {.escapes = true}) == std::vector<std::string>{"select", "a"}));
+  CHECK((words("select # set\na") == std::vector<std::string>{"select", "set", "a"}));
+  CHECK((words("select b--a", {.escapes = true}) == std::vector<std::string>{"select", "b", "a"}));
+  CHECK((words("select b-- comment\na", {.escapes = true}) == std::vector<std::string>{"select", "b", "a"}));
+  constexpr std::string_view comment_then_select = "--comment SELECT 1\nSELECT 1";
+  CHECK(!MayChangeData(comment_then_select));
+  CHECK(!MayChangeData(comment_then_select, mcp::adbc::Dialect::kSqlite));
+  CHECK(!MayChangeData(comment_then_select, mcp::adbc::Dialect::kDuckDb));
   for (const char* question : {"select 1", "  SELECT * from t", "-- delete\nselect 1", "/* update; */ (select 1)", "values (1)", "from t", "explain delete from t", "show tables",
                                "with a as (select 1) select * from a", "pragma table_info(t)", "with a as (select updated_at, is_deleted, replace(x, 'a', 'b') from t) select * from a",
                                "with a as (select 'delete' as \"insert\") /* update */ select * from a -- merge"}) {
@@ -417,6 +431,12 @@ void TestStatements() {
   for (const char* sql : {"set threads = 1; select current_setting('memory_limit'), current_setting('temp_directory')", "set threads = 1; select 1", "select 'memory_limit'", "select name as setting, 'offset' from duckdb_settings() where name = 'memory_limit'", "select value from duckdb_settings() where name = 'max_memory'"}) CHECK(!ChangesMemory(Dialect::kDuckDb, sql));
   CHECK(mcp::adbc::LastStatement("select 1 -- \r; select 2") == " select 2");
   CHECK(ChangesMemory(Dialect::kSqlite, "/* a /* b */ pragma hard_heap_limit = 1"));
+  // SQLite ends such a comment at a line feed only. The text is not taken apart, so a harmless one is refused as well.
+  CHECK(ChangesMemory(Dialect::kSqlite, "-- a\r'\npragma hard_heap_limit = 1") && ChangesMemory(Dialect::kSqlite, "select 'pragma hard_heap_limit = 1'"));
+  CHECK(ChangesMemory(Dialect::kSqlite, "pragma 'hard_heap_limit' = 1"));
+  CHECK(ChangesMemory(Dialect::kSqlite, "pragma 'main'.'soft_heap_limit'(1)"));
+  CHECK(ChangesMemory(Dialect::kSqlite, "\xEF\xBB\xBFpragma\xEF\xBB\xBFhard_heap_limit = 1"));
+  CHECK(ChangesMemory(Dialect::kSqlite, "EXPLAIN QUERY PLAN PRAGMA hard_heap_limit = 1"));
   CHECK(mcp::adbc::LastStatement("select 1; select /* /* */ ; */ 2") == " select /* /* */ ; */ 2");
   CHECK(!mcp::adbc::MayChangeData("--all of them\nselect 1") && !mcp::adbc::MayChangeData("--all\nwith n as (select 1) select * from n") && mcp::adbc::MayChangeData("--all\ndelete from t"));
   CHECK(mcp::adbc::MayChangeData("/* /* */ select */ delete from t") && mcp::adbc::MayChangeData("/* /* */ delete from t") && !mcp::adbc::MayChangeData("/* /* */ */ select 1"));

@@ -232,6 +232,16 @@ inline bool IsSqliteMemory(std::string_view name) {
 
 /// Whether a statement may change something. Everything that is not plainly a question is taken for a change. A SELECT that
 /// calls a function with side effects is not told from any other: see CalledFunctions.
+inline bool MayChangeData(std::string_view sql, Quoting quoting) {
+  SqlWords words(sql, quoting);
+  std::string before, word = words.Next();
+  if (word != "with") return !OneOf(word, {"select", "values", "table", "from", "show", "explain", "describe", "desc", "summarize", "pragma"});
+  for (; !word.empty(); before = std::exchange(word, words.Next())) {
+    if (OneOf(word, {"insert", "update", "delete", "merge"}) || (before == "replace" && word == "into")) return true;
+  }
+  return false;
+}
+
 inline bool MayChangeData(std::string_view sql) {
   // Which comments and quotes this database knows is not certain here, so a change that is there for any reading counts. One
   // too many costs some reading, one too few would lose a change. "--" starts a comment for all but MySQL, which wants a
@@ -324,7 +334,7 @@ inline std::vector<std::string_view> Statements(std::string_view sql) {
 inline bool ChangesBeforeTheLast(std::string_view sql) {
   auto statements = Statements(sql);
   if (!statements.empty()) statements.pop_back();
-  return std::ranges::any_of(statements, [](std::string_view statement) { return !OneOf(SqlWords(statement, kDuckDbQuoting).Next(), {"set", "reset", "use", "load"}) && MayChangeData(statement); });
+  return std::ranges::any_of(statements, [](std::string_view statement) { return !OneOf(SqlWords(statement, kDuckDbQuoting).Next(), {"set", "reset", "use", "load"}) && MayChangeData(statement, kDuckDbQuoting); });
 }
 
 /// The last statement of a SQL text for DuckDB, which runs all of them and returns what the last one does.
@@ -355,6 +365,13 @@ inline std::string_view WithoutEnd(std::string_view sql) {
 
 /// The databases this program treats differently, because their drivers do.
 enum class Dialect { kOther, kSqlite, kDuckDb, kPostgres, kMySql };
+
+/// Whether a statement may change data, using the comment and quoting rules of a known dialect when available.
+inline bool MayChangeData(std::string_view sql, Dialect dialect) {
+  if (dialect == Dialect::kSqlite) return MayChangeData(sql, {.brackets = true});
+  if (dialect == Dialect::kDuckDb) return MayChangeData(sql, {.nested = true});
+  return MayChangeData(sql);
+}
 
 /// From the name of a driver, or from what a database calls itself.
 inline Dialect DialectOf(std::string_view name) {

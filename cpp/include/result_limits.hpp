@@ -107,23 +107,42 @@ class KeepingBuffer final : public arrow::Buffer {
   const std::shared_ptr<const void> kept_;
 };
 
-inline std::shared_ptr<arrow::ArrayData> KeptWith(const arrow::ArrayData& data, const std::shared_ptr<const void>& kept) {
+/// What has been made of each dictionary, by the dictionary it was made of.
+using KeptDictionaries = std::unordered_map<const arrow::ArrayData*, std::shared_ptr<arrow::ArrayData>>;
+
+inline std::shared_ptr<arrow::ArrayData> KeptWith(const arrow::ArrayData& data, const std::shared_ptr<const void>& kept, KeptDictionaries* dictionaries) {
   auto copy = data.Copy();
   for (auto& buffer : copy->buffers) {
     if (buffer != nullptr && buffer->is_cpu()) buffer = std::make_shared<KeepingBuffer>(std::move(buffer), kept);
   }
-  for (auto& child : copy->child_data) child = KeptWith(*child, kept);
-  if (copy->dictionary != nullptr) copy->dictionary = KeptWith(*copy->dictionary, kept);
+  for (auto& child : copy->child_data) child = KeptWith(*child, kept, dictionaries);
+  if (copy->dictionary != nullptr) {
+    std::shared_ptr<arrow::ArrayData> made;
+    if (dictionaries != nullptr) {
+      if (const auto known = dictionaries->find(copy->dictionary.get()); known != dictionaries->end()) made = known->second;
+    }
+    if (made == nullptr) {
+      made = KeptWith(*copy->dictionary, kept, dictionaries);
+      if (dictionaries != nullptr) dictionaries->emplace(copy->dictionary.get(), made);
+    }
+    copy->dictionary = std::move(made);
+  }
   return copy;
 }
 
 }  // namespace detail
 
+using detail::KeptDictionaries;
+
 /// The same batch, whose buffers keep `kept` alive: what counts their memory, say, for as long as anyone has them.
-inline std::shared_ptr<arrow::RecordBatch> KeptWith(const arrow::RecordBatch& batch, const std::shared_ptr<const void>& kept) {
+///
+/// With `dictionaries`, batches that share a dictionary still share one, which spares an IPC writer from comparing its
+/// values. Every use of one such map must have the same `kept`, and the dictionaries it was made of must outlive it.
+inline std::shared_ptr<arrow::RecordBatch> KeptWith(const arrow::RecordBatch& batch, const std::shared_ptr<const void>& kept,
+                                                    KeptDictionaries* dictionaries = nullptr) {
   arrow::ArrayDataVector columns;
   columns.reserve(static_cast<size_t>(batch.num_columns()));
-  for (const auto& column : batch.column_data()) columns.push_back(detail::KeptWith(*column, kept));
+  for (const auto& column : batch.column_data()) columns.push_back(detail::KeptWith(*column, kept, dictionaries));
   return arrow::RecordBatch::Make(batch.schema(), batch.num_rows(), std::move(columns));
 }
 
@@ -212,7 +231,9 @@ class BufferLedger {
   template <typename Visitor>
   void Each(const arrow::ArrayData& data, Visitor& visitor) const {
     for (const auto& buffer : data.buffers) {
-      if (buffer != nullptr && buffer->is_cpu() && buffer->size() > 0) visitor(whole_ ? WholeOf(*buffer) : *buffer);
+      if (buffer == nullptr || !buffer->is_cpu()) continue;
+      const auto& counted = whole_ ? WholeOf(*buffer) : *buffer;
+      if (counted.size() > 0) visitor(counted);
     }
     for (const auto& child : data.child_data) {
       if (child != nullptr) Each(*child, visitor);
@@ -433,21 +454,33 @@ class Collector {
     return 0;
   }
 
-  /// The same rows in buffers of their own. With a dictionary of their own too, if it is still a driver's and nothing else
-  /// that is kept has it: it would keep all the memory of the batch for these few rows.
+  /// `data` with dictionaries of its own at every depth, for those that are still a driver's.
+  arrow::Result<std::shared_ptr<arrow::ArrayData>> WithOwnDictionaries(const arrow::ArrayData& data) const {
+    auto copy = data.Copy();
+    for (auto& child : copy->child_data) {
+      ARROW_ASSIGN_OR_RAISE(child, WithOwnDictionaries(*child));
+    }
+    if (auto values = copy->dictionary; values != nullptr) {
+      const auto alone = arrow::RecordBatch::Make(arrow::schema({arrow::field("", values->type)}), values->length, {values});
+      if (BufferLedger{true}.Additional(*alone, [this](const arrow::Buffer& buffer) { return IsForeign(buffer, pool_); }) > 0) {
+        ARROW_ASSIGN_OR_RAISE(const auto own, arrow::Concatenate({arrow::MakeArray(values)}, pool_));
+        values = own->data();
+      }
+      ARROW_ASSIGN_OR_RAISE(copy->dictionary, WithOwnDictionaries(*values));
+    }
+    return copy;
+  }
+
+  /// The same rows in buffers of their own. With dictionaries of their own too, if they are still a driver's: they would
+  /// keep all the memory of the batch for these few rows.
   arrow::Result<std::shared_ptr<arrow::RecordBatch>> Copy(const arrow::RecordBatch& batch) const {
     arrow::ArrayVector columns;
     columns.reserve(static_cast<size_t>(batch.num_columns()));
     for (const auto& column : batch.columns()) {
       ARROW_ASSIGN_OR_RAISE(auto copy, arrow::Concatenate({column}, pool_));
-      if (const auto& values = copy->data()->dictionary; values != nullptr && origin_ == Origin::kDriver) {
-        const auto alone = arrow::RecordBatch::Make(arrow::schema({arrow::field("", values->type)}), values->length, {values});
-        if (ledger_.Additional(*alone) > 0 && foreign_.Additional(*alone, [this](const arrow::Buffer& buffer) { return IsForeign(buffer, pool_); }) > 0) {
-          auto data = copy->data()->Copy();
-          ARROW_ASSIGN_OR_RAISE(const auto own, arrow::Concatenate({arrow::MakeArray(values)}, pool_));
-          data->dictionary = own->data();
-          copy = arrow::MakeArray(std::move(data));
-        }
+      if (origin_ == Origin::kDriver) {
+        ARROW_ASSIGN_OR_RAISE(auto data, WithOwnDictionaries(*copy->data()));
+        copy = arrow::MakeArray(std::move(data));
       }
       columns.push_back(std::move(copy));
     }
