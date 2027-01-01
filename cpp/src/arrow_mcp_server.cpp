@@ -4362,7 +4362,8 @@ class Server {
     for (const auto& id : ids) {
       if (std::find(sources.begin(), sources.end(), id) == sources.end()) sources.push_back(id);
     }
-    return Answer(call, {}, std::move(*fetched), preview_rows, max_rows, fetched->remark + remark, sources);
+    remark.insert(0, fetched->remark);  // before the result is given away: in which order arguments are made is up to the compiler
+    return Answer(call, {}, std::move(*fetched), preview_rows, max_rows, remark, sources);
   }
 
   /// Whether a table has the columns that a description of it needs, and with types that this can read.

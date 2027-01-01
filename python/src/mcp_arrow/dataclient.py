@@ -53,6 +53,18 @@ class DataResult:
         return self._owner.read(self.envelope)
 
 
+def _texts(value: Any) -> Iterator[str]:
+    """Every text in the arguments of a tool: a tool can take handles in a list, or by name in an object."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        for each in value.values():
+            yield from _texts(each)
+    elif isinstance(value, (list, tuple)):
+        for each in value:
+            yield from _texts(each)
+
+
 class DataClient(ClientExtension):
     """Advertises the data plane to servers, and fetches what their handles point to.
 
@@ -97,8 +109,8 @@ class DataClient(ClientExtension):
     ) -> DataResult:
         """Calls a tool, telling the server what this client can fetch.
 
-        A handle in the arguments that came from another server is passed along with its descriptor, so the two
-        servers move the data between themselves and it never passes through this program.
+        A handle in the arguments that came from another server, at any depth, is passed along with its descriptor, so
+        the two servers move the data between themselves and it never passes through this program.
 
         Args:
             key: Where the result keeps its rows when the server sends them inline.
@@ -108,8 +120,8 @@ class DataClient(ClientExtension):
         meta: dict[str, Any] = {**(options.pop("meta", None) or {}), EXT: self.offer}
         foreign = {
             value: known[0]
-            for value in (arguments or {}).values()
-            if isinstance(value, str) and (known := self._known.get(value)) is not None and known[1]() is not client
+            for value in _texts(arguments or {})
+            if (known := self._known.get(value)) is not None and known[1]() is not client
         }
         if foreign:
             meta[INPUTS_META] = foreign

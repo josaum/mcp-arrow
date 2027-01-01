@@ -12,8 +12,11 @@ import pyarrow.ipc
 import pyarrow.parquet
 import pytest
 from conftest import EXT, text_of
+from mcp import Client
+from mcp_arrow import DataClient
 from test_databases import HANDED, answers_to, numbers, until  # noqa: F401
 from test_limits import peer  # noqa: F401: a fixture
+from test_server_dataplane import stdio
 
 RELEASE = "io.github.josaum/arrow/release"
 
@@ -128,6 +131,26 @@ def test_a_table_of_another_server(server, peer):  # noqa: F811
     mine = of_sql(server, "select 2 as k")
     made = server.ok("query_handles", {"tables": {"mine": mine, "theirs": HANDED}, "sql": "select v from mine join theirs using (k)"}, meta=other.meta)
     assert '{"v":"two"}' in text_of(made)
+
+
+@pytest.mark.anyio
+async def test_tables_of_two_servers_through_a_client():
+    """The client knows which server each handle is from, and passes on how to get what the other one has."""
+    arrow = DataClient()
+    async with Client(stdio(), extensions=[arrow]) as one, Client(stdio(), extensions=[arrow]) as other:
+        names = await arrow.call_tool(one, "query_database", {"uri": "sqlite://", "sql": "select 1 as id, 'ann' as name union all select 2, 'bo'"})
+        sums = await arrow.call_tool(other, "query_database", {"uri": "sqlite://", "sql": "select 2 as id, 7.5 as amount"})
+        joined = await arrow.call_tool(other, "query_handles", {"tables": {"names": names.handle, "sums": sums.handle}, "sql": "select name, amount from names join sums using (id)"})
+        assert not joined.result.is_error, joined.result.content[0].text
+        assert '{"name":"bo","amount":7.5}' in joined.result.content[0].text
+
+
+def test_what_is_to_be_known_of_a_result_is_said(server):
+    """The driver gives these numbers as negative ones. In which order a compiler takes the result and that sentence made the sentence disappear."""
+    handle = of_sql(server, "select 1 as n")
+    sql = "create table big (x uhugeint); insert into big values (170141183460469231731687303715884105728) returning x"
+    said = text_of(server.ok("query_handles", {"tables": {"t": handle}, "sql": sql}))
+    assert "There are negative numbers of 38 digits in x" in said, said
 
 
 def test_its_tables_stay_until_it_has_run(server):

@@ -89,6 +89,27 @@ describe.skipIf(!linux).each(Object.keys(links))('data plane, control channel: %
   });
 });
 
+describe('handles of another server', () => {
+  it('passes on their descriptors, wherever they are in the arguments', async () => {
+    const arrow = new DataClient(), sent: any[] = [];
+    const ids = [newHandleId(), newHandleId(), newHandleId()];
+    const answering = (handleId?: string) => ({
+      callTool: async (params: any) => {
+        sent.push(params);
+        const transport = { kind: 'flight', endpoints: [{ ticketBase64: 'dA==', locations: ['grpc://127.0.0.1:1'] }] };
+        return { content: [], ...(handleId && { _meta: { [EXT]: { version: '1.0.0', handleId, format: { ipcFraming: 'stream', compression: 'none' }, lease: { expiresAt: '2100-01-01T00:00:00Z' }, transport } } }) };
+      },
+    }) as any;
+    for (const id of ids) await arrow.callTool(answering(id), { name: 'make' });
+    const other = answering();
+    await arrow.callTool(other, { name: 'join', arguments: { one: ids[0], tables: { a: ids[1], b: 'not a handle' }, list: [{ deep: ids[2] }], when: null, n: 3 } });
+    const passed = Object.values(sent.at(-1)._meta).find((each: any) => each[ids[0]!]) as any;
+    expect(Object.keys(passed).sort()).toEqual([...ids].sort());
+    await arrow.callTool(other, { name: 'join', arguments: { tables: { b: 'not a handle' } } });
+    expect(Object.keys(sent.at(-1)._meta)).toEqual([EXT]);
+  });
+});
+
 describe.skipIf(!linux)('leases and checks', () => {
   it('frees what nobody released, and everything on close', async () => {
     const plane = new DataPlane({ leaseSeconds: 0.15 });
