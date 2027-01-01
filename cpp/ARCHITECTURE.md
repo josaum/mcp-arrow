@@ -92,26 +92,41 @@ Almost everything is in one translation unit, `src/arrow_mcp_server.cpp`, divide
 
 **The allow-list is compared as text, conservatively.** A URI is refused if it is not written plainly enough to check (`..`, percent-escapes of separators) or carries a parameter that could redirect it. Relative entries are made absolute at start; entries containing `..` are refused. The cost is that some harmless spellings are refused.
 
-**Parquet and Arrow files are read by the server's own loop, not Arrow's scanner.** The scanner reads ahead by row count regardless of size. Reading batch by batch lets the memory limit apply; it costs code that Arrow would otherwise provide. CSV is still read through Arrow's scanner, and its batches are allocated outside the server's pool.
+**Parquet and Arrow files are read by the server's own loop, not Arrow's scanner.** The scanner reads ahead by row count regardless of size. Reading batch by batch lets the memory limit apply; it costs code that Arrow would otherwise provide. CSV is still read through Arrow's scanner. Its batches are allocated outside the server's pool, and counted.
 
 **No encoder from JSON-LD, no shape validation.** The server describes tables and refuses contexts that would make readers drop data. It does not parse JSON-LD into Arrow or check SHACL.
 
 The README's "Notes on the design" lists further points, including the Arrow 27 workarounds.
 
-## Memory: what is bounded and what is not
+## Memory: one budget
 
-Two options bound data: `--max-result-bytes` for one result and `--max-held-bytes` for all handles. `BudgetPool` enforces their sum on what Arrow allocates through it, evicting old handles to make room.
+`--max-held-bytes` and `--max-result-bytes` add up to one budget, which `BudgetPool` keeps. Two things count in it:
 
-**Known gap.** The process takes more than that sum. Measured once on a 4-core Linux machine with limits of 100 MB and 430 MB:
+- **What Arrow allocates through it**, which is what files are read into.
+- **Accounts** (`mcp::results::Account`) for what is allocated elsewhere: shared memory before it is created, CSV batches, dictionaries of a driver, and what DuckDB may take (`Engines`).
 
-| Situation | Peak resident memory |
-|---|---|
-| Idle, no driver loaded | 41 MB |
-| One client scanning files | about 1.1 GB |
-| A 20M-row sort in DuckDB | about 1.4 GB |
-| Ten calls at once, shared memory | 1.6 to 1.8 GB |
+Rows of a driver are copied into the pool batch by batch (`TakeOver`). That costs a few percent of a query. It makes the count exact and lets the driver's memory go, which for DuckDB is 1.4 times what its rows need.
 
-The causes found were DuckDB's own working memory, Arrow's allocator (huge pages and freed memory it keeps), database results and shared-memory copies that are outside the pool, and tables that are still being fetched. Work on a single enforced ceiling is in progress; until it lands, the README's advice to allow two to three times the sum stands.
+When something does not fit, the oldest handles that nobody is fetching are dropped. If that is not enough, the call is refused. It is not queued: a call that waits holds what it has, and several that wait for each other would never end.
+
+**What is free has to go back.** An allocator keeps freed memory in a heap for each thread, where neither another thread nor shared memory can use it. `Trimmer` gives it back a second after things are quiet, and at once when the process is larger than its budget and half of what is set aside for the process itself. Arrow's own allocator kept the most, so the system's is used.
+
+**What is set aside** for the process itself is 256 MiB: 118 MB for the program and three drivers, 64 MB each for SQLite and for the first DuckDB, and what is left for batches on their way.
+
+`cpp/tests/memory_profile.py` measures twenty ways to use the server. With a budget of 530 MB (798 MB with what is set aside), before and after this design, on a 4-core Linux machine:
+
+| Situation | Before | Now |
+|---|---|---|
+| One client scanning Parquet | 1,128 MB | 600 MB |
+| A 20M-row sort in DuckDB | 1,408 MB | 196 MB, and refused |
+| Ten DuckDB calls, shared memory | 1,845 MB | up to 726 MB, and most of them refused |
+| Ten Parquet scans, shared memory | 1,382 MB | 707 MB |
+
+The most that any of the twenty took in several runs was 750 MB. CI fails when one of them takes more than the 798 MB.
+
+A server that has run for a while is full of handles, so little of the budget is free. What a scan may read ahead is therefore an eighth of all of it, or half of what is free if that is less. An eighth of what is free made every scan on a full server read one piece after the other.
+
+Not in the budget: one batch for each call before the server has it, the memory of drivers written in Go under load, and a DuckDB whose profile names its own limit.
 
 ## Cancellation and shutdown
 

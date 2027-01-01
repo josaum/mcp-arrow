@@ -19,7 +19,7 @@ import pyarrow.flight as flight
 import pyarrow.ipc
 import pyarrow.parquet
 import pytest
-from conftest import BINARY, EXT, INPUTS, text_of
+from conftest import BINARY, EXT, INPUTS, SIZES_TELL, text_of
 from mcp_arrow.envelope import file_digest
 from mcp_arrow.fetch import fetch
 from test_databases import Relay, postgresql, producer  # noqa: F401
@@ -231,7 +231,7 @@ def test_memory_of_handles_that_are_gone_goes_back(start, tmp_path, source, endi
     idle = resident(server)
     made = [make(3_600_000) for _ in range(5)]  # the first of them has to go for the last
     full = resident(server)
-    assert full > idle + 300, (idle, full)
+    assert full > idle + 300 or not SIZES_TELL, (idle, full)
     gone(made[1:])
     # Four fifths of it at least. How near it comes to what it was depends on the allocator: with Arrow's own it is within
     # 15% and 8 MB, with glibc's the end of each thread's heap stays, which was up to 48 MB here.
@@ -239,7 +239,7 @@ def test_memory_of_handles_that_are_gone_goes_back(start, tmp_path, source, endi
 
     def back() -> bool:
         seen.append(resident(server))
-        return seen[-1] <= most
+        return seen[-1] <= most or not SIZES_TELL
 
     try:
         until(back, seconds=10, pause=0.25)
@@ -257,11 +257,21 @@ def test_duckdb_has_a_share_of_the_memory_and_no_more(start, tmp_path, need, mon
         server = start("--max-result-bytes", 100_000_000, "--allow", allowed, everything=False)
         for uri in ("duckdb://", f"duckdb://{tmp_path}/own.duckdb"):
             said = server.refused("query_database", {"uri": uri, **sort}, timeout=300)
-            assert "Out of Memory Error" in said and "This server gives DuckDB 100.0 MB for a call (--max-result-bytes" in said, said
+            assert "Out of Memory Error" in said and "This server gave DuckDB 100.0 MB for this call" in said and "\n" not in said, said
             assert '{"answer":42}' in text_of(server.ok("query_database", {"uri": uri, "sql": "select 42 as answer"}))
             assert '{"setting":"memory_limit=95.3 MiB"}\n{"setting":"temp_directory="}' in text_of(server.ok("query_database", {"uri": uri, "sql": settings}))
-        assert resident(server, "VmHWM") < 400, resident(server, "VmHWM")  # 95 MB of it are the server and DuckDB with nothing to do
+        assert resident(server, "VmHWM") < 400 or not SIZES_TELL, resident(server, "VmHWM")  # 95 MB of it are the server and DuckDB with nothing to do
         assert [name for name in os.listdir(tmp_path) if name.endswith(".tmp")] == []
+
+    # SQL cannot give it more, or a directory: that is what its own error says to do.
+    for sql in ("set memory_limit = '90GB'; select 1", "SET GLOBAL \"max_memory\" = '90GB'", "pragma temp_directory='/tmp'", "select 1; reset memory_limit"):
+        assert "is for this server to say" in server.refused("query_database", {"uri": "duckdb://", "sql": sql}), sql
+    for sql in ("set threads = 1; select 42 as answer", "select 42 as answer, 'set memory_limit' as said"):
+        assert '"answer":42' in text_of(server.ok("query_database", {"uri": "duckdb://", "sql": sql})), sql
+    # Calls that open one file at one time have one database there. Its limit is theirs together, and not in each other's way.
+    calls = [server.post("tools/call", {"name": "query_database", "arguments": {"uri": f"duckdb://{tmp_path}/own.duckdb", "sql": "select count(*) as n from range(3000000) t(i)"}}) for _ in range(6)]
+    answers = {answer["id"]: answer["result"] for answer in (server.read(60) for _ in calls)}
+    assert all('{"n":3000000}' in text_of(answers[call]) for call in calls), answers
 
     # Behind a profile it is the same DuckDB. What the profile says about its memory is the operator's, and stays.
     (tmp_path / "lake.toml").write_text('profile_version = 1\ndriver = "duckdb"\n\n[Options]\npath = ":memory:"\n')
@@ -275,20 +285,21 @@ def test_duckdb_has_a_share_of_the_memory_and_no_more(start, tmp_path, need, mon
 
 def test_sqlite_has_a_share_of_the_memory_and_no_more(start, tmp_path):
     """A database in memory is all in memory, and one statement can put into it whatever it likes. SQLite counts what it has taken, for all its connections together."""
-    server = start("--max-result-bytes", 20_000_000)  # its share is that, and 64 MB at least
+    server = start("--max-result-bytes", 20_000_000)  # SQLite has 64 MB, whatever that says
     fill = "create table t as with recursive n(i) as (select 0 union all select i + 1 from n limit 300) select i, randomblob(1000000) as b from n"  # 300 MB
     said = server.refused("query_database", {"uri": "sqlite://", "sql": fill})
-    assert "out of memory" in said and "This server gives SQLite 64.0 MB for all that it does at one time (--max-result-bytes" in said, said
+    assert "out of memory" in said and "This server gives SQLite 64.0 MB for all that it does at one time." in said, said
     assert '{"answer":42}' in text_of(server.ok("query_database", {"uri": "sqlite://", "sql": "select 42 as answer"}))
-    # A statement can ask for less. It cannot take the limit away, or raise it.
-    for sql in ("pragma hard_heap_limit = 0", "pragma hard_heap_limit = 4000000000", "pragma hard_heap_limit"):
-        assert '{"hard_heap_limit":64000000}' in text_of(server.ok("query_database", {"uri": "sqlite://", "sql": sql}))
+    # It is one limit for the process, and SQLite lets a statement lower it: no call could do anything then until the server is started again.
+    for sql in ("pragma hard_heap_limit = 1", "PRAGMA main.soft_heap_limit(1)"):
+        assert "is for this server to say" in server.refused("query_database", {"uri": "sqlite://", "sql": sql})
+    assert '{"hard_heap_limit":64000000}' in text_of(server.ok("query_database", {"uri": "sqlite://", "sql": "pragma hard_heap_limit"}))
     # A file is not in memory, but for the 2 MB of it that each connection keeps. The same rows go into one.
     stored = f"sqlite:///{tmp_path}/stored.db"
     assert "It returned no table." in text_of(server.ok("query_database", {"uri": stored, "sql": fill}))
     assert '{"cache_size":-2000}' in text_of(server.ok("query_database", {"uri": stored, "sql": "pragma cache_size"}))
     assert '{"rows":300,"bytes":300000000}' in text_of(server.ok("query_database", {"uri": stored, "sql": "select count(*) as rows, sum(length(b)) as bytes from t"}))
-    assert resident(server, "VmHWM") < 200, resident(server, "VmHWM")  # 45 MB of it are the server with nothing to do
+    assert resident(server, "VmHWM") < 200 or not SIZES_TELL, resident(server, "VmHWM")  # 45 MB of it are the server with nothing to do
 
 
 def test_scans_that_do_not_fit_side_by_side_take_turns(start, tmp_path):
@@ -304,14 +315,18 @@ def test_scans_that_do_not_fit_side_by_side_take_turns(start, tmp_path):
 
 
 def test_a_result_that_ends_for_want_of_memory(start, warehouse):
-    """It has fewer bytes than it may have, so the answer does not say that it was cut at that limit."""
+    """A question is refused when there is no memory for its rows, as a scan is. To show the first ones would depend on what else the server holds."""
     source = warehouse(1)
     # One batch, and 12 MB when this server has made it decimal128. A copy of 10 MB does not fit beside that.
     prices = pa.table({"price": pa.array(range(750_000), pa.int32()).cast(pa.decimal64(18, 0))})
     source.schema, source.do_get = prices.schema, lambda context, ticket: flight.RecordBatchStream(prices)
     server = start("--max-result-bytes", 10_000_000, "--max-held-bytes", 10_000_000)
-    found = server.ok("query_database", {"uri": f"flightsql://127.0.0.1:{source.port}", "sql": "select price"})
-    assert found["structuredContent"]["truncated"] is True and "the memory of this server is full" in text_of(found) and "limit" not in text_of(found)
+    asked = {"uri": f"flightsql://127.0.0.1:{source.port}", "sql": "select price"}
+    assert "more memory than the server allows (20.0 MB" in server.refused("query_database", asked)
+    assert server.ok("query_database", {**asked, "maxRows": 1000})["structuredContent"]["rowCount"] == 1000
+    # A statement that changes data has run. It is not said to have failed: the answer has no rows, or the first ones, and says why.
+    changed = server.ok("query_database", {**asked, "sql": "insert into prices values (1) returning price"})
+    assert changed["structuredContent"]["truncated"] is True and "the memory of this server is full" in text_of(changed) and "limit" not in text_of(changed)
 
 
 def test_descriptors_are_left_for_everything_else(start):

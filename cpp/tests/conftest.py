@@ -31,6 +31,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 BINARY = Path(os.environ.get("ARROW_MCP_SERVER") or ROOT / "cpp/build/arrow_mcp_server")
+# AddressSanitizer has an allocator of its own, which keeps what was freed to find uses of it. How large the process is says
+# nothing about the server then. Tests do all they do otherwise, and do not compare sizes.
+SIZES_TELL = not BINARY.exists() or b"__asan_init" not in BINARY.read_bytes()
 EXT = "io.github.josaum/arrow"
 INPUTS = EXT + "-inputs"
 MODERN = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}

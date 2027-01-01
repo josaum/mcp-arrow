@@ -85,8 +85,6 @@ DUCKDB = "select i as id, i * 1.5::double as x, 'row ' || i as name from range(8
 SQLITE = "with recursive n(i) as (select 0 union all select i + 1 from n limit 1000000) select i as id, i * 1.5 as x, printf('%0240d', i) as name from n"
 # To sort them, DuckDB keeps all rows in memory of its own, whatever the result is cut to afterwards.
 DUCKDB_SORT = "select i as id, hash(i) as h, 'row ' || i as name from range(20000000) t(i) order by h"
-# The same with DuckDB's own limit, which makes it sort on disk. That shows whose memory it was.
-DUCKDB_LIMIT = "set temp_directory = '{}'; set memory_limit = '300MB'; "
 
 
 def status(pid: int) -> dict:
@@ -125,6 +123,7 @@ class Probe:
         self.server = Raw(*LIMITS, env={"ARROW_MCP_MEMORY_TRACE": str(self.trace), **ALLOCATORS[allocator]})
         self.pid = self.server.process.pid
         self.handles: list[str] = []
+        self.refused = 0
         self.marks: dict[str, int] = {}
         self.outside: list[dict] = []
         self.over = threading.Event()
@@ -148,7 +147,12 @@ class Probe:
 
     # ---- calls
     def took(self, result: dict) -> dict:
-        assert not result.get("isError"), text_of(result)
+        """A result, or a refusal for want of memory, which is an answer as well. Anything else is a fault of this script."""
+        if result.get("isError"):
+            said = result["content"][0]["text"]
+            assert "more memory than the server allows" in said or "Out of Memory Error" in said, said
+            self.refused += 1
+            return result
         self.handles.append(result["structuredContent"]["handleId"])
         return result
 
@@ -319,11 +323,8 @@ def while_fetched(call_of):
     return run
 
 
-def sort(limited: bool):
-    def run(probe, data):
-        probe.call(*data.query("duckdb://", (DUCKDB_LIMIT.format(data.parquet.parent / "duckdb") if limited else "") + DUCKDB_SORT))
-
-    return run
+def sorts(data):
+    return data.query("duckdb://", DUCKDB_SORT)
 
 
 def parquet(data):
@@ -348,8 +349,8 @@ SCENARIOS = [
     ("csv x5", five(lambda data: data.scan(data.csv)), FILES, False),
     ("sqlite x5", five(sqlite), BOTH, True),
     ("duckdb x5", five(duckdb), BOTH, True),
-    ("duckdb sort", sort(False), BOTH, False),
-    ("duckdb sort, its limit 300", sort(True), ONE, False),
+    ("duckdb sort", lambda probe, data: probe.call(*sorts(data)), ONE, False),
+    ("10 at once duckdb sort", ten(sorts), ONE, False),
     ("10 at once parquet", ten(parquet), FILES, False),
     ("10 at once sqlite", ten(sqlite), BOTH, False),
     ("10 at once duckdb", ten(duckdb), BOTH, False),
@@ -415,7 +416,7 @@ class Run:
             "peak": kernel["VmHWM"], "sampled_peak": peak["rss"], "code": peak["file"], "idle": start["anon"], "shm": peak["shmem"], "idle_rss": start["rss"],
             "memfd": after(probe.outside, peak["t"])["memfd"], "with_shared": with_shared, "held": before(samples, marks["held"])["rss"], "thp": self.held.get("AnonHugePages"),
             "held_pss": self.held.get("Pss"), "after_1s": after(samples, marks["released"] + SECOND)["rss"],
-            "after_10s": after(samples, marks["released"] + 10 * SECOND)["rss"] if self.watch else None, "loaded": getattr(probe, "loaded", None),
+            "after_10s": after(samples, marks["released"] + 10 * SECOND)["rss"] if self.watch else None, "loaded": getattr(probe, "loaded", None), "refused": probe.refused,
         }
         if hook:
             arrow_in_malloc = peak["arrow"] if self.allocator == "system" else 0
@@ -431,7 +432,7 @@ class Run:
 
 # ------------------------------------------------------------------------------------------------ the table
 
-COLUMNS = [("peak", "peak"), ("x lim", None), ("peak+", "with_shared"), ("code", "code"), ("idle", "idle"), ("shm", "shm"), ("pool", "pool"), ("arrow+", "arrow_more"), ("malloc", "malloc"),
+COLUMNS = [("peak", "peak"), ("x lim", None), ("peak+", "with_shared"), ("no", None), ("code", "code"), ("idle", "idle"), ("shm", "shm"), ("pool", "pool"), ("arrow+", "arrow_more"), ("malloc", "malloc"),
            ("other", "other"), ("named", None), ("memfd", "memfd"), ("held", "held"), ("thp", "thp"), ("+1s", "after_1s"), ("+10s", "after_10s"),
            ("arrow~", "after_arrow"), ("arrow2~", "after_arrow_used"), ("malloc~", "after_malloc")]
 
@@ -439,6 +440,8 @@ COLUMNS = [("peak", "peak"), ("x lim", None), ("peak+", "with_shared"), ("code",
 def cell(row: dict, title: str, key) -> str:
     if title == "x lim":
         return f"{row['peak'] / (MAX_HELD + MAX_RESULT):.2f}"
+    if title == "no":
+        return str(row["refused"])
     if title == "named":
         return f"{100 * row['named']:.0f}%" if "named" in row else "-"
     value = row.get(key)
@@ -460,6 +463,7 @@ def main() -> int:
     parser.add_argument("--json", help="write every number to this file as well")
     parser.add_argument("--only", nargs="*", help="run only the scenarios whose names contain one of these")
     parser.add_argument("--allocator", choices=list(ALLOCATORS), nargs="*", default=list(ALLOCATORS))
+    parser.add_argument("--ceiling", type=int, metavar="BYTES", help="fail if a server as it is took more than that in any scenario, sealed shared memory included")
     parser.add_argument("--jobs", type=int, default=2, help="how many scenarios run side by side (default 2)")
     options = parser.parse_args()
     if not BINARY.exists():
@@ -530,6 +534,14 @@ def main() -> int:
     print(f"{len(rows)} runs, {options.jobs} at a time; input of {data.bytes / MB:.0f} MB written in {made:.0f} s; {time.monotonic() - started:.0f} s in all.")
     if options.json:
         Path(options.json).write_text(json.dumps(rows, indent=1))
+    if options.ceiling:
+        most = {row["scenario"]: max(row["peak"], row["with_shared"] or 0) for row in rows if row["allocator"] == "system"}
+        over = {name: taken for name, taken in most.items() if taken > options.ceiling}
+        worst = max(most, key=most.get)
+        print(f"The ceiling is {options.ceiling / MB:.0f} MB. {len(over)} of {len(most)} scenarios took more. The most was {most[worst] / MB:.0f} MB, by {worst!r}.")
+        for name, taken in over.items():
+            print(f"  {name}: {taken / MB:.0f} MB")
+        return 1 if over else 0
     return 0
 
 

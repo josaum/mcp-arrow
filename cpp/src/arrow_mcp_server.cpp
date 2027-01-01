@@ -136,6 +136,7 @@ using mcp::results::Collector;
 using mcp::results::Fetched;
 using mcp::results::Limits;
 using mcp::results::OrderedParts;
+using mcp::results::Origin;
 
 constexpr std::string_view kServerName = "arrow-mcp-hyperplane";
 constexpr std::string_view kServerVersion = ARROW_MCP_SERVER_VERSION;
@@ -476,6 +477,27 @@ class Trimmer {
     return *trimmer;
   }
 
+  /// How much the process may have before what is free has to go at once: what its data may take, and half of what is set
+  /// aside for the process itself.
+  void Limit(int64_t data) { most_ = data + kProvisionalFixedOverheadBytes / 2; }
+
+  /// Shared memory that handles have, which goes back by itself and counts in what the process has.
+  void Shared(int64_t bytes) { shared_ += bytes; }
+
+  /// So much more is about to be taken. An allocator keeps what was freed in a heap for each thread, and neither another
+  /// thread nor shared memory can have it from there, so a server can be far larger than what it uses. This looks at how
+  /// large it is for every 8 MB, which takes microseconds, and gives back what is free when that is too much. That does not
+  /// help when all of it is in use, and then it is not tried again before there are 32 MB more.
+  void Taking(int64_t bytes) {
+    if (taken_.fetch_add(bytes) + bytes < kLook) return;
+    taken_ = 0;
+    if (Resident() + shared_ + bytes <= std::max(most_.load(), tried_.load())) return;
+    const std::unique_lock lock(giving_, std::try_to_lock);
+    if (!lock.owns_lock()) return;  // another thread is doing it
+    GiveBack();
+    tried_ = Resident() + shared_ + 4 * kLook;
+  }
+
   /// Something may have been freed: a handle has gone, or a call has ended. Costs next to nothing.
   void Freed() {
     ++freed_;
@@ -484,27 +506,7 @@ class Trimmer {
     wake_.notify_all();
   }
 
-  /// The threads that calls run on, which take memory from the pool as Arrow's do. To be called before any of them does.
-  void Watch(arrow::internal::Executor* workers) { threads_[2].executor = workers; }
-
-  /// The thread that calls this takes memory from Arrow's pool. See EachThread.
-  void Allocates() {
-    thread_local bool known = false;
-    if (known) return;
-    known = true;
-    for (Threads& each : threads_) {
-      arrow::internal::Executor* const executor = each.executor.load();
-      each.count += executor != nullptr && executor->OwnsThisThread() ? 1 : 0;
-    }
-  }
-
  private:
-  /// Threads that never end, and how many of them have taken memory from the pool.
-  struct Threads {
-    std::atomic<arrow::internal::Executor*> executor;
-    std::atomic<int> count{0};
-  };
-
   Trimmer() {
     try {
       std::thread([this] { Run(); }).detach();
@@ -512,10 +514,24 @@ class Trimmer {
     }
   }
 
+  static void GiveBack() {
+    arrow::default_memory_pool()->ReleaseUnused();
+#if defined(__GLIBC__)
+    ::malloc_trim(0);
+#endif
+  }
+
+  /// What the process has for itself, from the kernel: not its code, and not shared memory, which is counted apart.
+  static int64_t Resident() {
+    long pages = 0, shared = 0;
+    if (std::FILE* const file = std::fopen("/proc/self/statm", "re"); file != nullptr) {
+      if (std::fscanf(file, "%*d %ld %ld", &pages, &shared) != 2) pages = shared = 0;
+      std::fclose(file);
+    }
+    return static_cast<int64_t>(pages - shared) * ::sysconf(_SC_PAGESIZE);
+  }
+
   void Run() {
-    // mimalloc has nothing to give back for a thread that never took anything from it.
-    arrow::MemoryPool* const pool = arrow::default_memory_pool();
-    if (uint8_t* first = nullptr; pool->Allocate(64, &first).ok()) pool->Free(first, 64);
     std::unique_lock lock(mutex_);
     while (true) {
       wake_.wait(lock, [this] { return pending_.load(); });
@@ -528,55 +544,15 @@ class Trimmer {
       }
       pending_ = false;
       lock.unlock();
-      if (pool->backend_name() == "mimalloc") EachThread();
-      pool->ReleaseUnused();
-#if defined(__GLIBC__)
-      ::malloc_trim(0);
-#endif
+      GiveBack();
       lock.lock();
     }
   }
 
-  /// mimalloc keeps memory for the thread that took it, and only that thread gives it back: a column that one of Arrow's
-  /// threads has read stays with it when another thread frees the handle. So each of these threads is asked. A thread
-  /// that has done its part waits for the others, or the first one free would do the part of all. Threads that are busy
-  /// come to it when they are free, and nobody waits for them.
-  ///
-  /// Arrow's threads for computing are few, and all of them are asked: Arrow takes memory there that this program does not
-  /// see. Of the threads for I/O there can be hundreds. As many are asked as have taken memory from the pool, and Arrow
-  /// does not say which ones they are, so some of those may be left out.
-  void EachThread() {
-    struct Round {
-      std::mutex mutex;
-      std::condition_variable turned;
-      int wanted = 0, begun = 0, done = 0;
-    };
-    const auto round = std::make_shared<Round>();
-    std::unique_lock lock(round->mutex);
-    try {
-      for (Threads& each : threads_) {
-        arrow::internal::Executor* const executor = each.executor.load();
-        if (executor == nullptr) continue;
-        for (int left = &each == threads_.data() ? executor->GetCapacity() : each.count.load(); left > 0; --left) {
-          const Status spawned = executor->Spawn([round] {
-            arrow::default_memory_pool()->ReleaseUnused();
-            std::unique_lock turn(round->mutex);
-            ++round->begun;
-            round->turned.notify_all();
-            round->turned.wait_for(turn, kHeld, [&round] { return round->begun >= round->wanted; });
-            ++round->done;
-            round->turned.notify_all();
-          });
-          round->wanted += spawned.ok() ? 1 : 0;
-        }
-      }
-    } catch (const std::system_error&) {  // Arrow wanted another thread for it, and there are no more
-    }
-    round->turned.wait_for(lock, kWaited, [&round] { return round->done >= round->wanted; });
-  }
-
-  static constexpr std::chrono::milliseconds kQuiet{1000}, kLatest{5000}, kHeld{20}, kWaited{200};
-  std::array<Threads, 3> threads_{{{arrow::internal::GetCpuThreadPool()}, {arrow::io::default_io_context().executor()}, {nullptr}}};
+  static constexpr std::chrono::milliseconds kQuiet{1000}, kLatest{5000};
+  static constexpr int64_t kLook = 8 << 20;
+  std::atomic<int64_t> most_{std::numeric_limits<int64_t>::max()}, tried_{0}, taken_{0}, shared_{0};
+  std::mutex giving_;
   std::atomic<uint64_t> freed_{0};
   std::atomic<bool> pending_{false};
   std::mutex mutex_;
@@ -608,7 +584,6 @@ class BudgetPool final : public arrow::MemoryPool {
   }
 
   Status Allocate(int64_t size, int64_t alignment, uint8_t** out) override {
-    Trimmer::Instance().Allocates();
     if (!Reserve(size)) return Refuse(size);
     const Status status = inner_->Allocate(size, alignment, out);
     if (!status.ok()) budget_->used_ -= size;
@@ -628,8 +603,19 @@ class BudgetPool final : public arrow::MemoryPool {
     budget_->used_ -= size;
   }
 
+  /// An account for memory that does not come from this pool and counts against its limit all the same: shared memory, what
+  /// a driver has allocated, what a database in this process may take. Handles go for it as they do for the pool.
+  std::shared_ptr<mcp::results::Account> Open() { return std::make_shared<Elsewhere>(this); }
+
+  [[nodiscard]] int64_t limit() const { return limit_; }
+
   /// What can be allocated before anything has to go.
   [[nodiscard]] int64_t unused() const { return std::max<int64_t>(limit_ - budget_->used_, 0); }
+
+  /// What one scan may have read ahead: an eighth of everything, or half of what is unused if that is less. A server that
+  /// has run for a while is full of handles. An eighth of what is unused would then be next to nothing, and every scan
+  /// would read one piece after the other.
+  [[nodiscard]] int64_t for_reading_ahead() const { return std::min(limit_ / 8, unused() / 2); }
 
   int64_t bytes_allocated() const override { return budget_->used_.load(); }
   int64_t max_memory() const override { return inner_->max_memory(); }
@@ -638,6 +624,21 @@ class BudgetPool final : public arrow::MemoryPool {
   std::string backend_name() const override { return inner_->backend_name(); }
 
  private:
+  class Elsewhere final : public mcp::results::Account {
+   public:
+    explicit Elsewhere(BudgetPool* pool) : pool_(pool) {}
+    ~Elsewhere() override { pool_->budget_->used_ -= bytes_; }
+    Status Grow(int64_t bytes) override {
+      if (!pool_->Reserve(bytes)) return pool_->Refuse(bytes);
+      bytes_ += bytes;
+      return Status::OK();
+    }
+
+   private:
+    BudgetPool* const pool_;
+    std::atomic<int64_t> bytes_{0};
+  };
+
   /// Counts for itself, or together with `other`.
   explicit BudgetPool(BudgetPool* other) : budget_(other == nullptr ? this : other) {}
 
@@ -650,6 +651,7 @@ class BudgetPool final : public arrow::MemoryPool {
         if (make_room_ == nullptr || !make_room_(missing)) return false;
         used = budget_->used_.load();
       } else if (budget_->used_.compare_exchange_weak(used, used + size)) {
+        Trimmer::Instance().Taking(size);
         return true;
       }
     }
@@ -657,7 +659,7 @@ class BudgetPool final : public arrow::MemoryPool {
 
   Status Refuse(int64_t size) const {
     return Status::OutOfMemory("Reading this would take more memory than the server allows (", HumanBytes(limit_.load()),
-                               " for all scans together; ", HumanBytes(size), " more was asked for). Ask for fewer columns or rows.");
+                               " for all that it holds and reads at one time; ", HumanBytes(size), " more was asked for). Ask for fewer columns or rows.");
   }
 
   arrow::MemoryPool* const inner_ = arrow::default_memory_pool();
@@ -665,6 +667,52 @@ class BudgetPool final : public arrow::MemoryPool {
   std::atomic<int64_t> used_{0};
   std::atomic<int64_t> limit_{std::numeric_limits<int64_t>::max()};
   std::function<bool(int64_t)> make_room_;
+};
+
+/// What DuckDB may take in this process, which has one database in it for each call.
+///
+/// DuckDB says nothing of what it takes and has to be told its limit when it opens, so the limit is set aside in BudgetPool
+/// until the call ends. All databases together get half of the budget, so that there is some for rows and for files. The first
+/// gets as much of that as one result may have, and one that opens while others are open half of what is left of it. No
+/// handle has to go for that. Every database gets 64 MB: with less DuckDB cannot read a CSV file or make a table of a
+/// million rows. Handles go for these, and a call is refused if that is not enough. Those of the first one are in what is
+/// set aside for the process itself.
+class Engines {
+ public:
+  static constexpr int64_t kLeast = 64'000'000;
+
+  struct Share {
+    std::shared_ptr<mcp::results::Account> account = BudgetPool::Instance()->Open();
+    int64_t bytes = kLeast;
+    std::atomic<int64_t>* taken = nullptr;
+    ~Share() {
+      if (taken != nullptr) *taken -= bytes;
+    }
+  };
+
+  /// A share for the database in `file`, or for one in memory if that is empty. Calls that open one file at one time have
+  /// one database there, with one limit, so they have one share.
+  Result<std::shared_ptr<const Share>> Take(const std::string& file, int64_t most) {
+    const std::lock_guard lock(mutex_);
+    std::erase_if(files_, [](const auto& each) { return each.second.expired(); });
+    if (!file.empty()) {
+      if (auto shared = files_[file].lock()) return shared;
+    }
+    auto share = std::make_shared<Share>();
+    const int64_t taken = taken_, left = BudgetPool::Instance()->limit() / 2 - taken;
+    if (taken > 0) ARROW_RETURN_NOT_OK(share->account->Grow(kLeast));
+    const int64_t more = std::min({most, taken > 0 ? left / 2 : left, kLeast + BudgetPool::Instance()->unused()}) - kLeast;
+    if (more > 0 && share->account->Grow(more).ok()) share->bytes += more;
+    taken_ += share->bytes;
+    share->taken = &taken_;
+    if (!file.empty()) files_[file] = share;
+    return share;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::map<std::string, std::weak_ptr<const Share>> files_;
+  std::atomic<int64_t> taken_{0};
 };
 
 // ============================================================================================ handles
@@ -677,7 +725,7 @@ struct Handle {
   int64_t rows = 0;
   bool truncated = false;  // the source had more rows than these
   int64_t bytes = 0;  // what this handle keeps in memory
-  bool pooled = false;  // and that memory came from BudgetPool
+  std::shared_ptr<mcp::results::Account> account;  // counts what of that did not come from BudgetPool
   // Sealed shared memory, when the calling client could map it. `batches` then point into it.
   int memfd = -1;
   std::string token;  // 16 random bytes; whoever sends them to the claim socket gets the descriptor
@@ -687,7 +735,10 @@ struct Handle {
   Handle(const Handle&) = delete;
   Handle& operator=(const Handle&) = delete;
   ~Handle() {
-    if (memfd >= 0) ::close(memfd);  // clients that mapped the memory keep their pages
+    if (memfd >= 0) {
+      ::close(memfd);  // clients that mapped the memory keep their pages
+      Trimmer::Instance().Shared(-bytes);
+    }
     Trimmer::Instance().Freed();
   }
 };
@@ -719,6 +770,14 @@ Result<int64_t> WriteIpcFile(const std::shared_ptr<arrow::Schema>& schema, const
 Status ShareSealed(Handle& handle) {
   arrow::io::MockOutputStream counter;
   ARROW_ASSIGN_OR_RAISE(const int64_t size, WriteIpcFile(handle.schema, handle.batches, &counter));
+  auto account = BudgetPool::Instance()->Open();
+  ARROW_RETURN_NOT_OK(account->Grow(size));  // next to the table, which goes when this has been written
+  // Counted before it is there: several of these may be written at one time.
+  struct Counted {
+    int64_t bytes;
+    explicit Counted(int64_t size) : bytes(size) { Trimmer::Instance().Shared(bytes); }
+    ~Counted() { Trimmer::Instance().Shared(-bytes); }
+  } counted{size};
 
   int fd = ::memfd_create("mcp-arrow", MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL);
   if (fd < 0 && errno == EINVAL) fd = ::memfd_create("mcp-arrow", MFD_CLOEXEC | MFD_ALLOW_SEALING);  // kernels before 6.3
@@ -770,8 +829,9 @@ Status ShareSealed(Handle& handle) {
   handle.schema = reader->schema();
   handle.batches = std::move(shared);
   handle.bytes = size;
-  handle.pooled = false;
+  handle.account = std::move(account);
   handle.memfd = std::exchange(closer.fd, -1);
+  counted.bytes = 0;  // ~Handle takes it back
   return Status::OK();
 }
 #endif  // __linux__
@@ -884,13 +944,13 @@ class HandleStore {
     return static_cast<int64_t>(tokens_.size()) >= max_descriptors_;
   }
 
-  /// Frees the oldest handles whose memory counts in BudgetPool, until that is `size` bytes. If all of them are not
+  /// Frees the oldest handles, until that is `size` bytes. If all of them are not
   /// enough, those count as well that a client has stopped fetching. If that is not enough either, or nearly all are in
   /// use, it frees none and returns false.
   bool MakeRoom(int64_t size) {
     std::vector<std::shared_ptr<const Handle>> dropped;  // freed after the lock is released
     std::unique_lock lock(mutex_);
-    const auto idle = [](const Entry& entry) { return entry.handle->pooled && entry.handle.use_count() == 1; };
+    const auto idle = [](const Entry& entry) { return entry.handle.use_count() == 1; };
     int64_t found = 0;
     for (const auto& [id, entry] : entries_) found += idle(entry) ? entry.handle->bytes : 0;
 
@@ -904,7 +964,7 @@ class HandleStore {
       for (const auto& each : sent_) {
         const auto rows = each.lock();
         auto handle = rows == nullptr ? nullptr : rows->QuietSince(Steady::now() - ttl_);
-        if (handle == nullptr || !handle->pooled) continue;
+        if (handle == nullptr) continue;
         auto known = std::find_if(quiet.begin(), quiet.end(), [&](const Quiet& other) { return other.handle == handle; });
         if (known == quiet.end()) known = quiet.insert(known, {std::move(handle)});
         known->to.push_back(rows);
@@ -987,16 +1047,15 @@ class HandleStore {
     while (!entries_.empty()) dropped.push_back(Drop(entries_.begin()));
   }
 
-  /// MEASURING HOOK (spec R1), read by MemoryTrace only. What the handles keep, by where it is: in BudgetPool, in shared
-  /// memory, or in memory that somebody else allocated (a driver, or Arrow's reader of CSV).
+  /// MEASURING HOOK (spec R1), read by MemoryTrace only. What the handles keep: in shared memory, or in the heap.
   struct Usage {
-    int64_t pooled = 0, shared = 0, other = 0, handles = 0;
+    int64_t heap = 0, shared = 0, handles = 0;
   };
   Usage Used() {
     const std::lock_guard lock(mutex_);
     Usage usage;
     for (const auto& [id, entry] : entries_) {
-      (entry.handle->pooled ? usage.pooled : entry.handle->memfd >= 0 ? usage.shared : usage.other) += entry.handle->bytes;
+      (entry.handle->memfd >= 0 ? usage.shared : usage.heap) += entry.handle->bytes;
       ++usage.handles;
     }
     return usage;
@@ -1067,9 +1126,9 @@ class HandleStore {
 // about its memory, next to what the kernel says at that same moment:
 //   t         CLOCK_MONOTONIC, in ns
 //   rss anon file shmem   VmRSS and its three parts, from /proc/self/status, in bytes
-//   pool      what is allocated from BudgetPool: handles that are `pooled`, and scans that are running
+//   pool      what counts in BudgetPool: handles, scans that are running, shared memory, and what engines may take
 //   arrow     what is allocated from Arrow's default pool, which BudgetPool is a part of
-//   pooled shared other handles   what the handles of the store keep (HandleStore::Used)
+//   heap shared handles   what the handles of the store keep (HandleStore::Used)
 //   sending   streams of rows on their way to Flight clients
 //   malloc_used malloc_free   glibc's own count of what malloc has handed out, and of what it keeps that was freed
 //   released  how often the following was done
@@ -1132,9 +1191,9 @@ class MemoryTrace {
     const HandleStore::Usage held = store_->Used();
     const struct mallinfo2 heap = ::mallinfo2();
     const std::string line = std::format(
-        "t={} rss={} anon={} file={} shmem={} pool={} arrow={} pooled={} shared={} other={} handles={} sending={} malloc_used={} malloc_free={} released={}\n",
+        "t={} rss={} anon={} file={} shmem={} pool={} arrow={} heap={} shared={} handles={} sending={} malloc_used={} malloc_free={} released={}\n",
         int64_t{now.tv_sec} * 1'000'000'000 + now.tv_nsec, rss, anon, file, shmem, BudgetPool::Instance()->bytes_allocated(), arrow::default_memory_pool()->bytes_allocated(),
-        held.pooled, held.shared, held.other, held.handles, sending_(), heap.uordblks + heap.hblkhd, heap.fordblks, released_);
+        held.heap, held.shared, held.handles, sending_(), heap.uordblks + heap.hblkhd, heap.fordblks, released_);
     (void)!::write(out_, line.data(), line.size());
   }
 
@@ -1510,7 +1569,6 @@ Status Admit(Fetched& fetched) {
   }
   if (!changed) return Status::OK();
   fetched.schema = arrow::schema(std::move(fields), fetched.schema->metadata());
-  fetched.pooled = true;
   mcp::results::BufferLedger ledger;
   fetched.bytes = 0;
   for (const auto& batch : fetched.batches) fetched.bytes += ledger.Add(*batch);
@@ -1550,11 +1608,12 @@ Result<Fetched> Drain(ArrowArrayStream* stream, Limits limits, Rest rest, mcp::a
   ARROW_ASSIGN_OR_RAISE(auto reader, arrow::ImportRecordBatchReader(stream));
   const auto schema = Portable(*reader->schema());
   *columns = schema->num_fields();
-  Collector collector(limits, BudgetPool::Instance());
-  const auto finish = [&] {
-    Fetched fetched = collector.Finish(schema);
-    fetched.pooled = fetched.pooled || !schema->Equals(*reader->schema(), false);
-    return fetched;
+  Collector collector(limits, BudgetPool::Instance(), Origin::kDriver, BudgetPool::Instance()->Open());
+  // A question that there is no memory for is refused, as a scan is. A statement that changes data has run: it has the rows
+  // that there was room for, and the answer says why there are no more.
+  const auto finish = [&]() -> Result<Fetched> {
+    if (rest == Rest::kCancel) ARROW_RETURN_NOT_OK(collector.failure());
+    return collector.Finish(schema);
   };
   // A driver that cannot be interrupted has more rows for as long as it is asked for them.
   const auto next = [&]() -> Result<std::shared_ptr<arrow::RecordBatch>> {
@@ -1592,7 +1651,6 @@ Result<Fetched> Drain(ArrowArrayStream* stream, Limits limits, Rest rest, mcp::a
 /// What there is to know about a partition of a result besides its rows.
 struct Partition {
   std::shared_ptr<arrow::Schema> schema;  // null when it was not read
-  bool converted = false;                 // some of its columns were, into memory of BudgetPool
   Status unreadable;                      // why its rows cannot be taken, although they are all there
 };
 
@@ -1607,7 +1665,6 @@ Result<bool> ReadPartition(mcp::adbc::Connection& connection, const uint8_t* des
   ARROW_RETURN_NOT_OK(problem.ToStatus(AdbcConnectionReadPartition(connection.get(), descriptor, length, &stream, problem.slot()), "Could not read a partition"));
   ARROW_ASSIGN_OR_RAISE(auto reader, arrow::ImportRecordBatchReader(&stream));
   partition->schema = Portable(*reader->schema());
-  partition->converted = !partition->schema->Equals(*reader->schema(), false);
   while (true) {
     ARROW_ASSIGN_OR_RAISE(auto batch, reader->Next());
     if (!batch) break;
@@ -1633,7 +1690,7 @@ Result<Fetched> ReadPartitions(const std::shared_ptr<mcp::adbc::Database>& datab
                                Rest rest, const std::stop_token& stop) {
   // The partitions share what one result may hold: see OrderedParts.
   const size_t count = partitions.num_partitions;
-  OrderedParts parts(count, limits);
+  OrderedParts parts(count, limits, BudgetPool::Instance());
   std::vector<Partition> read(count);  // each is written to by the one worker that reads it
   std::atomic<size_t> next{0};
   std::stop_source over;  // the call was cancelled, or one partition failed and nobody needs the others
@@ -1679,14 +1736,12 @@ Result<Fetched> ReadPartitions(const std::shared_ptr<mcp::adbc::Database>& datab
   ARROW_RETURN_NOT_OK(failure);
   // The streams say what the rows are. What was said before they came may differ in details, and counts when there are none.
   schema = schema ? Portable(*schema) : arrow::schema({});
-  bool converted = false;
   for (auto partition = read.rbegin(); partition != read.rend(); ++partition) {
     if (!partition->unreadable.ok()) return WithoutRows(partition->unreadable);
     if (partition->schema) schema = partition->schema;  // in the end that of the first one
-    converted = converted || partition->converted;
   }
-  Fetched fetched = parts.Finish(schema, BudgetPool::Instance());
-  fetched.pooled = fetched.pooled || converted;
+  Fetched fetched = parts.Finish(schema, BudgetPool::Instance(), BudgetPool::Instance()->Open());
+  if (rest == Rest::kCancel) ARROW_RETURN_NOT_OK(parts.failure());
   return fetched;
 }
 
@@ -2229,6 +2284,7 @@ struct Reading {
   bool remote;
   ScanTurns::Turn* turn;
   std::stop_token stop;
+  Origin origin = Origin::kPool;  // who allocates the batches
 };
 
 /// A part of a dataset that one thread reads: a row group of a Parquet file, or a whole file.
@@ -2531,8 +2587,7 @@ Result<std::vector<Piece>> PiecesOf(const Reading& reading, const std::shared_pt
 }
 
 /// Reads files one after the other, up to the limits. While this thread reads a piece, others read the next ones, so that
-/// there are up to `at_once`: as many as take no more than an eighth of the memory that is free, and may become a part of
-/// the result. `every_row` says that the filter leaves out no row of these files.
+/// there are up to `at_once`: as many as BudgetPool::for_reading_ahead allows, and may become a part of the result. `every_row` says that the filter leaves out no row of these files.
 Result<Fetched> ReadFiles(const Reading& reading, Files files, Limits limits, size_t at_once, bool every_row) {
   struct Ahead {
     Piece piece;
@@ -2558,7 +2613,7 @@ Result<Fetched> ReadFiles(const Reading& reading, Files files, Limits limits, si
     ~Ending() { over.request_stop(); }
   } ending{over};
 
-  Collector collector(limits, reading.options->pool);
+  Collector collector(limits, reading.options->pool, reading.origin, BudgetPool::Instance()->Open());
   bool full = false;
   const auto take = [&](std::shared_ptr<arrow::RecordBatch> batch) {
     full = !collector.Add(std::move(batch));
@@ -2583,7 +2638,7 @@ Result<Fetched> ReadFiles(const Reading& reading, Files files, Limits limits, si
     const size_t own = ahead.empty() ? 1 : 0;  // nobody has begun with the next piece, so this thread reads it
     while (waiting.size() > own && ahead.size() + 1 < at_once) {
       const Piece& next = waiting[own];
-      if (ahead_bytes + next.bytes > BudgetPool::Instance()->unused() / 8 || (every_row && collector.bytes() + ahead_bytes > limits.max_bytes)) break;
+      if (ahead_bytes + next.bytes > BudgetPool::Instance()->for_reading_ahead() || (every_row && collector.bytes() + ahead_bytes > limits.max_bytes)) break;
       try {
         ahead.push_back({next, std::async(std::launch::async, read_ahead, next)});
       } catch (const std::system_error&) {  // there are no more threads
@@ -2913,10 +2968,11 @@ Result<Fetched> ScanFiles(std::string uri, std::string_view format_name, const s
       .columns = std::move(read),
       // One row more than is wanted tells whether there are more.
       .batch = {every_row && few ? limits.max_rows + 1 : kBatchRows, std::max<int64_t>(limits.max_bytes / 64, 1)},
-      .room = turn->alone ? limits.max_bytes / 16 : BudgetPool::Instance()->unused() / 8,
+      .room = turn->alone ? limits.max_bytes / 16 : BudgetPool::Instance()->for_reading_ahead(),
       .remote = remote,
       .turn = turn,
       .stop = stop,
+      .origin = kind == "csv" ? Origin::kArrow : Origin::kPool,  // Arrow's reader of CSV does not allocate from that pool
   };
   // Where a few rows are wanted, the first pieces have them. Otherwise memory says how many are read side by side.
   const size_t readers = turn->alone || (few && !remote) ? 1 : !remote ? at_once : few ? kFewFiles : kManyFiles;
@@ -2929,7 +2985,6 @@ Result<Fetched> ScanFiles(std::string uri, std::string_view format_name, const s
     return fetched.status().WithMessage(fetched.status().message(), " An Arrow file is read in whole record batches, so fewer rows may not help.");
   }
   ARROW_RETURN_NOT_OK(fetched.status());
-  fetched->pooled = fetched->pooled || kind != "csv";  // Arrow's reader of CSV does not allocate from that pool
   std::string differ;
   for (const auto& name : known.differ) {
     if (reading.columns.contains(name)) differ += std::format("{}'{}' as {}", differ.empty() ? "" : ", ", name, schema->GetFieldByName(name)->type()->ToString());
@@ -3669,37 +3724,40 @@ class Server {
     });
   }
 
-  /// What a database that runs in this process may take: as much as one result. With less than 64 MB DuckDB cannot read
-  /// a CSV file or make a table of a million rows, so that is the least, however small a result may be.
-  [[nodiscard]] int64_t EngineBytes() const { return std::max<int64_t>(config_.max_result_bytes, 64'000'000); }
-
-  /// What to add when a database in this process says that it is out of memory. Its own words are about settings of its
-  /// own. The limit is this server's, and what helps is to ask for less.
-  [[nodiscard]] std::string EngineHint(std::string_view uri, const std::string& said) const {
-    if (said.find("Out of Memory Error") != std::string::npos) {  // DuckDB, also behind a profile
-      return std::format("\nThis server gives DuckDB {} for a call (--max-result-bytes, and 64 MB at least) and no directory for temporary files. "
-                         "A statement that sorts, groups or joins fewer rows at a time needs less.", HumanBytes(EngineBytes()));
+  /// What went wrong, with more about it when a database in this process says that it is out of memory. The limit is this
+  /// server's, and what helps is to ask for less. DuckDB goes on for lines about settings that are refused here.
+  [[nodiscard]] static std::string WithEngineHint(std::string_view uri, const mcp::adbc::Target& target, std::string said) {
+    if (const size_t full = said.find("Out of Memory Error"); target.share != nullptr && full != std::string::npos) {
+      return said.substr(0, said.find('\n', full)) +
+             std::format(". This server gave DuckDB {} for this call: as much as one result may have (--max-result-bytes), less while other calls need memory, and 64 MB at least. "
+                         "It has no directory for temporary files. A statement that sorts, groups or joins fewer rows at a time needs less.", HumanBytes(target.engine_bytes));
     }
     if (SchemeOf(uri) == "sqlite" && said.find("out of memory") != std::string::npos) {
-      return std::format(". This server gives SQLite {} for all that it does at one time (--max-result-bytes, and 64 MB at least). "
-                         "A database in memory counts as a whole: put less into it, or use a file", HumanBytes(EngineBytes()));
+      return said + std::format(". This server gives SQLite {} for all that it does at one time. A database in memory counts as a whole: put less into it, or use a file",
+                                HumanBytes(target.engine_bytes));
     }
-    return {};
+    return said;
   }
 
   /// The database that `uri` names, as this server may open it.
-  Result<mcp::adbc::Target> TargetFor(std::string_view uri) const {
+  Result<mcp::adbc::Target> TargetFor(std::string_view uri) {
     ARROW_RETURN_NOT_OK(CheckSource(uri));
     ARROW_ASSIGN_OR_RAISE(auto target, mcp::adbc::ResolveTarget(uri));
     // SQL in DuckDB reads and writes other files, and loads extensions from the network. Unless every source is
     // open, what is not on the list is not for a statement to open.
     if (!config_.everything && SchemeOf(uri) == "duckdb") target.options.emplace_back("enable_external_access", "false");
-    // SQLite and DuckDB run in this process, and what they take is not in BudgetPool. DuckDB would take four fifths of
-    // the memory of this machine, and then write what does not fit to a directory .tmp where this process was started.
-    // Neither is for it to decide: it has what one result may take, and no directory. What does not fit then fails, and
-    // DuckDB says so.
-    target.engine_bytes = EngineBytes();
-    if (SchemeOf(uri) == "duckdb") {
+    // SQLite and DuckDB run in this process. DuckDB would take four fifths of the memory of this machine, and then write
+    // what does not fit to a directory .tmp where this process was started. Neither is for it to decide: it has its share,
+    // and no directory. What does not fit then fails, and DuckDB says so. SQLite has one limit for all its connections,
+    // which can only be lowered, so it is the same each time. It is in what is set aside for the process itself.
+    target.engine_bytes = Engines::kLeast;
+    const bool duckdb = SchemeOf(uri) == "duckdb";
+    if (duckdb || (!target.profile.empty() && mcp::adbc::DialectOf(mcp::adbc::DriverOfProfile(mcp::adbc::TextOfProfile(target.profile))) == mcp::adbc::Dialect::kDuckDb)) {
+      ARROW_ASSIGN_OR_RAISE(auto share, engines_.Take(target.file, config_.max_result_bytes));
+      target.engine_bytes = share->bytes;
+      target.share = std::move(share);
+    }
+    if (duckdb) {
       target.options.emplace_back("memory_limit", mcp::adbc::DuckDbMemory(target.engine_bytes));
       target.options.emplace_back("temp_directory", "");
     }
@@ -3710,6 +3768,11 @@ class Server {
   /// setting against that. So unless every source is open, only a statement whose first word is known to do nothing of the kind is
   /// let through, and not everything but those two: SQLite may read a text in another way than this program does.
   [[nodiscard]] Status CheckSql(std::string_view uri, std::string_view sql) const {
+    // SQLite has one limit for its memory in this process, and a statement can lower it for every call to come.
+    if (const size_t limit = SchemeOf(uri) == "sqlite" && mcp::adbc::Mentions(sql, "pragma") ? Lower(sql).find("heap_limit") : std::string::npos;
+        limit != std::string::npos && sql.find_first_of("=(", limit) != std::string_view::npos) {
+      return Status::Invalid("How much memory SQLite may take here is for this server to say");
+    }
     if (config_.everything || SchemeOf(uri) != "sqlite") return Status::OK();
     mcp::adbc::SqlWords words(sql, {.brackets = true});
     std::string word = words.Next();
@@ -3723,6 +3786,25 @@ class Server {
       if (word.empty()) return Status::OK();
     }
     return Status::Invalid("This server only opens the sources it was started with, and this statement may open another file");
+  }
+
+  /// Refuses SQL that changes what DuckDB may take. Its own error says to do that when its memory is full, and then the limit
+  /// of this server would be none, or the rows would go to disk.
+  [[nodiscard]] static Status CheckDuckDbSql(std::string_view sql) {
+    const std::string lower = Lower(sql);
+    const bool named = std::ranges::any_of(std::array<std::string_view, 3>{"memory_limit", "max_memory", "temp_directory"},
+                                           [&](std::string_view setting) { return lower.find(setting) != std::string::npos; });
+    if (!named) return Status::OK();
+    mcp::adbc::SqlWords words(sql);
+    bool begins = true;
+    for (std::string word = words.Next(); !word.empty(); word = words.Next()) {
+      if (begins && mcp::adbc::OneOf(word, {"set", "reset", "pragma"})) {
+        return Status::Invalid("How much memory DuckDB may take here, and that it writes nothing to a temporary directory, is for this server to say (--max-result-bytes). ",
+                               "A statement that sorts, groups or joins fewer rows at a time needs less");
+      }
+      begins = word == ";";
+    }
+    return Status::OK();
   }
 
   std::string QueryDatabase(const Call& call, dom::element args) {
@@ -3757,12 +3839,14 @@ class Server {
     }
     if (has_type == Arg::kGiven && LooksLikeKeyword(type)) return ToolError(call, std::format("'{}' is a JSON-LD keyword, not a type", type));
 
-    const auto target = TargetFor(uri);
+    auto target = TargetFor(uri);
     if (!target.ok()) return ToolError(call, target.status().message());
     if (const Status allowed = CheckSql(uri, sql); !allowed.ok()) return ToolError(call, allowed.message());
+    if (const Status allowed = target->share != nullptr ? CheckDuckDbSql(sql) : Status::OK(); !allowed.ok()) return ToolError(call, allowed.message());
     auto fetched = ExecuteSql(*target, std::string(sql), {max_rows, config_.max_result_bytes}, call.stop);
-    if (!fetched.ok()) return ToolError(call, Redact(fetched.status().message(), uri) + DriverHint(fetched.status().message()) + EngineHint(uri, fetched.status().message()));
+    if (!fetched.ok()) return ToolError(call, WithEngineHint(uri, *target, Redact(fetched.status().message(), uri) + DriverHint(fetched.status().message())));
 
+    target->share.reset();  // the database is closed, and the rows may need the memory
     std::string remark = fetched->remark;
     if (subject_template || context || has_type == Arg::kGiven || has_layout == Arg::kGiven) {
       // The statement has run, and may have changed the database: a description that does not fit its result is
@@ -4139,7 +4223,7 @@ class Server {
       const std::string became = outcome.ok() ? ", but it was complete already" : ": " + failure;
       std::fprintf(stderr, "arrow_mcp_server: a load into table %s was cancelled%s\n", options.table.c_str(), became.c_str());
     }
-    if (!outcome.ok()) return ToolError(call, failure);
+    if (!outcome.ok()) return ToolError(call, WithEngineHint(uri, *target, failure));
     const auto ended = Clock::now();
     const bool released = release && source->local && store_->Release({std::string(id)}) > 0;
 
@@ -4327,7 +4411,7 @@ class Server {
     handle->rows = fetched.rows;
     handle->truncated = fetched.truncated;
     handle->bytes = fetched.bytes;
-    handle->pooled = fetched.pooled;
+    handle->account = std::move(fetched.account);
     const std::vector<std::string> names = UniqueFieldNames(handle->schema->fields());
 
     // Where this client gets the rows. Those of a small result go in the message itself. Every result also comes
@@ -4533,6 +4617,7 @@ class Server {
 
   const Config config_;
   const std::shared_ptr<HandleStore> store_;
+  Engines engines_;
   const std::shared_ptr<const TicketSigner> signer_;
   const std::string tcp_location_, uds_location_, claim_path_;
   const std::string host_id_;
@@ -4664,7 +4749,6 @@ class RunningCalls {
   /// the thread that hears of cancellations and signals.
   Status Start() {
     ARROW_ASSIGN_OR_RAISE(workers_, arrow::internal::ThreadPool::Make(kWorkers));
-    Trimmer::Instance().Watch(workers_.get());
     std::promise<void> all_there;
     const std::shared_future<void> start = all_there.get_future().share();
     for (int i = 0; i < kWorkers; ++i) (void)workers_->Spawn([start] { start.wait(); });
@@ -5164,8 +5248,9 @@ int Run(const Config& config) {
   }
   const auto most = static_cast<int64_t>(std::clamp<rlim_t>(descriptors.rlim_cur / 2, 16, 1 << 20));
   auto store = std::make_shared<HandleStore>(std::chrono::seconds(config.lease_seconds), config.max_held_bytes, most);
+  Trimmer::Instance().Limit(config.max_held_bytes + config.max_result_bytes);
   BudgetPool::Instance()->Limit(config.max_held_bytes + config.max_result_bytes, [store](int64_t size) { return store->MakeRoom(size); });
-  BudgetPool::Modest()->Limit(config.max_held_bytes + config.max_result_bytes / 8, nullptr);
+  BudgetPool::Modest()->Limit(config.max_held_bytes + config.max_result_bytes - config.max_result_bytes / 8, nullptr);
   auto signer = std::make_shared<const TicketSigner>();
 
   auto flight = config.flight_uri.starts_with(kUnixScheme) ? StartUnixFlight(config, store, signer) : StartTcpFlight(config, store, signer);

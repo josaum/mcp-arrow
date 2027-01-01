@@ -1,9 +1,12 @@
 """The measuring hook that cpp/tests/memory_profile.py reads (MemoryTrace in the server): what the server says about its own memory when it is asked to."""
 
+import time
 from pathlib import Path
 
 import pyarrow as pa
+import pyarrow.csv
 import pyarrow.parquet
+from conftest import SIZES_TELL
 from test_databases import numbers, until
 
 RELEASE = "io.github.josaum/arrow/release"
@@ -21,28 +24,29 @@ def test_the_server_says_where_its_memory_is(start, tmp_path):
     until(lambda: last(trace))
     idle = last(trace)
     assert idle["pool"] == idle["arrow"] == idle["handles"] == idle["released"] == 0
-    assert idle["rss"] == idle["anon"] + idle["file"] + idle["shmem"] > 0 and idle["malloc_used"] > 0 and idle["t"] > 0
+    assert idle["rss"] == idle["anon"] + idle["file"] + idle["shmem"] > 0 and (idle["malloc_used"] > 0 or not SIZES_TELL) and idle["t"] > 0
 
     # What a scan keeps is in the server's pool, which is a part of Arrow's.
     pa.parquet.write_table(numbers(100_000), tmp_path / "numbers.parquet")
     scanned = server.ok("scan_object_storage", {"uri": str(tmp_path / "numbers.parquet")})["structuredContent"]
     until(lambda: last(trace)["handles"] == 1)
     held = last(trace)
-    assert held["pooled"] == scanned["byteSize"] and held["shared"] == held["other"] == 0
+    assert held["heap"] == scanned["byteSize"] and held["shared"] == 0
     assert held["arrow"] >= held["pool"] >= scanned["byteSize"]
 
-    # What a driver allocated is not, and neither is what a client can map.
+    # What a driver allocated is moved there, and what a client can map counts as well.
     asked = server.ok("query_database", {"uri": "sqlite://", "sql": "select 1 as one"})["structuredContent"]
     until(lambda: last(trace)["handles"] == 2)
-    assert last(trace)["other"] == asked["byteSize"] and last(trace)["pool"] == held["pool"]
+    assert last(trace)["heap"] == scanned["byteSize"] + asked["byteSize"] and last(trace)["pool"] >= held["pool"] + asked["byteSize"]
+    before = last(trace)["pool"]
     offer = {"io.github.josaum/arrow": {"version": "1.0.0", "transports": ["shm-memfd"]}}
     shared = server.ok("scan_object_storage", {"uri": str(tmp_path / "numbers.parquet")}, meta=offer)["structuredContent"]
     until(lambda: last(trace)["handles"] == 3)
-    assert last(trace)["shared"] == shared["byteSize"] and last(trace)["shmem"] > 0 and last(trace)["pooled"] == scanned["byteSize"]
+    assert last(trace)["shared"] == shared["byteSize"] and last(trace)["shmem"] > 0 and last(trace)["pool"] >= before + shared["byteSize"]
 
     assert server.result(RELEASE, {"handleIds": [scanned["handleId"], asked["handleId"], shared["handleId"]], "reason": "consumed"})["released"] == 3
     until(lambda: last(trace)["handles"] == 0)
-    assert last(trace)["pool"] == last(trace)["pooled"] == last(trace)["shared"] == last(trace)["other"] == 0
+    assert last(trace)["pool"] == last(trace)["heap"] == last(trace)["shared"] == 0
 
     # Asked to, it gives back what the allocators keep, and says that it has.
     for done, what in enumerate(("arrow", "arrow-used", "malloc", "all"), 1):
@@ -50,3 +54,27 @@ def test_the_server_says_where_its_memory_is(start, tmp_path):
         until(lambda: last(trace)["released"] == done)  # noqa: B023
         assert not Path(f"{trace}.release").exists()
 
+
+def test_all_that_handles_keep_counts(start, tmp_path, need):
+    """Results of databases, of CSV files and in shared memory count like those of other files: the oldest handles go for them, and a result that was cut counts whole."""
+    need("duckdb")
+    trace = tmp_path / "memory.trace"
+    server = start("--max-result-bytes", 10_000_000, "--max-held-bytes", 30_000_000, env={"ARROW_MCP_MEMORY_TRACE": str(trace)})
+    pa.parquet.write_table(numbers(2_000_000), tmp_path / "numbers.parquet")
+    pa.csv.write_csv(numbers(2_000_000), tmp_path / "numbers.csv")
+    offer = {"io.github.josaum/arrow": {"version": "1.0.0", "transports": ["shm-memfd"]}}
+    sqlite = "with recursive n(i) as (select 0 union all select i + 1 from n) select i, i * 1.5 as x from n"
+    calls = [("query_database", {"uri": "sqlite://", "sql": sqlite}, None), ("scan_object_storage", {"uri": str(tmp_path / "numbers.csv")}, None),
+             ("query_database", {"uri": "duckdb://", "sql": "select i, i * 1.5 as x from range(5000000) t(i)"}, None),
+             ("scan_object_storage", {"uri": str(tmp_path / "numbers.parquet")}, offer), ("query_database", {"uri": "duckdb://", "sql": "select i from range(5000000) t(i)"}, offer)]
+    made = []
+    for name, arguments, meta in calls * 2:  # twice 50 MB, each cut at 10 MB
+        made.append(server.ok(name, {**arguments, "previewRows": 0}, meta=meta)["structuredContent"])
+        assert made[-1]["truncated"] is True and 7_000_000 < made[-1]["byteSize"] <= 10_100_000, made[-1]
+        time.sleep(0.05)  # a line of the trace is written every 10 ms
+        now = last(trace)
+        assert now["heap"] + now["shared"] <= 30_000_000 and now["pool"] >= now["heap"] + now["shared"], now
+    assert all(int(field.split("=")[1]) <= 40_000_000 for line in trace.read_text().split("\n")[:-1] for field in line.split() if field.startswith("pool="))
+    server.result(RELEASE, {"handleIds": [each["handleId"] for each in made], "reason": "consumed"})
+    until(lambda: last(trace)["handles"] == 0)
+    assert last(trace)["pool"] == 0

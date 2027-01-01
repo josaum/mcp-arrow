@@ -113,6 +113,11 @@ jobs:
         env:
           ARROW_MCP_TESTS_NO_SKIPS: "1"
           ARROW_MCP_TEST_MYSQL: mysql://root:root@127.0.0.1:3306
+      # Twenty ways to use the server with limits of 530 MB, ten calls at once among them. With the 256 MiB that are set aside
+      # for the process itself none may take more than 798 MB, shared memory included. It takes half a minute.
+      - name: The memory of the process stays below its limit
+        if: ${{ matrix.name == 'cpp-server' }}
+        run: python cpp/tests/memory_profile.py --allocator system --ceiling 798435456
       # This driver begins no transaction on a connection that has answered a question, and does not say so. What a load that
       # fails leaves behind shows whether the server has asked one there.
       - name: A load that fails, with an older driver

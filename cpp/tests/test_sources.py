@@ -831,6 +831,20 @@ def test_a_filter_does_not_read_the_columns_that_are_left_out(server, tmp_path):
         assert took < 4 << 20, f"{took >> 20} MiB were read for a column of 160 kB"
 
 
+def test_a_full_server_reads_side_by_side(start, s3, watch, tmp_path):
+    """A server that has run for a while is full of handles, and little of its memory is free. It reads ahead all the same."""
+    for n in range(12):
+        pa.parquet.write_table(pa.table({"n": pa.repeat(n, 50_000)}), f"lake/full/{n:02}.parquet", filesystem=s3.files)  # 400 kB in memory
+    pa.parquet.write_table(pa.table({"n": pa.array(range(1_100_000), pa.int64())}), tmp_path / "held.parquet")
+    server = start("--max-result-bytes", 10_000_000, "--max-held-bytes", 30_000_000)
+    offer = {EXT: {"version": "1.0.0", "transports": ["shm-memfd"]}}
+    for _ in range(4):
+        server.ok("scan_object_storage", {"uri": str(tmp_path / "held.parquet"), "maxRows": 1_100_000, "previewRows": 0}, meta=offer)
+    requests = watch("full", together=8, patience=20, rows=True)
+    assert server.ok("scan_object_storage", {"uri": s3("full"), "previewRows": 0})["structuredContent"]["rowCount"] == 600_000
+    assert requests.most >= 8, f"the rows of at most {requests.most} files were being read at once"
+
+
 def test_small_files_are_read_side_by_side_from_a_store(start, s3, watch):
     """A request to a store is mostly waiting, so many small files are waited for at once. Not where a few files have the rows that are wanted, though, and not where files are large, on the store or in memory."""
     def write(folder, count, columns):
@@ -893,7 +907,7 @@ def test_the_bytes_of_a_file_count_against_the_limit(start, tmp_path, s3):
             before = peak_memory(server)
             if name == "one.arrow":
                 said = server.refused("scan_object_storage", {"uri": uri})
-                assert said.startswith("Reading this would take more memory than the server allows (16.8 MB for all scans together; 67.") and "fewer rows may not help" in said, (uri, said)
+                assert said.startswith("Reading this would take more memory than the server allows (16.8 MB for all that it holds and reads at one time; 67.") and "fewer rows may not help" in said, (uri, said)
             else:
                 few = server.ok("scan_object_storage", {"uri": uri, "maxRows": 10})
                 assert fetch(few)["noise"].to_pylist() == noise["noise"].slice(0, 10).to_pylist(), uri

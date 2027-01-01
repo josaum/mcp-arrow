@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -13,6 +14,7 @@
 
 #include <arrow/api.h>
 #include <arrow/array/concatenate.h>
+#include <arrow/c/bridge.h>
 #include <arrow/compute/api.h>
 #include <arrow/extension/uuid.h>
 #include <arrow/json/from_string.h>
@@ -22,11 +24,13 @@
 
 namespace {
 
+using mcp::results::Account;
 using mcp::results::BufferLedger;
 using mcp::results::Collector;
 using mcp::results::Fetched;
 using mcp::results::Limits;
 using mcp::results::OrderedParts;
+using mcp::results::Origin;
 
 int g_failures = 0;
 
@@ -366,6 +370,75 @@ Source MakeSource(const std::vector<std::vector<int64_t>>& rows_of_each) {
   return source;
 }
 
+/// An account with a limit, which a test can read.
+struct Counted final : Account {
+  int64_t bytes = 0, most = std::numeric_limits<int64_t>::max();
+  arrow::Status Grow(int64_t more) override {
+    if (more > most - bytes) return arrow::Status::OutOfMemory("no room");
+    bytes += more;
+    return arrow::Status::OK();
+  }
+};
+
+/// The same rows in memory that Arrow cannot write to, as what a driver hands over the C interface.
+std::shared_ptr<arrow::RecordBatch> Foreign(const arrow::RecordBatch& batch) {
+  ArrowArray array{};
+  ArrowSchema schema{};
+  CHECK(arrow::ExportRecordBatch(batch, &array, &schema).ok());
+  return arrow::ImportRecordBatch(&array, &schema).ValueOrDie();
+}
+
+/// What a driver allocated is moved into the pool, and what cannot be moved is counted, so that all of a result counts.
+void TestTakingOver() {
+  const auto numbers = Foreign(*Numbers(0, 1000));
+  const auto names = arrow::json::ArrayFromJSONString(arrow::dictionary(arrow::int32(), arrow::utf8()), R"(["a", "b", "a", null])").ValueOrDie();
+  const auto coded = Foreign(*OneColumn("name", names));
+  {
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    const auto account = std::make_shared<Counted>();
+    Collector collector({kNoLimit, kNoLimit}, &pool, Origin::kDriver, account);
+    CHECK(collector.Add(numbers) && pool.bytes_allocated() == 8000 && account->bytes == 0);
+    // The batches of a stream share a dictionary. It stays where it is, and counts once.
+    CHECK(collector.Add(coded));
+    const int64_t dictionary = account->bytes;
+    CHECK(dictionary > 0 && collector.Add(coded) && account->bytes == dictionary);
+    // So do slices of one array: a copy for each would have all rows before it.
+    const int64_t before = pool.bytes_allocated();
+    CHECK(collector.Add(Foreign(*numbers->Slice(500, 100))) && pool.bytes_allocated() == before && account->bytes > dictionary);
+    const Fetched fetched = collector.Finish(nullptr);
+    CHECK(fetched.rows == 1108 && fetched.account == account && !fetched.no_memory);
+    for (const auto& batch : fetched.batches) CHECK(batch->ValidateFull().ok());
+    CHECK(fetched.batches[0]->Equals(*numbers) && fetched.batches[1]->Equals(*coded) && fetched.batches[0]->column_data(0)->buffers[1]->address() != numbers->column_data(0)->buffers[1]->address());
+  }
+  {  // what Arrow allocated elsewhere stays there, and a copy of its first rows is the pool's
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    const auto account = std::make_shared<Counted>();
+    Collector collector({kNoLimit, 9600}, &pool, Origin::kArrow, account);
+    CHECK(collector.Add(Numbers(0, 1000)) && account->bytes == 8000 && pool.bytes_allocated() == 0);
+    CHECK(!collector.Add(Numbers(1000, 1000)) && account->bytes == 8000 && pool.bytes_allocated() == 1600);
+  }
+  {  // without room for a batch the result ends before it, and says why
+    arrow::ProxyMemoryPool own(arrow::default_memory_pool());  // which counts for itself
+    arrow::CappedMemoryPool poor(&own, 10000);
+    Collector collector({kNoLimit, kNoLimit}, &poor, Origin::kDriver, std::make_shared<Counted>());
+    CHECK(collector.Add(numbers) && !collector.Add(numbers) && collector.failure().IsOutOfMemory());
+    const auto full = std::make_shared<Counted>();
+    full->most = 8000;
+    Collector counted({kNoLimit, kNoLimit}, arrow::default_memory_pool(), Origin::kArrow, full);
+    CHECK(counted.Add(Numbers(0, 1000)) && !counted.Add(Numbers(0, 1000)) && counted.failure().IsOutOfMemory());
+    const Fetched fetched = counted.Finish(nullptr);
+    CHECK(fetched.rows == 1000 && fetched.truncated && fetched.no_memory);
+  }
+  {  // of partitions as well: the rows of a later one do not stand in for those that there was no room for
+    arrow::ProxyMemoryPool own(arrow::default_memory_pool());  // which counts for itself
+    arrow::CappedMemoryPool poor(&own, 20000);
+    OrderedParts parts(2, {kNoLimit, kNoLimit}, &poor);
+    CHECK(parts.Add(0, numbers) && parts.Add(1, numbers) && !parts.Add(0, numbers));
+    const Fetched fetched = parts.Finish(nullptr, &poor, std::make_shared<Counted>());
+    CHECK(fetched.rows == 1000 && fetched.truncated && fetched.no_memory && parts.failure().IsOutOfMemory());
+  }
+}
+
 void TestOrderedParts() {
   const auto offer = [](OrderedParts& parts, size_t part, int64_t first, int64_t count) { return parts.Add(part, Numbers(first, count)); };
 
@@ -515,6 +588,7 @@ int main() {
   }
   TestLedger();
   TestCollector();
+  TestTakingOver();
   TestOrderedParts();
   if (g_failures != 0) {
     std::fprintf(stderr, "result_limits: %d check(s) failed\n", g_failures);

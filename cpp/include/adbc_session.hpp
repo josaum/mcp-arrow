@@ -376,6 +376,8 @@ struct Target {
   bool attaches = false;
   /// What a database that runs in this process may take of its memory, in bytes. Nothing is set for 0.
   int64_t engine_bytes = 0;
+  /// What has set that aside. It goes with the last copy of this.
+  std::shared_ptr<const void> share = {};
 };
 
 namespace detail {
