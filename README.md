@@ -178,3 +178,7 @@ Columns are Int32, Float64, Bool, Dictionary (repetitive text) or Utf8View (othe
 - **Compression:** `lz4` or `zstd`, for tables. Both are always readable. Sending `zstd` from Node needs `enableZstd()`; browsers can only send `lz4`.
 - **Limits:** messages from other programs are bounded in wire size, in decompressed size, and in the size of the rows they turn into.
 - **Upstream bugs worked around:** apache-arrow (JS) 21.2.0 writes the compressed length where the format requires the uncompressed length, and PyArrow rejects the result (`src/arrow/compression.ts`). Arrow C++ 27's list-view to list cast writes one offset too few, and PyArrow 27's `nbytes` ends the process at a union without rows that was read from a file or a stream (`python/src/mcp_arrow/codec.py`). `toNodeHandler` in the MCP SDK reads bodies as text, which destroys binary requests (`src/arrow/node.ts`).
+
+## License
+
+[Apache License 2.0](LICENSE), as Apache Arrow itself.
