@@ -4595,6 +4595,12 @@ Result<Config> ParseArguments(int argc, char** argv) {
         config.everything = true;
       } else if (const std::string_view entry(value); SchemeOf(entry).empty() && !IsScheme(entry) && !entry.starts_with('/')) {
         // A path from where the server was started. Calls name files by their whole paths, so that is how it is kept.
+        // ".." is taken out of a path as it is written, and the file system takes it out of where the path leads, which is
+        // another place when a link is on the way. So it is not guessed at.
+        const std::filesystem::path written(entry);
+        if (std::find(written.begin(), written.end(), std::filesystem::path("..")) != written.end()) {
+          return Status::Invalid("--allow ", entry, " has '..' in it, which can mean another place than it says when a link is on the way. Write the path without it");
+        }
         std::error_code failed;
         std::string whole = std::filesystem::absolute(entry, failed).lexically_normal().string();
         if (failed) return Status::Invalid("--allow ", entry, " is a path that cannot be made whole from here");

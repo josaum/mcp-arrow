@@ -1127,7 +1127,7 @@ def test_a_listed_source_as_an_operator_writes_it(start, tmp_path, monkeypatch, 
         pa.parquet.write_table(pa.table({"n": [1]}), tmp_path / place)
     duck = f"duckdb://{tmp_path}/in/x.duckdb"
     monkeypatch.chdir(tmp_path)
-    for entry in ("in/", "./in/", "in/sub/../"):
+    for entry in ("in/", "./in/", "./in/./"):
         server = start("--allow", entry, "--allow", duck)
         for inside in ("in/a.parquet", "in/sub/b.parquet"):
             assert fetch(server.ok("scan_object_storage", {"uri": str(tmp_path / inside)})).num_rows == 1, (entry, inside)
@@ -1135,18 +1135,27 @@ def test_a_listed_source_as_an_operator_writes_it(start, tmp_path, monkeypatch, 
         server.ok("query_database", {"uri": duck, "sql": "create table if not exists t as select 1 as n"})
         assert rows_of(server.ok("query_database", {"uri": duck + "?access_mode=read_only", "sql": "select n from t"})) == [{"n": 1}]
         assert "not one of them" in server.refused("query_database", {"uri": duck + "?temp_directory=/tmp", "sql": "select 1"})
-    # Without "/" at its end an entry is one place, also where "." or ".." are what ends it.
-    for entry in (".", "in", "in/sub/..", "in/sub/../a.parquet/.."):
+    # Without "/" at its end an entry is one place, also where "." is what ends it.
+    for entry in (".", "in", "./in/sub/."):
         server = start("--allow", entry)
         for inside in ("in/a.parquet", "in/sub/b.parquet"):
             assert "not one of them" in server.refused("scan_object_storage", {"uri": str(tmp_path / inside)}), (entry, inside)
-    server = start("--allow", "in/sub/../a.parquet")
+    server = start("--allow", "./in/a.parquet")
     assert fetch(server.ok("scan_object_storage", {"uri": str(tmp_path / "in/a.parquet")})).num_rows == 1
     assert "not one of them" in server.refused("scan_object_storage", {"uri": str(tmp_path / "in/sub/b.parquet")})
     assert fetch(start("--allow", "./").ok("scan_object_storage", {"uri": str(tmp_path / "in/sub/b.parquet")})).num_rows == 1  # as it says
-    for entry in (".", "..", "tmp/.."):  # which is everything, and nobody has said so
-        failed = subprocess.run([str(BINARY), "--allow", entry], cwd="/", stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
-        assert failed.returncode == 2 and f"--allow {entry} is the root of the file system from here" in failed.stderr, failed.stderr
+
+    def refused_at_start(entry, cwd) -> str:
+        failed = subprocess.run([str(BINARY), "--allow", entry], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        assert failed.returncode == 2, (entry, failed.stderr)
+        return failed.stderr
+
+    # ".." is taken out of a path as written, and the file system takes it out of where a link leads: "link/../a.parquet"
+    # would be the file beside the link here, and the one beside what the link points to there. So it is not accepted.
+    os.symlink(tmp_path / "in" / "sub", tmp_path / "link")
+    for entry in ("link/../a.parquet", "in/sub/..", "in/sub/../", "..", "../"):
+        assert f"--allow {entry} has '..' in it" in refused_at_start(entry, tmp_path)
+    assert "--allow . is the root of the file system from here" in refused_at_start(".", "/")  # which is everything, and nobody has said so
 
 
 def test_only_listed_sources(start, tmp_path):

@@ -1720,7 +1720,7 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
           if (detail::IsText(*one.array->type())) {
             text = detail::TextView(*one.array, one.row);
           } else if (arrow::is_nested(one.array->type()->id())) {
-            break;  // and so are the other items
+            continue;  // the next item may be a text all the same, in a list of unions
           } else {  // a date or a UUID is written as a text, and a number is not
             // Within what the document has left, as the writer below: bytes of any length are written as a text too.
             FastJsonWriter value(32);
