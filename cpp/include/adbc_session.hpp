@@ -167,23 +167,46 @@ class SqlWords {
 
 inline bool OneOf(std::string_view word, std::initializer_list<std::string_view> words) { return std::find(words.begin(), words.end(), word) != words.end(); }
 
+/// A part of a "file:" name as SQLite reads it: %41 is an A, and at %00 the part ends, whatever follows.
+inline std::string SqliteNamePart(std::string_view part) {
+  const auto digit = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+  std::string out;
+  for (size_t i = 0; i < part.size(); ++i) {
+    if (part[i] == '%' && i + 2 < part.size() && digit(part[i + 1]) >= 0 && digit(part[i + 2]) >= 0) {
+      const char byte = static_cast<char>(digit(part[i + 1]) * 16 + digit(part[i + 2]));
+      if (byte == '\0') break;
+      out += byte;
+      i += 2;
+    } else {
+      out += part[i];
+    }
+  }
+  return out;
+}
+
 /// Whether a name that SQLite is given is a database in memory: ":memory:" itself, or a "file:" name whose path is that,
-/// or which has the parameter mode=memory. A name that only has those letters somewhere in it is a file on disk:
-/// "file:/data/x.db?notmode=memory", "file::memory:tail", "file:/data/x.db#mode=memory".
+/// or whose last "mode" is memory, or which asks for the file system that is one. The name is read as SQLite reads it,
+/// escapes and all. One that only has those letters somewhere in it is a file on disk: "file:/data/x.db?notmode=memory",
+/// "file::memory:tail", "file:/data/x.db#mode=memory".
 inline bool IsSqliteMemory(std::string_view name) {
   if (name == ":memory:") return true;
   if (!name.starts_with("file:")) return false;
   name.remove_prefix(5);
   name = name.substr(0, name.find('#'));  // what follows is for nobody
   const size_t question = name.find('?');
-  if (name.substr(0, question) == ":memory:") return true;
+  if (SqliteNamePart(name.substr(0, question)) == ":memory:") return true;
   std::string_view parameters = question == std::string_view::npos ? std::string_view() : name.substr(question + 1);
+  bool memory = false;
   while (!parameters.empty()) {
     const std::string_view parameter = parameters.substr(0, parameters.find('&'));
-    if (parameter == "mode=memory") return true;
+    const size_t equals = parameter.find('=');
+    const std::string key = SqliteNamePart(parameter.substr(0, equals));
+    const std::string value = equals == std::string_view::npos ? std::string() : SqliteNamePart(parameter.substr(equals + 1));
+    if (key == "mode") memory = value == "memory";  // the last one counts
+    if (key == "vfs" && value == "memdb") return true;
     parameters.remove_prefix(std::min(parameters.size(), parameter.size() + 1));
   }
-  return false;
+  return memory;
 }
 
 /// Whether a statement may change something. Everything that is not plainly a question is taken for a change. A SELECT that
