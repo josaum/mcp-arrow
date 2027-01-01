@@ -93,3 +93,7 @@ orders = client.do_get(fl.Ticket('{"tool": "query_orders", "arguments": {"rows":
 | `DoAction` | Any other MCP request: the action is the method, the body its params |
 
 Tables are collected before a tool runs, so results do not stream row by row. The server has no sign-in by default. Before exposing it, set `tls_certificates` and `auth_handler` or `middleware` through `flight={...}`.
+
+## License
+
+[Apache License 2.0](LICENSE).

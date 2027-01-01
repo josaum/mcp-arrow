@@ -8,6 +8,8 @@ version = "2.3.0"
 description = "MCP messages carried as Apache Arrow IPC streams, with tools that read and return tables"
 readme = "README.md"
 requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]  # the same as at the top of the repository: a package can only have files from here
 # The extension links to the Arrow C++ library inside pyarrow, which changes with each major version.
 dependencies = ["mcp>=2.4.1", "pyarrow==27.*", "anyio>=4"]
 
