@@ -1839,7 +1839,8 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
         const auto items = detail::ListItems(*cell.array, cell.row);
         // A list can say that it has more items than there are bytes for, at no cost to itself. The writer refuses such a
         // one below, and nothing is looked at here that it would not write.
-        if (items && !detail::HasRoom(w, cells.max_bytes, static_cast<size_t>(items->length()))) return detail::NoRoom(cells.max_bytes);
+        size_t validation_bytes = items ? static_cast<size_t>(items->length()) : 0;
+        if (!detail::HasRoom(w, cells.max_bytes, validation_bytes)) return detail::NoRoom(cells.max_bytes);
         for (int64_t k = 0; k < (items ? items->length() : 1); ++k) {
           const auto one = items ? detail::Resolve(*items, k) : cell;
           if (one.array == nullptr) continue;
@@ -1851,9 +1852,9 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
           } else {  // a date or a UUID is written as a text, and a number is not
             // Within what the document has left, as the writer below: bytes of any length are written as a text too.
             FastJsonWriter value(32);
-            if (!detail::HasRoom(w, cells.max_bytes, 0)) return detail::NoRoom(cells.max_bytes);
+            if (!detail::HasRoom(w, cells.max_bytes, validation_bytes)) return detail::NoRoom(cells.max_bytes);
             JsonValueOptions remaining = cells;
-            remaining.max_bytes -= w.size();
+            remaining.max_bytes -= w.size() + validation_bytes;
             remaining.not_finite = nullptr;
             ARROW_RETURN_NOT_OK(WriteJsonValue(*one.array, one.row, value, remaining));
             if (!detail::HasRoom(value, remaining.max_bytes, 0)) return detail::NoRoom(cells.max_bytes);
@@ -1861,6 +1862,11 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
             if (scratch.size() < 2 || scratch.front() != '"') continue;
             text = std::string_view(scratch).substr(1, scratch.size() - 2);
           }
+          if (!detail::HasRoom(w, cells.max_bytes, validation_bytes) ||
+              text.size() > cells.max_bytes - w.size() - validation_bytes) {
+            return detail::NoRoom(cells.max_bytes);
+          }
+          validation_bytes += text.size();
           if (detail::IsNodeName(text)) continue;
           return arrow::Status::Invalid("Row ", written, " of the table has '", text.substr(0, 64), "' in column '", keys[static_cast<size_t>(c)],
                                         "', which the context reads as an IRI (\"@type\": \"@id\"): an absolute IRI (https://example.org/7) or a blank node label (_:b0) belongs there");

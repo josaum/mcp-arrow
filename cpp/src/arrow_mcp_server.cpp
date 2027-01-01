@@ -2515,7 +2515,7 @@ void ReadAsNamed(const std::string& path, arrow::dataset::CsvFileFormat* csv) {
 /// apply to the rows that `filter` keeps. `may_open` is asked about every file before one is opened, if it is set.
 /// The second try of a scan that ran out of memory has a turn alone, and reads as little at a time as it can.
 Result<Fetched> ScanFiles(std::string uri, std::string_view format_name, const std::vector<std::string>& columns, const RowFilter& filter, Limits limits,
-                          const std::stop_token& stop, const std::function<bool(const std::string&)>& may_open, ScanTurns::Turn* turn) {
+                          const std::stop_token& stop, bool may_descend, const std::function<bool(const std::string&)>& may_open, ScanTurns::Turn* turn) {
   if (uri.starts_with("azure://")) uri.replace(0, 8, "abfss://");  // Arrow knows Azure as abfs:// and abfss://
   const std::string scheme = SchemeOf(uri);
   const bool remote = scheme == "s3" || scheme == "abfs" || scheme == "abfss" || scheme == "gs" || scheme == "gcs";
@@ -2572,6 +2572,7 @@ Result<Fetched> ScanFiles(std::string uri, std::string_view format_name, const s
   } else if (info.type() == arrow::fs::FileType::File) {
     ARROW_ASSIGN_OR_RAISE(factory, arrow::dataset::FileSystemDatasetFactory::Make(filesystem, std::vector<arrow::fs::FileInfo>{info}, format, {}));
   } else {
+    if (!may_descend) return Status::Invalid("This server only opens the sources it was started with, and scanning this directory needs a recursive grant (a source ending in '/' or a scheme)");
     arrow::fs::FileSelector selector;
     selector.base_dir = path;
     selector.recursive = true;
@@ -2707,7 +2708,7 @@ void WaitForLeftovers(const std::stop_token& stop) {
 ///
 /// `turn` is to be kept until the table is a handle. Only then can its memory be had by a scan that needs all there is.
 Result<Fetched> ScanStorage(const std::string& uri, std::string_view format_name, const std::vector<std::string>& columns, const RowFilter& filter, Limits limits,
-                            const std::stop_token& stop, const std::function<bool(const std::string&)>& may_open, std::shared_ptr<void>* turn) {
+                            const std::stop_token& stop, bool may_descend, const std::function<bool(const std::string&)>& may_open, std::shared_ptr<void>* turn) {
   static ScanTurns turns;
   for (const bool alone : {false, true}) {
     turn->reset();  // that of the first try
@@ -2715,7 +2716,7 @@ Result<Fetched> ScanStorage(const std::string& uri, std::string_view format_name
     if (own == nullptr) break;
     *turn = own;
     if (alone) WaitForLeftovers(stop);
-    auto fetched = ScanFiles(uri, format_name, columns, filter, limits, stop, may_open, own.get());
+    auto fetched = ScanFiles(uri, format_name, columns, filter, limits, stop, may_descend, may_open, own.get());
     if (alone || !fetched.status().IsOutOfMemory()) return fetched;
   }
   return Status::Cancelled("The call was cancelled");
@@ -3354,8 +3355,9 @@ class Server {
   }
 
   /// Whether tools may open this source at all.
-  [[nodiscard]] Status CheckSource(std::string_view uri) const {
-    if (config_.everything || std::find(config_.allow.begin(), config_.allow.end(), uri) != config_.allow.end()) return Status::OK();
+  [[nodiscard]] Status CheckSource(std::string_view uri, bool descendants = false) const {
+    if (config_.everything || ((!descendants || uri.ends_with('/') || IsScheme(uri)) &&
+                               std::find(config_.allow.begin(), config_.allow.end(), uri) != config_.allow.end())) return Status::OK();
     if (config_.allow.empty()) {
       // Nobody has said what this server is for. A database in memory is gone with its call, and SQL there is kept
       // from files (see TargetFor and CheckSql), so that much is always open: under these names and no others. A name
@@ -3380,6 +3382,7 @@ class Server {
       }
       const std::string root = PlaceOf(allowed);
       if (!allowed.ends_with('/')) {  // this source and no other, but it can be written in more than one way
+        if (descendants) continue;
         // with nothing in it but what stays in that source, as "access_mode=read_only" does
         const bool stays = std::all_of(parameters.begin(), parameters.end(), [&](const auto& parameter) { return StaysInSource(parameter.first) || SignsIn(scheme, parameter.first); });
         if (place == root && stays && ParametersOf(allowed).empty()) return Status::OK();
@@ -3579,7 +3582,7 @@ class Server {
     std::function<bool(const std::string&)> may_open;
     if (const auto root = LocalPath(uri); root && !config_.everything) may_open = [this, root](const std::string& path) { return Inside(*root, path) || Listed(path); };
     std::shared_ptr<void> turn;
-    auto fetched = ScanStorage(std::string(uri), format, columns, filter, {max_rows, config_.max_result_bytes}, call.stop, may_open, &turn);
+    auto fetched = ScanStorage(std::string(uri), format, columns, filter, {max_rows, config_.max_result_bytes}, call.stop, CheckSource(uri, true).ok(), may_open, &turn);
     if (!fetched.ok()) return ToolError(call, Redact(fetched.status().message(), uri));
     std::string remark = fetched->remark;
     const Status fits = columns.empty() ? Status::OK() : OwnDescription(*fetched->schema);
