@@ -232,19 +232,21 @@ inline bool IsSqliteMemory(std::string_view name) {
 
 /// Whether a statement may change something. Everything that is not plainly a question is taken for a change. A SELECT that
 /// calls a function with side effects is not told from any other: see CalledFunctions.
+inline bool MayChangeData(std::string_view sql, Quoting quoting) {
+  SqlWords words(sql, quoting);
+  std::string before, word = words.Next();
+  if (word != "with") return !OneOf(word, {"select", "values", "table", "from", "show", "explain", "describe", "desc", "summarize", "pragma"});
+  for (; !word.empty(); before = std::exchange(word, words.Next())) {
+    if (OneOf(word, {"insert", "update", "delete", "merge"}) || (before == "replace" && word == "into")) return true;
+  }
+  return false;
+}
+
 inline bool MayChangeData(std::string_view sql) {
   // Which quotes and comments this database knows is not certain here, so a change that is there for any reading counts.
   // One too many costs some reading, one too few would lose a change.
   for (int reading = 0; reading < 8; ++reading) {
-    SqlWords words(sql, {.escapes = (reading & 1) != 0, .brackets = (reading & 2) != 0, .nested = (reading & 4) != 0});
-    std::string before, word = words.Next();
-    if (word != "with") {
-      if (!OneOf(word, {"select", "values", "table", "from", "show", "explain", "describe", "desc", "summarize", "pragma"})) return true;
-      continue;
-    }
-    for (; !word.empty(); before = std::exchange(word, words.Next())) {
-      if (OneOf(word, {"insert", "update", "delete", "merge"}) || (before == "replace" && word == "into")) return true;
-    }
+    if (MayChangeData(sql, {.escapes = (reading & 1) != 0, .brackets = (reading & 2) != 0, .nested = (reading & 4) != 0})) return true;
   }
   return false;
 }
@@ -321,7 +323,7 @@ inline std::vector<std::string_view> Statements(std::string_view sql) {
 inline bool ChangesBeforeTheLast(std::string_view sql) {
   auto statements = Statements(sql);
   if (!statements.empty()) statements.pop_back();
-  return std::ranges::any_of(statements, [](std::string_view statement) { return !OneOf(SqlWords(statement, kDuckDbQuoting).Next(), {"set", "reset", "use", "load"}) && MayChangeData(statement); });
+  return std::ranges::any_of(statements, [](std::string_view statement) { return !OneOf(SqlWords(statement, kDuckDbQuoting).Next(), {"set", "reset", "use", "load"}) && MayChangeData(statement, kDuckDbQuoting); });
 }
 
 /// The last statement of a SQL text for DuckDB, which runs all of them and returns what the last one does.
@@ -352,6 +354,13 @@ inline std::string_view WithoutEnd(std::string_view sql) {
 
 /// The databases this program treats differently, because their drivers do.
 enum class Dialect { kOther, kSqlite, kDuckDb, kPostgres, kMySql };
+
+/// Whether a statement may change data, using the comment and quoting rules of a known dialect when available.
+inline bool MayChangeData(std::string_view sql, Dialect dialect) {
+  if (dialect == Dialect::kSqlite) return MayChangeData(sql, {.brackets = true});
+  if (dialect == Dialect::kDuckDb) return MayChangeData(sql, {.nested = true});
+  return MayChangeData(sql);
+}
 
 /// From the name of a driver, or from what a database calls itself.
 inline Dialect DialectOf(std::string_view name) {
@@ -547,11 +556,105 @@ inline bool ProfileSets(const std::string& text, std::string_view option) {
 /// To ask for the value is none: current_setting('memory_limit') is left out.
 inline bool ChangesMemory(Dialect dialect, std::string_view sql) {
   if (dialect != Dialect::kDuckDb && dialect != Dialect::kSqlite) return false;
-  std::string text = Lower(sql);
   if (dialect == Dialect::kSqlite) {  // which does what some of these say when it only explains them
-    const size_t name = text.find("heap_limit");
-    return name != std::string::npos && text.find("pragma") != std::string::npos && text.find_first_of("=(", name) != std::string::npos;
+    struct Token {
+      std::string_view text;
+      bool quoted = false;
+      bool end = false;
+    };
+    const auto letter = [](unsigned char c) { return std::isalpha(c) != 0 || c == '_' || c >= 0x80; };
+    const auto digit = [](unsigned char c) { return std::isdigit(c) != 0; };
+    const auto bom_at = [&sql](size_t at) { return sql.substr(at).starts_with("\xEF\xBB\xBF"); };
+    size_t at = 0;
+    const auto token = [&]() {
+      while (at < sql.size()) {
+        const char c = sql[at];
+        if (std::isspace(static_cast<unsigned char>(c)) != 0) {
+          ++at;
+        } else if (bom_at(at)) {
+          at += 3;
+        } else if (sql.substr(at).starts_with("--")) {
+          at = sql.find_first_of("\r\n", at);
+          if (at == std::string_view::npos) return Token{{}, false, true};
+        } else if (sql.substr(at).starts_with("/*")) {
+          const size_t end = sql.find("*/", at + 2);
+          at = end == std::string_view::npos ? sql.size() : end + 2;
+        } else if (c == '\'' || c == '"' || c == '`' || c == '[') {
+          const char close = c == '[' ? ']' : c;
+          const size_t begin = ++at;
+          while (at < sql.size()) {
+            if (sql[at] == close) {
+              if (close != ']' && at + 1 < sql.size() && sql[at + 1] == close) {
+                at += 2;
+                continue;
+              }
+              const std::string_view value = sql.substr(begin, at - begin);
+              ++at;
+              return Token{value, true, false};
+            }
+            ++at;
+          }
+          return Token{sql.substr(begin), true, false};
+        } else if (letter(static_cast<unsigned char>(c))) {
+          const size_t begin = at++;
+          while (at < sql.size() && !bom_at(at)) {
+            const auto byte = static_cast<unsigned char>(sql[at]);
+            if (!letter(byte) && !digit(byte)) break;
+            ++at;
+          }
+          return Token{sql.substr(begin, at - begin), false, false};
+        } else {
+          return Token{sql.substr(at++, 1), false, false};
+        }
+      }
+      return Token{{}, false, true};
+    };
+    const auto is = [](Token value, std::string_view expected) {
+      if (value.text.size() != expected.size()) return false;
+      return std::equal(value.text.begin(), value.text.end(), expected.begin(), [](unsigned char a, unsigned char b) {
+        return std::tolower(a) == std::tolower(b);
+      });
+    };
+    Token current = token();
+    while (!current.end) {
+      if (!current.quoted && is(current, ";")) {
+        current = token();
+        continue;
+      }
+      Token command = current;
+      if (!command.quoted && is(command, "explain")) {
+        command = token();
+        if (!command.quoted && is(command, "query")) {
+          const Token plan = token();
+          if (!plan.quoted && is(plan, "plan")) {
+            command = token();
+          } else {
+            command = plan;
+          }
+        }
+      }
+      if (!command.end && !command.quoted && is(command, "pragma")) {
+        const Token first = token();
+        const Token second = token();
+        Token name = first;
+        Token operation = second;
+        if (!second.end && !second.quoted && is(second, ".")) {
+          name = token();
+          operation = token();
+        }
+        if ((is(name, "hard_heap_limit") || is(name, "soft_heap_limit")) && !operation.quoted &&
+            (is(operation, "=") || is(operation, "("))) {
+          return true;
+        }
+        current = operation;
+      } else {
+        current = command;
+      }
+      while (!current.end && (current.quoted || !is(current, ";"))) current = token();
+    }
+    return false;
   }
+  std::string text = Lower(sql);
   constexpr std::array<std::string_view, 3> kSettings{"memory_limit", "max_memory", "temp_directory"};
   for (const std::string_view setting : kSettings) {
     const std::string asked = "current_setting('" + std::string(setting) + "')";

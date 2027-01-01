@@ -129,6 +129,13 @@ void TestLedger() {
     CHECK(ledger.Remove(*batch->Slice(0, 1)) == 8000);
   }
   {
+    const auto empty = OneColumn("n", arrow::MakeArray(arrow::ArrayData::Make(
+        arrow::int64(), 0, {nullptr, arrow::SliceBuffer(batch->column_data(0)->buffers[1], 0, 0)}, 0)));
+    BufferLedger pieces, roots(true);
+    CHECK(pieces.Add(*empty) == 0);
+    CHECK(roots.Add(*empty) == 8000 && roots.Remove(*empty) == 8000);
+  }
+  {
     // One array as two columns, and one dictionary under two batches.
     BufferLedger ledger;
     const auto twice = arrow::RecordBatch::Make(arrow::schema({arrow::field("a", arrow::int64()), arrow::field("b", arrow::int64())}), 1000, {batch->column(0), batch->column(0)});
@@ -569,6 +576,42 @@ void TestTakingOver() {
     CHECK(full.Add(1, second) && other->bytes > 0 && full.Add(0, Foreign(*Numbers(0, 2))) && other->bytes == 0);
     CHECK(full.Finish(nullptr).rows == 2 && other->bytes == 0);
   }
+  for (const size_t first : {size_t{0}, size_t{1}}) {  // a dictionary that partitions share counts once
+    const auto a = OneColumn("d", coded_as("[0, 1]")), b = OneColumn("d", coded_as("[1, 0]"));
+    const int64_t together = BufferLedger().Add(*a) + 2;
+    OrderedParts parts(2, {kNoLimit, together + 8});
+    CHECK(parts.Add(first, first == 0 ? a : b) && parts.Add(1 - first, first == 0 ? b : a) && parts.bytes() == together);
+    const Fetched fetched = parts.Finish(nullptr);
+    CHECK(fetched.rows == 4 && fetched.bytes == together && !fetched.truncated);
+  }
+  for (const int64_t max_rows : {int64_t{4}, int64_t{3}}) {  // the same for a driver's, whole and cut to the rows left
+    const auto a = Foreign(*OneColumn("d", coded_as("[0, 1]"))), b = Foreign(*OneColumn("d", coded_as("[1, 0]")));
+    const int64_t together = BufferLedger().Add(*a) + 2;
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    OrderedParts parts(2, {max_rows, together}, &pool, std::make_shared<Counted>());
+    CHECK(parts.Add(0, a));
+    CHECK(parts.Add(1, b) == (max_rows == 4));
+    const Fetched fetched = parts.Finish(nullptr);
+    CHECK(!fetched.no_memory && fetched.rows == max_rows && fetched.bytes == together - (4 - max_rows) && fetched.truncated == (max_rows == 3));
+  }
+  {  // a partition does not pay for what only a later one has of a buffer
+    const auto big = Numbers(0, 100);
+    const auto small = OneColumn("i", std::make_shared<arrow::Int64Array>(1, arrow::SliceBuffer(big->column_data(0)->buffers[1], 0, 8)));
+    OrderedParts parts(2, {kNoLimit, 808});
+    CHECK(parts.Add(1, big) && parts.Add(0, small) && parts.bytes() == 800);
+    CHECK(parts.Add(0, Numbers(0, 50)));
+  }
+  {  // the first rows of a batch have dictionaries of their own at every depth
+    const std::shared_ptr<arrow::Array> name = coded_as("[1, 0, 1]");
+    const auto nested = MUST(arrow::StructArray::Make({name}, {arrow::field("name", name->type())}));
+    const auto batch = Foreign(*OneColumn("s", nested));
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    Collector collector({1, kNoLimit}, &pool, Origin::kDriver, std::make_shared<Counted>());
+    CHECK(!collector.Add(batch) && collector.failure().ok());
+    const Fetched fetched = collector.Finish(nullptr);
+    CHECK(fetched.rows == 1 && fetched.batches[0]->Equals(*batch->Slice(0, 1)));
+    CHECK(BufferLedger().Add(*fetched.batches[0], [&](const arrow::Buffer& buffer) { return mcp::results::IsForeign(buffer, &pool); }) == 0);
+  }
   for (const int64_t rows : {2, 3}) {  // no room for a later partition is no matter when the result is complete without it
     arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
     const auto none = std::make_shared<Counted>();
@@ -605,6 +648,14 @@ void TestKeeping() {
   CHECK(!watch.expired());  // a buffer of the dictionary is still there
   held.reset();
   CHECK(watch.expired());
+
+  // Batches that share a dictionary still do.
+  const auto sent = OneColumn("d", MUST(names));
+  mcp::results::KeptDictionaries dictionaries;
+  const auto kept = std::make_shared<int>(1);
+  const auto one = mcp::results::KeptWith(*sent->Slice(0, 1), kept, &dictionaries);
+  const auto two = mcp::results::KeptWith(*sent->Slice(1, 1), kept, &dictionaries);
+  CHECK(one->column_data(0)->dictionary == two->column_data(0)->dictionary);
 }
 
 void TestOrderedParts() {

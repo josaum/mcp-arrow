@@ -14,8 +14,10 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -107,23 +109,42 @@ class KeepingBuffer final : public arrow::Buffer {
   const std::shared_ptr<const void> kept_;
 };
 
-inline std::shared_ptr<arrow::ArrayData> KeptWith(const arrow::ArrayData& data, const std::shared_ptr<const void>& kept) {
+/// What has been made of each dictionary, by the dictionary it was made of.
+using KeptDictionaries = std::unordered_map<const arrow::ArrayData*, std::shared_ptr<arrow::ArrayData>>;
+
+inline std::shared_ptr<arrow::ArrayData> KeptWith(const arrow::ArrayData& data, const std::shared_ptr<const void>& kept, KeptDictionaries* dictionaries) {
   auto copy = data.Copy();
   for (auto& buffer : copy->buffers) {
     if (buffer != nullptr && buffer->is_cpu()) buffer = std::make_shared<KeepingBuffer>(std::move(buffer), kept);
   }
-  for (auto& child : copy->child_data) child = KeptWith(*child, kept);
-  if (copy->dictionary != nullptr) copy->dictionary = KeptWith(*copy->dictionary, kept);
+  for (auto& child : copy->child_data) child = KeptWith(*child, kept, dictionaries);
+  if (copy->dictionary != nullptr) {
+    std::shared_ptr<arrow::ArrayData> made;
+    if (dictionaries != nullptr) {
+      if (const auto known = dictionaries->find(copy->dictionary.get()); known != dictionaries->end()) made = known->second;
+    }
+    if (made == nullptr) {
+      made = KeptWith(*copy->dictionary, kept, dictionaries);
+      if (dictionaries != nullptr) dictionaries->emplace(copy->dictionary.get(), made);
+    }
+    copy->dictionary = std::move(made);
+  }
   return copy;
 }
 
 }  // namespace detail
 
+using detail::KeptDictionaries;
+
 /// The same batch, whose buffers keep `kept` alive: what counts their memory, say, for as long as anyone has them.
-inline std::shared_ptr<arrow::RecordBatch> KeptWith(const arrow::RecordBatch& batch, const std::shared_ptr<const void>& kept) {
+///
+/// With `dictionaries`, batches that share a dictionary still share one, which spares an IPC writer from comparing its
+/// values. Every use of one such map must have the same `kept`, and the dictionaries it was made of must outlive it.
+inline std::shared_ptr<arrow::RecordBatch> KeptWith(const arrow::RecordBatch& batch, const std::shared_ptr<const void>& kept,
+                                                    KeptDictionaries* dictionaries = nullptr) {
   arrow::ArrayDataVector columns;
   columns.reserve(static_cast<size_t>(batch.num_columns()));
-  for (const auto& column : batch.column_data()) columns.push_back(detail::KeptWith(*column, kept));
+  for (const auto& column : batch.column_data()) columns.push_back(detail::KeptWith(*column, kept, dictionaries));
   return arrow::RecordBatch::Make(batch.schema(), batch.num_rows(), std::move(columns));
 }
 
@@ -195,6 +216,12 @@ class BufferLedger {
     return removed;
   }
 
+  /// Calls `visitor` with every buffer of `batch` that counts, as often as the batch has it.
+  template <typename Visitor>
+  void ForEach(const arrow::RecordBatch& batch, Visitor&& visitor) const {
+    Each(batch, visitor);
+  }
+
   /// What all of them take.
   [[nodiscard]] int64_t total() const {
     int64_t bytes = 0;
@@ -212,7 +239,9 @@ class BufferLedger {
   template <typename Visitor>
   void Each(const arrow::ArrayData& data, Visitor& visitor) const {
     for (const auto& buffer : data.buffers) {
-      if (buffer != nullptr && buffer->is_cpu() && buffer->size() > 0) visitor(whole_ ? WholeOf(*buffer) : *buffer);
+      if (buffer == nullptr || !buffer->is_cpu()) continue;
+      const auto& counted = whole_ ? WholeOf(*buffer) : *buffer;
+      if (counted.size() > 0) visitor(counted);
     }
     for (const auto& child : data.child_data) {
       if (child != nullptr) Each(*child, visitor);
@@ -351,6 +380,12 @@ class Collector {
     return false;
   }
 
+  /// Says that the buffers of `batch` which pass `counts` are held already: they take nothing of the limits.
+  template <typename Counts>
+  void Holds(const arrow::RecordBatch& batch, const Counts& counts) {
+    held_ += ledger_.Add(batch, counts);
+  }
+
   /// Why rows were turned away that the limits would have let through: there was no memory to copy them.
   [[nodiscard]] const arrow::Status& failure() const { return failure_; }
 
@@ -399,11 +434,13 @@ class Collector {
       return ReferencedBytes(*batch.Slice(0, count)).ValueOr(std::numeric_limits<int64_t>::max());
     };
     int64_t fit = rows;
-    if (estimate(rows) > bytes) {
+    // The estimate has what is held already in it as well.
+    const int64_t most = bytes > std::numeric_limits<int64_t>::max() - held_ ? bytes : bytes + held_;
+    if (estimate(rows) > most) {
       int64_t fits = 0, too_many = rows;
       while (too_many - fits > 1) {
         const int64_t middle = fits + (too_many - fits) / 2;
-        (estimate(middle) <= bytes ? fits : too_many) = middle;
+        (estimate(middle) <= most ? fits : too_many) = middle;
       }
       fit = fits;
     }
@@ -433,21 +470,33 @@ class Collector {
     return 0;
   }
 
-  /// The same rows in buffers of their own. With a dictionary of their own too, if it is still a driver's and nothing else
-  /// that is kept has it: it would keep all the memory of the batch for these few rows.
+  /// `data` with dictionaries of its own at every depth, for those that are still a driver's.
+  arrow::Result<std::shared_ptr<arrow::ArrayData>> WithOwnDictionaries(const arrow::ArrayData& data) const {
+    auto copy = data.Copy();
+    for (auto& child : copy->child_data) {
+      ARROW_ASSIGN_OR_RAISE(child, WithOwnDictionaries(*child));
+    }
+    if (auto values = copy->dictionary; values != nullptr) {
+      const auto alone = arrow::RecordBatch::Make(arrow::schema({arrow::field("", values->type)}), values->length, {values});
+      if (BufferLedger{true}.Additional(*alone, [this](const arrow::Buffer& buffer) { return IsForeign(buffer, pool_); }) > 0) {
+        ARROW_ASSIGN_OR_RAISE(const auto own, arrow::Concatenate({arrow::MakeArray(values)}, pool_));
+        values = own->data();
+      }
+      ARROW_ASSIGN_OR_RAISE(copy->dictionary, WithOwnDictionaries(*values));
+    }
+    return copy;
+  }
+
+  /// The same rows in buffers of their own. With dictionaries of their own too, if they are still a driver's: they would
+  /// keep all the memory of the batch for these few rows.
   arrow::Result<std::shared_ptr<arrow::RecordBatch>> Copy(const arrow::RecordBatch& batch) const {
     arrow::ArrayVector columns;
     columns.reserve(static_cast<size_t>(batch.num_columns()));
     for (const auto& column : batch.columns()) {
       ARROW_ASSIGN_OR_RAISE(auto copy, arrow::Concatenate({column}, pool_));
-      if (const auto& values = copy->data()->dictionary; values != nullptr && origin_ == Origin::kDriver) {
-        const auto alone = arrow::RecordBatch::Make(arrow::schema({arrow::field("", values->type)}), values->length, {values});
-        if (ledger_.Additional(*alone) > 0 && foreign_.Additional(*alone, [this](const arrow::Buffer& buffer) { return IsForeign(buffer, pool_); }) > 0) {
-          auto data = copy->data()->Copy();
-          ARROW_ASSIGN_OR_RAISE(const auto own, arrow::Concatenate({arrow::MakeArray(values)}, pool_));
-          data->dictionary = own->data();
-          copy = arrow::MakeArray(std::move(data));
-        }
+      if (origin_ == Origin::kDriver) {
+        ARROW_ASSIGN_OR_RAISE(auto data, WithOwnDictionaries(*copy->data()));
+        copy = arrow::MakeArray(std::move(data));
       }
       columns.push_back(std::move(copy));
     }
@@ -460,8 +509,103 @@ class Collector {
   BufferLedger ledger_;
   BufferLedger foreign_{true};  // of what is kept, what is not from the pool
   arrow::Status failure_;
+  int64_t held_ = 0;  // what Holds was told of
   Fetched out_;
 };
+
+namespace detail {
+
+/// What partitions keep alive. Those up to any one of them add up to what their rows take when put together: a buffer
+/// counts once, and what more of it a later partition has than those before it counts for that one.
+class PartsLedger {
+ public:
+  explicit PartsLedger(size_t count) : bytes_(count) {}
+
+  /// What is counted for partition `part`.
+  [[nodiscard]] int64_t bytes(size_t part) const { return bytes_[part]; }
+
+  /// Whether `buffer` is counted for partition `part` or one before it.
+  [[nodiscard]] bool Holds(size_t part, const arrow::Buffer& buffer) const {
+    const auto found = entries_.find(buffer.data());
+    return found != entries_.end() && Largest(found->second, part) >= buffer.size();
+  }
+
+  /// What the partitions up to `part` would take more with `batch` added to it.
+  [[nodiscard]] int64_t Additional(size_t part, const arrow::RecordBatch& batch) const {
+    int64_t added = 0;
+    for (const auto& [data, size] : BuffersOf(batch)) {
+      const auto found = entries_.find(data);
+      added += std::max<int64_t>(size - (found == entries_.end() ? 0 : Largest(found->second, part)), 0);
+    }
+    return added;
+  }
+
+  void Add(size_t part, const arrow::RecordBatch& batch) {
+    for (const auto& [data, size] : BuffersOf(batch)) {
+      Entry& entry = entries_[data];
+      Count(entry, -1);
+      entry[part].insert(size);
+      Count(entry, 1);
+    }
+  }
+
+  void Remove(size_t part, const arrow::RecordBatch& batch) {
+    for (const auto& [data, size] : BuffersOf(batch)) {
+      const auto found = entries_.find(data);
+      if (found == entries_.end()) continue;
+      Entry& entry = found->second;
+      const auto sizes = entry.find(part);
+      if (sizes == entry.end()) continue;
+      const auto one = sizes->second.find(size);
+      if (one == sizes->second.end()) continue;
+      Count(entry, -1);
+      sizes->second.erase(one);
+      if (sizes->second.empty()) entry.erase(sizes);
+      Count(entry, 1);
+      if (entry.empty()) entries_.erase(found);
+    }
+  }
+
+ private:
+  /// How much of one buffer each batch that uses it has, by partition.
+  using Entry = std::map<size_t, std::multiset<int64_t>>;
+
+  /// The most of it that partition `part` or one before it has.
+  static int64_t Largest(const Entry& entry, size_t part) {
+    int64_t largest = 0;
+    for (const auto& [user, sizes] : entry) {
+      if (user > part) break;
+      largest = std::max(largest, *sizes.rbegin());
+    }
+    return largest;
+  }
+
+  /// Adds what `entry` takes to the counts of the partitions, or with a `sign` of -1 takes it back.
+  void Count(const Entry& entry, int64_t sign) {
+    int64_t largest = 0;
+    for (const auto& [user, sizes] : entry) {
+      const int64_t more = std::max<int64_t>(*sizes.rbegin() - largest, 0);
+      bytes_[user] += sign * more;
+      largest += more;
+    }
+  }
+
+  /// The buffers of a batch, each once.
+  [[nodiscard]] std::unordered_map<const uint8_t*, int64_t> BuffersOf(const arrow::RecordBatch& batch) const {
+    std::unordered_map<const uint8_t*, int64_t> buffers;
+    each_.ForEach(batch, [&](const arrow::Buffer& buffer) {
+      int64_t& size = buffers[buffer.data()];
+      size = std::max(size, buffer.size());
+    });
+    return buffers;
+  }
+
+  BufferLedger each_;
+  std::unordered_map<const uint8_t*, Entry> entries_;
+  std::vector<int64_t> bytes_;
+};
+
+}  // namespace detail
 
 /// The partitions of one result while they are read side by side.
 ///
@@ -479,7 +623,7 @@ class OrderedParts {
  public:
   /// With a `pool`, the batches are a driver's, and are moved there as they come. What stays where it is goes on `account`.
   OrderedParts(size_t count, Limits limits, arrow::MemoryPool* pool = nullptr, std::shared_ptr<Account> account = nullptr)
-      : limits_(limits), pool_(pool), account_(std::move(account)), parts_(count) {}
+      : limits_(limits), pool_(pool), account_(std::move(account)), parts_(count), ledger_(count) {}
 
   /// False if partition `part` need not be read at all: nothing of it can be part of the result, and it
   /// is already known that the source has more rows than the result.
@@ -498,21 +642,27 @@ class OrderedParts {
       // What is before this batch only grows, so what does not fit now never will, and is not copied: there may be no
       // memory for all of the batch, where there is for the rows that are wanted.
       Limits left = limits_;
-      int64_t added = 0;
+      bool whole = true;
+      std::unordered_map<const uint8_t*, int64_t> shared;  // what of the batch is held already, say a dictionary
       {
         const std::lock_guard lock(mutex_);
-        const Held held = Before(part);
-        if (Full({held.rows + own.rows, held.bytes + own.bytes, held.ended})) {
+        const Held held = Through(part);
+        if (Full(held)) {
           more_ = true;
           return false;
         }
-        left.max_rows -= held.rows + own.rows;
-        left.max_bytes -= held.bytes + own.bytes;
-        added = own.ledger.Additional(*batch);
+        left.max_rows -= held.rows;
+        left.max_bytes -= held.bytes;
+        whole = batch->num_rows() <= left.max_rows && ledger_.Additional(part, *batch) <= left.max_bytes;
+        if (!whole) {
+          BufferLedger().ForEach(*batch, [&](const arrow::Buffer& buffer) {
+            if (ledger_.Holds(part, buffer)) shared.emplace(buffer.data(), buffer.size());
+          });
+        }
       }
-      if (batch->num_rows() > left.max_rows || added > left.max_bytes) {
-        left.max_bytes += BufferLedger().Add(*batch) - added;  // the dictionary that it shares with those before it
+      if (!whole) {
         Collector first(left, pool_, Origin::kDriver);
+        first.Holds(*batch, [&](const arrow::Buffer& buffer) { return shared.contains(buffer.data()); });
         cut = !first.Add(batch);
         taken = first.failure();
         Fetched rows = first.Finish(nullptr);
@@ -524,9 +674,7 @@ class OrderedParts {
       }
     }
     const std::lock_guard lock(mutex_);
-    Held held = Before(part);
-    held.rows += own.rows;
-    held.bytes += own.bytes;
+    Held held = Through(part);
     if (Full(held)) {  // the result ends before this batch
       more_ = true;
       return false;
@@ -541,12 +689,10 @@ class OrderedParts {
       }
     }
     if (batch != nullptr) {
-      const int64_t rows = batch->num_rows(), bytes = own.ledger.Add(*batch);
-      own.rows += rows;
-      own.bytes += bytes;
+      ledger_.Add(part, *batch);
+      own.rows += batch->num_rows();
       own.batches.push_back(std::move(batch));
-      held.rows += rows;
-      held.bytes += bytes;
+      held = Through(part);
     }
     // The rows of later partitions cannot stand in for those that were left out here.
     own.failure = std::move(taken);
@@ -561,22 +707,21 @@ class OrderedParts {
     for (size_t later = part + 1; later < parts_.size(); ++later) {
       Part& other = parts_[later];
       // With its last batch it is not full, so without it neither: the usual case, and nothing to look at.
-      while (!other.batches.empty() && Full({held.rows + other.rows, held.bytes + other.bytes, held.ended})) {
+      while (!other.batches.empty() && Full({held.rows + other.rows, held.bytes + ledger_.bytes(later), held.ended})) {
         const arrow::RecordBatch& last = *other.batches.back();
-        const int64_t freed = other.ledger.Remove(last);
-        if (!Full({held.rows + other.rows - last.num_rows(), held.bytes + other.bytes - freed, held.ended})) {
-          other.ledger.Add(last);  // the result reaches into this batch, or past it: it stays
+        ledger_.Remove(later, last);
+        if (!Full({held.rows + other.rows - last.num_rows(), held.bytes + ledger_.bytes(later), held.ended})) {
+          ledger_.Add(later, last);  // the result reaches into this batch, or past it: it stays
           break;
         }
         other.rows -= last.num_rows();
-        other.bytes -= freed;
         const int64_t elsewhere = foreign_.Remove(last);
         other.batches.pop_back();
         if (elsewhere > 0) account_->Shrink(elsewhere);
         more_ = true;
       }
       held.rows += other.rows;
-      held.bytes += other.bytes;
+      held.bytes += ledger_.bytes(later);
     }
     return !ends_inside;
   }
@@ -603,6 +748,7 @@ class OrderedParts {
       }
       part = Part();
     }
+    ledger_ = detail::PartsLedger(parts_.size());
     if (failure_.ok()) failure_ = collector.failure();
     Fetched fetched = collector.Finish(std::move(schema));
     fetched.truncated = fetched.truncated || more_;
@@ -623,9 +769,7 @@ class OrderedParts {
  private:
   struct Part {
     BatchVector batches;
-    BufferLedger ledger{};
     int64_t rows = 0;
-    int64_t bytes = 0;
     bool ended = false;     // the result ends after its batches, whatever later partitions have
     arrow::Status failure;  // why, if there was no memory for its next batch
   };
@@ -640,9 +784,16 @@ class OrderedParts {
     Held held;
     for (size_t i = 0; i < part; ++i) {
       held.rows += parts_[i].rows;
-      held.bytes += parts_[i].bytes;
+      held.bytes += ledger_.bytes(i);
       held.ended = held.ended || parts_[i].ended;
     }
+    return held;
+  }
+
+  /// What `part` and those before it hold, and whether the result ends before its next batch.
+  [[nodiscard]] Held Through(size_t part) const {
+    Held held = Before(part + 1);
+    held.ended = Before(part).ended;
     return held;
   }
 
@@ -653,6 +804,7 @@ class OrderedParts {
   std::shared_ptr<Account> account_;
   mutable std::mutex mutex_;
   std::vector<Part> parts_;
+  detail::PartsLedger ledger_;
   BufferLedger foreign_{true};  // of what the partitions hold, what is not from the pool
   arrow::Status failure_;
   bool more_ = false;  // the source has rows that are not part of the result

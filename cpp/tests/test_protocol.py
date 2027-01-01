@@ -106,10 +106,40 @@ def test_the_answers_of_a_batch_count_as_memory(start):
     answers = server.read(timeout=180)
     assert sorted(answer["id"] for answer in answers) == list(range(600))
     lost = [answer for answer in answers if "error" in answer]
-    assert lost and all(answer["error"]["code"] == -32000 and "more memory than the server allows" in answer["error"]["message"] for answer in lost), lost[:1]
+    assert lost and all(answer["error"]["code"] == -32000 and "more memory than the server allows" in answer["error"]["message"] and "may have run" in answer["error"]["message"] for answer in lost), lost[:1]
     assert sum(len(json.dumps(answer, separators=(",", ":"))) for answer in answers if "result" in answer) < 1_400_000  # the two limits together
     server.send([{"jsonrpc": "2.0", "id": "after", "method": "ping"}])  # the memory of the batch is free again
     assert server.read() == [{"jsonrpc": "2.0", "id": "after", "result": {}}]
+
+
+def test_batch_refuses_too_many_messages_before_dispatch(server):
+    handshake(server, "2025-03-26")
+    ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+    server.send([ping] + [5] * 4096)
+    refused = server.read()
+    assert refused["id"] is None and refused["error"]["code"] == -32600 and "none were run" in refused["error"]["message"]
+    server.send([ping])
+    assert server.read() == [{"jsonrpc": "2.0", "id": 1, "result": {}}]
+
+
+def test_batch_request_reservation_cannot_exceed_limit(server):
+    handshake(server, "2025-03-26")
+    call = {"jsonrpc": "2.0", "id": "call", "method": "tools/call", "params": {"name": "query_database", "arguments": ONE}}
+    note = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+    server.send([call, {**note, "padding": "x" * (49 << 20)}] + [note] * 4094)
+    answers = server.read(timeout=180)
+    assert len(answers) == 1 and answers[0]["id"] == "call"
+    assert answers[0]["error"]["code"] == -32000 and "did not run" in answers[0]["error"]["message"]
+
+
+def test_replacement_does_not_claim_a_ping_ran(start):
+    server = start("--max-held-bytes", 128, "--max-result-bytes", 128)
+    handshake(server, "2025-03-26")
+    request_id = "x" * 1000
+    server.send([{"jsonrpc": "2.0", "id": request_id, "method": "ping"}])
+    answer, = server.read()
+    assert answer["id"] == request_id and answer["error"]["code"] == -32000
+    assert "may have run" in answer["error"]["message"] and "This call ran" not in answer["error"]["message"]
 
 
 def test_requests_that_wait_are_bounded(server):

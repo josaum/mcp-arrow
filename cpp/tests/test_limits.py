@@ -299,6 +299,43 @@ def test_duckdb_has_a_share_of_the_memory_and_no_more(start, tmp_path, need, mon
     assert [name for name in os.listdir(tmp_path) if name.endswith(".tmp")] == []
 
 
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="requires process descriptor inspection")
+def test_duckdb_hard_links_share_one_engine_limit(start, tmp_path, need):
+    need("duckdb")
+    server = start("--max-result-bytes", 100_000_000, "--max-held-bytes", 100_000_000)
+    database, alias = tmp_path / "database.duckdb", tmp_path / "alias.duckdb"
+    server.ok("query_database", {"uri": f"duckdb://{database}", "sql": "select 1"})
+    os.link(database, alias)
+
+    def database_is_open():
+        directory = f"/proc/{server.process.pid}/fd"
+        for fd in os.listdir(directory):
+            try:
+                if os.path.samefile(f"{directory}/{fd}", database):
+                    return True
+            except OSError:  # a descriptor can close while the directory is read
+                pass
+        return False
+
+    until(lambda: not database_is_open())
+    slow = server.post("tools/call", {"name": "query_database", "arguments": {
+        "uri": f"duckdb://{database}", "sql": "select sum(length(md5(i::varchar))) from range(1000000000) t(i)",
+    }})
+    second = None
+    try:
+        until(database_is_open)
+        second = server.post("tools/call", {"name": "query_database", "arguments": {
+            "uri": f"duckdb://{alias}", "sql": "select current_setting('memory_limit') as most",
+        }})
+        answer = server.read(timeout=30)
+        assert answer["id"] == second and "error" not in answer, answer
+        assert '"most":"95.3 MiB"' in text_of(answer["result"])
+    finally:
+        for call in (slow, second):
+            if call is not None:
+                server.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": call}})
+
+
 def test_sqlite_has_a_share_of_the_memory_and_no_more(start, tmp_path):
     """A database in memory is all in memory, and one statement can put into it whatever it likes. SQLite counts what it has taken, for all its connections together."""
     server = start("--max-result-bytes", 20_000_000)  # SQLite has 64 MB, whatever that says
