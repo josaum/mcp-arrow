@@ -2649,8 +2649,8 @@ Result<std::vector<Piece>> PiecesOf(const Reading& reading, const std::shared_pt
 /// there are up to `at_once`: as many as BudgetPool::for_reading_ahead allows, and may become a part of the result. `every_row` says that the filter leaves out no row of these files.
 Result<Fetched> ReadFiles(const Reading& reading, Files files, Limits limits, size_t at_once, bool every_row) {
   struct Rows {
-    BatchVector batches;
     std::shared_ptr<mcp::results::Account> account;  // for those of their buffers that did not come from BudgetPool
+    BatchVector batches;
   };
   struct Ahead {
     Piece piece;
@@ -2665,7 +2665,7 @@ Result<Fetched> ReadFiles(const Reading& reading, Files files, Limits limits, si
   // Arrow queues the blocks of a CSV file that it reads in its own pool, however small the file is when compressed.
   const auto queued = [](const Piece& piece) { return piece.file->type_name() == "csv" ? kCsvQueuedBytes : int64_t{0}; };
   const auto read_ahead = [&others, &queued](const Piece& piece) -> Result<Rows> {
-    Rows rows{.batches = {}, .account = BudgetPool::Modest()->Open()};
+    Rows rows{.account = BudgetPool::Modest()->Open(), .batches = {}};
     mcp::results::BufferLedger counted(true);
     const auto blocks = BudgetPool::Modest()->Open();  // until the file has been read
     ARROW_RETURN_NOT_OK(blocks->Grow(queued(piece)));
