@@ -374,6 +374,8 @@ struct Target {
   std::string profile = {};
   /// The SQL opens files of its own with ATTACH. See Database::Open.
   bool attaches = false;
+  /// What a database that runs in this process may take of its memory, in bytes. Nothing is set for 0.
+  int64_t engine_bytes = 0;
 };
 
 namespace detail {
@@ -399,6 +401,9 @@ inline FileUri ParseFileUri(std::string_view rest) {
 }
 
 }  // namespace detail
+
+/// A number of bytes as DuckDB reads it in its settings.
+inline std::string DuckDbMemory(int64_t bytes) { return std::to_string(bytes / 1024) + "KiB"; }
 
 /// Where a path leads: a whole path without links and dots, whether there is a file at its end yet or not. Nothing
 /// when that cannot be told.
@@ -647,6 +652,7 @@ class Database {
 
   arrow::Status Init(const Target& target, const std::string* driver, bool* driver_missing) {
     profile_ = target.profile;
+    engine_bytes_ = target.engine_bytes;
     Problem problem;
     ARROW_RETURN_NOT_OK(problem.ToStatus(AdbcDatabaseNew(&database_, problem.slot()), "Could not start ADBC"));
     live_ = true;
@@ -682,6 +688,7 @@ class Database {
   std::optional<Dialect> dialect_;  // known from the first connection on
   std::string driver_;
   std::string profile_;
+  int64_t engine_bytes_ = 0;
 };
 
 /// With the drivers before this version a load into a table that is there is no transaction. One that fails leaves its rows.
@@ -716,6 +723,7 @@ class Connection {
       source.dialect_ = dialect;
     }
     if (source.dialect_ == Dialect::kSqlite) connection->Execute("PRAGMA busy_timeout = 5000");  // two calls may want to write to one file
+    if (source.engine_bytes_ > 0) connection->Limit(source.engine_bytes_, source.profile_);
     return connection;
   }
 
@@ -788,6 +796,24 @@ class Connection {
 
  private:
   explicit Connection(std::shared_ptr<Database> database) : database_(std::move(database)) {}
+
+  /// Tells a database that runs in this process how much memory it may take. The others are not asked.
+  ///
+  /// SQLite keeps 2 MB of a file for each connection, and no more. A database in memory is all in memory, and so is
+  /// what a statement sorts or groups there. Its limit is one for all its connections in this process, and a statement
+  /// can lower it, but not raise it.
+  ///
+  /// DuckDB that is named by a URI has its limit from the options that it is opened with. The one behind a profile is
+  /// told here, unless the profile says it: what stands there is the operator's.
+  void Limit(int64_t bytes, const std::string& profile) {
+    if (dialect() == Dialect::kSqlite) Execute(("PRAGMA hard_heap_limit = " + std::to_string(bytes)).c_str());
+    if (dialect() != Dialect::kDuckDb || profile.empty()) return;
+    const std::string text = TextOfProfile(profile);
+    if (text.find("memory_limit") == std::string::npos && text.find("max_memory") == std::string::npos) {
+      Execute(("SET memory_limit = '" + DuckDbMemory(bytes) + "'").c_str());
+    }
+    if (text.find("temp_directory") == std::string::npos) Execute("SET temp_directory = ''");
+  }
 
   /// Runs a statement that sets something. Where the database has no such setting, nothing is lost.
   void Execute(const char* sql) {

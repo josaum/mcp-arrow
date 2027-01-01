@@ -56,6 +56,9 @@
 #if defined(__linux__)
 #include <sys/prctl.h>
 #endif
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -459,6 +462,127 @@ std::string Redact(std::string text, std::string_view uri) {
 
 // ============================================================================================ memory
 
+/// Gives memory that was freed back to the operating system. Allocators keep it for the next request, and the process
+/// then stays as large as it ever was: with 400 MB of handles released, it was measured at the 830 MB of before.
+///
+/// That takes two calls. Arrow's pool has one for its own allocator. glibc has one for what was taken with malloc, which
+/// is what drivers do: the rows of a database are theirs. Neither is cheap, so they are not made for every handle that
+/// goes: a second after the last thing was freed, or five seconds after the first when something is freed all the time.
+/// It is never destroyed: a handle may go when the process ends.
+class Trimmer {
+ public:
+  static Trimmer& Instance() {
+    static auto* trimmer = new Trimmer();
+    return *trimmer;
+  }
+
+  /// Something may have been freed: a handle has gone, or a call has ended. Costs next to nothing.
+  void Freed() {
+    ++freed_;
+    if (pending_.load(std::memory_order_relaxed) || pending_.exchange(true)) return;
+    const std::lock_guard lock(mutex_);
+    wake_.notify_all();
+  }
+
+  /// The threads that calls run on, which take memory from the pool as Arrow's do. To be called before any of them does.
+  void Watch(arrow::internal::Executor* workers) { threads_[2].executor = workers; }
+
+  /// The thread that calls this takes memory from Arrow's pool. See EachThread.
+  void Allocates() {
+    thread_local bool known = false;
+    if (known) return;
+    known = true;
+    for (Threads& each : threads_) {
+      arrow::internal::Executor* const executor = each.executor.load();
+      each.count += executor != nullptr && executor->OwnsThisThread() ? 1 : 0;
+    }
+  }
+
+ private:
+  /// Threads that never end, and how many of them have taken memory from the pool.
+  struct Threads {
+    std::atomic<arrow::internal::Executor*> executor;
+    std::atomic<int> count{0};
+  };
+
+  Trimmer() {
+    try {
+      std::thread([this] { Run(); }).detach();
+    } catch (const std::system_error&) {  // there are no more threads: the memory stays where it is
+    }
+  }
+
+  void Run() {
+    // mimalloc has nothing to give back for a thread that never took anything from it.
+    arrow::MemoryPool* const pool = arrow::default_memory_pool();
+    if (uint8_t* first = nullptr; pool->Allocate(64, &first).ok()) pool->Free(first, 64);
+    std::unique_lock lock(mutex_);
+    while (true) {
+      wake_.wait(lock, [this] { return pending_.load(); });
+      const auto latest = Steady::now() + kLatest;
+      for (uint64_t seen = freed_.load(), before = seen - 1; seen != before && Steady::now() < latest; seen = freed_.load()) {
+        before = seen;
+        lock.unlock();
+        std::this_thread::sleep_for(kQuiet);
+        lock.lock();
+      }
+      pending_ = false;
+      lock.unlock();
+      if (pool->backend_name() == "mimalloc") EachThread();
+      pool->ReleaseUnused();
+#if defined(__GLIBC__)
+      ::malloc_trim(0);
+#endif
+      lock.lock();
+    }
+  }
+
+  /// mimalloc keeps memory for the thread that took it, and only that thread gives it back: a column that one of Arrow's
+  /// threads has read stays with it when another thread frees the handle. So each of these threads is asked. A thread
+  /// that has done its part waits for the others, or the first one free would do the part of all. Threads that are busy
+  /// come to it when they are free, and nobody waits for them.
+  ///
+  /// Arrow's threads for computing are few, and all of them are asked: Arrow takes memory there that this program does not
+  /// see. Of the threads for I/O there can be hundreds. As many are asked as have taken memory from the pool, and Arrow
+  /// does not say which ones they are, so some of those may be left out.
+  void EachThread() {
+    struct Round {
+      std::mutex mutex;
+      std::condition_variable turned;
+      int wanted = 0, begun = 0, done = 0;
+    };
+    const auto round = std::make_shared<Round>();
+    std::unique_lock lock(round->mutex);
+    try {
+      for (Threads& each : threads_) {
+        arrow::internal::Executor* const executor = each.executor.load();
+        if (executor == nullptr) continue;
+        for (int left = &each == threads_.data() ? executor->GetCapacity() : each.count.load(); left > 0; --left) {
+          const Status spawned = executor->Spawn([round] {
+            arrow::default_memory_pool()->ReleaseUnused();
+            std::unique_lock turn(round->mutex);
+            ++round->begun;
+            round->turned.notify_all();
+            round->turned.wait_for(turn, kHeld, [&round] { return round->begun >= round->wanted; });
+            ++round->done;
+            round->turned.notify_all();
+          });
+          round->wanted += spawned.ok() ? 1 : 0;
+        }
+      }
+    } catch (const std::system_error&) {  // Arrow wanted another thread for it, and there are no more
+    }
+    round->turned.wait_for(lock, kWaited, [&round] { return round->done >= round->wanted; });
+  }
+
+  static constexpr std::chrono::milliseconds kQuiet{1000}, kLatest{5000}, kHeld{20}, kWaited{200};
+  std::array<Threads, 3> threads_{{{arrow::internal::GetCpuThreadPool()}, {arrow::io::default_io_context().executor()}, {nullptr}}};
+  std::atomic<uint64_t> freed_{0};
+  std::atomic<bool> pending_{false};
+  std::mutex mutex_;
+  std::condition_variable wake_;
+};
+
 /// Arrow's default pool with a limit on what may be allocated through it at one time. Compressed Parquet
 /// and IPC files can expand by orders of magnitude, so the size of a file says nothing about the memory
 /// it needs. The pool is never destroyed: the buffers it hands out live as long as the tables that use them.
@@ -484,6 +608,7 @@ class BudgetPool final : public arrow::MemoryPool {
   }
 
   Status Allocate(int64_t size, int64_t alignment, uint8_t** out) override {
+    Trimmer::Instance().Allocates();
     if (!Reserve(size)) return Refuse(size);
     const Status status = inner_->Allocate(size, alignment, out);
     if (!status.ok()) budget_->used_ -= size;
@@ -563,6 +688,7 @@ struct Handle {
   Handle& operator=(const Handle&) = delete;
   ~Handle() {
     if (memfd >= 0) ::close(memfd);  // clients that mapped the memory keep their pages
+    Trimmer::Instance().Freed();
   }
 };
 
@@ -3445,6 +3571,10 @@ class Server {
     if (tool == arguments_.end()) return Error(call.id, kInvalidParams, std::format("Unknown tool: {}", name));
     if (!has_args) return ToolError(call, "This tool needs arguments");
     if (HasNul(args)) return ToolError(call, "The arguments have a NUL character in a text. No name and no statement can have one");
+    // What a call took and did not keep is free when it ends: what it read ahead, and the memory of a database that ran in this process.
+    const struct Ended {
+      ~Ended() { Trimmer::Instance().Freed(); }
+    } ended;
     // Nothing a tool does may take the server down: a C++ exception here becomes an answer.
     try {
       if (const auto wrong = UnknownArgument(tool->first, tool->second, given)) return ToolError(call, *wrong);
@@ -3539,6 +3669,24 @@ class Server {
     });
   }
 
+  /// What a database that runs in this process may take: as much as one result. With less than 64 MB DuckDB cannot read
+  /// a CSV file or make a table of a million rows, so that is the least, however small a result may be.
+  [[nodiscard]] int64_t EngineBytes() const { return std::max<int64_t>(config_.max_result_bytes, 64'000'000); }
+
+  /// What to add when a database in this process says that it is out of memory. Its own words are about settings of its
+  /// own. The limit is this server's, and what helps is to ask for less.
+  [[nodiscard]] std::string EngineHint(std::string_view uri, const std::string& said) const {
+    if (said.find("Out of Memory Error") != std::string::npos) {  // DuckDB, also behind a profile
+      return std::format("\nThis server gives DuckDB {} for a call (--max-result-bytes, and 64 MB at least) and no directory for temporary files. "
+                         "A statement that sorts, groups or joins fewer rows at a time needs less.", HumanBytes(EngineBytes()));
+    }
+    if (SchemeOf(uri) == "sqlite" && said.find("out of memory") != std::string::npos) {
+      return std::format(". This server gives SQLite {} for all that it does at one time (--max-result-bytes, and 64 MB at least). "
+                         "A database in memory counts as a whole: put less into it, or use a file", HumanBytes(EngineBytes()));
+    }
+    return {};
+  }
+
   /// The database that `uri` names, as this server may open it.
   Result<mcp::adbc::Target> TargetFor(std::string_view uri) const {
     ARROW_RETURN_NOT_OK(CheckSource(uri));
@@ -3546,6 +3694,15 @@ class Server {
     // SQL in DuckDB reads and writes other files, and loads extensions from the network. Unless every source is
     // open, what is not on the list is not for a statement to open.
     if (!config_.everything && SchemeOf(uri) == "duckdb") target.options.emplace_back("enable_external_access", "false");
+    // SQLite and DuckDB run in this process, and what they take is not in BudgetPool. DuckDB would take four fifths of
+    // the memory of this machine, and then write what does not fit to a directory .tmp where this process was started.
+    // Neither is for it to decide: it has what one result may take, and no directory. What does not fit then fails, and
+    // DuckDB says so.
+    target.engine_bytes = EngineBytes();
+    if (SchemeOf(uri) == "duckdb") {
+      target.options.emplace_back("memory_limit", mcp::adbc::DuckDbMemory(target.engine_bytes));
+      target.options.emplace_back("temp_directory", "");
+    }
     return target;
   }
 
@@ -3604,7 +3761,7 @@ class Server {
     if (!target.ok()) return ToolError(call, target.status().message());
     if (const Status allowed = CheckSql(uri, sql); !allowed.ok()) return ToolError(call, allowed.message());
     auto fetched = ExecuteSql(*target, std::string(sql), {max_rows, config_.max_result_bytes}, call.stop);
-    if (!fetched.ok()) return ToolError(call, Redact(fetched.status().message(), uri) + DriverHint(fetched.status().message()));
+    if (!fetched.ok()) return ToolError(call, Redact(fetched.status().message(), uri) + DriverHint(fetched.status().message()) + EngineHint(uri, fetched.status().message()));
 
     std::string remark = fetched->remark;
     if (subject_template || context || has_type == Arg::kGiven || has_layout == Arg::kGiven) {
@@ -4507,6 +4664,7 @@ class RunningCalls {
   /// the thread that hears of cancellations and signals.
   Status Start() {
     ARROW_ASSIGN_OR_RAISE(workers_, arrow::internal::ThreadPool::Make(kWorkers));
+    Trimmer::Instance().Watch(workers_.get());
     std::promise<void> all_there;
     const std::shared_future<void> start = all_there.get_future().share();
     for (int i = 0; i < kWorkers; ++i) (void)workers_->Spawn([start] { start.wait(); });
