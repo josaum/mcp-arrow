@@ -392,6 +392,9 @@ void TestCanonicalJson() {
 }
 
 void TestContexts() {
+  CHECK(!HasBase(VerifyContext(R"([{"@base":"https://example.org/"},null,{"@vocab":"urn:x:"}])").ValueOrDie()));
+  CHECK(!HasBase(VerifyContext(R"([{"@base":"https://example.org/"},{"@base":null}])").ValueOrDie()));
+  CHECK(HasBase(VerifyContext(R"([null,{"@base":"https://example.org/"}])").ValueOrDie()));
   const std::string context = R"({"name": "https://schema.org/name", "@vocab": "https://example.org/"})";
   const auto verified = VerifyContext(context).ValueOrDie();
   CHECK_EQ(verified.json, R"({"@vocab":"https://example.org/","name":"https://schema.org/name"})");
@@ -474,6 +477,19 @@ void TestFramedEntities() {
   CHECK(LooksLikeKeyword("@id") && LooksLikeKeyword("_@id") && LooksLikeKeyword("__@") && LooksLikeKeyword("@"));
   CHECK(!LooksLikeKeyword("id") && !LooksLikeKeyword("_id") && !LooksLikeKeyword("a@b") && !LooksLikeKeyword("") && !LooksLikeKeyword("___"));
   const auto inner = arrow::struct_({arrow::field("@context", arrow::utf8()), arrow::field("_@context", arrow::utf8()), arrow::field("plain", arrow::utf8())});
+  const auto literal_child = arrow::struct_({arrow::field("hidden", arrow::utf8())});
+  const auto visible_child = arrow::struct_({arrow::field("inside", arrow::utf8())});
+  const auto field_names_schema = arrow::schema(
+      {arrow::field("s", arrow::struct_({arrow::field("@context", arrow::utf8()), arrow::field("id", arrow::utf8()), arrow::field("id", arrow::int8()),
+                                         arrow::field("@json", literal_child), arrow::field("visible", visible_child)})),
+       arrow::field("@payload", arrow::struct_({arrow::field("ignored", arrow::utf8())}))});
+  CHECK((FieldNamesInside(*field_names_schema, {"_@json", "_@payload"}) ==
+         std::vector<std::string>{"_@context", "id", "id_2", "_@json", "visible", "inside"}));
+  const auto duplicated = arrow::StructArray::Make({Array(arrow::int8(), "[1]"), Array(arrow::int8(), "[2]")},
+      arrow::FieldVector{arrow::field("id", arrow::int8()), arrow::field("id", arrow::int8())}).ValueOrDie();
+  const auto alias_schema = arrow::schema({arrow::field("s", duplicated->type())},
+      arrow::key_value_metadata({"jsonld:context"}, {R"({"@vocab":"urn:x:","id_2":"@id"})"}));
+  CHECK(DecodeFramedEntities(*arrow::RecordBatch::Make(alias_schema, 1, {duplicated})).status().message().find("field 'id_2' @id") != std::string::npos);
   const auto keyed = arrow::map(arrow::utf8(), arrow::list(inner));
   const auto names = arrow::RecordBatch::Make(
       arrow::schema({arrow::field("@id", arrow::utf8()), arrow::field("_@id", arrow::utf8()), arrow::field("s", inner), arrow::field("m", keyed),
