@@ -272,7 +272,9 @@ def test_duckdb_has_a_share_of_the_memory_and_no_more(start, tmp_path, need, mon
     # SQL cannot give it more, or a directory: that is what its own error says to do.
     for sql in ("set memory_limit = '90GB'; select 1", "SET GLOBAL \"max_memory\" = '90GB'", "pragma temp_directory='/tmp'", "select 1; reset memory_limit"):
         assert "is for this server to say" in server.refused("query_database", {"uri": "duckdb://", "sql": sql}), sql
-    for sql in ("set threads = 1; select 42 as answer", "select 42 as answer, 'set memory_limit' as said"):
+    for sql in ("/* a /* b */ select */ set memory_limit = '90GB'; select 1", "set /* /* ; */ ; */ memory_limit = '90GB'; select 1", "select 1 -- \r; set memory_limit = '90GB'"):  # DuckDB would run these
+        assert "is for this server to say" in server.refused("query_database", {"uri": "duckdb://", "sql": sql}), sql
+    for sql in ("set threads = 1; select 42 as answer", "set threads = 1; select 42 as answer, current_setting('memory_limit') as most"):
         assert '"answer":42' in text_of(server.ok("query_database", {"uri": "duckdb://", "sql": sql})), sql
     # Calls that open one file at one time have one database there. Its limit is theirs together, and not in each other's way.
     calls = [server.post("tools/call", {"name": "query_database", "arguments": {"uri": f"duckdb://{tmp_path}/own.duckdb", "sql": "select count(*) as n from range(3000000) t(i)"}}) for _ in range(6)]

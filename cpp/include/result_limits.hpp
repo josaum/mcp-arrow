@@ -88,13 +88,24 @@ inline arrow::Result<int64_t> ReferencedBytes(const arrow::RecordBatch& batch) {
   return arrow::util::ReferencedBufferSize(*arrow::RecordBatch::Make(batch.schema(), batch.num_rows(), std::move(columns)));
 }
 
+/// The buffer that this one is a piece of, or the buffer itself.
+inline const arrow::Buffer& WholeOf(const arrow::Buffer& buffer) {
+  const arrow::Buffer* whole = &buffer;
+  while (whole->parent() != nullptr) whole = whole->parent().get();
+  return *whole;
+}
+
 /// Counts the memory that batches keep alive.
 ///
 /// A buffer counts once, however many batches, columns or slices point at it. A scanner hands a large
 /// batch out as many slices of the same buffers, and the batches of a stream share one dictionary: adding
 /// up what each batch refers to would count such memory many times over.
+///
+/// A piece of a buffer counts as the piece, or as all of the buffer when `whole` says so: that is what it keeps alive.
 class BufferLedger {
  public:
+  explicit BufferLedger(bool whole = false) : whole_(whole) {}
+
   /// Counts the buffers of `batch`. Returns the bytes that were not counted before.
   int64_t Add(const arrow::RecordBatch& batch) {
     return Add(batch, [](const arrow::Buffer&) { return true; });
@@ -167,9 +178,9 @@ class BufferLedger {
   };
 
   template <typename Visitor>
-  static void Each(const arrow::ArrayData& data, Visitor& visitor) {
+  void Each(const arrow::ArrayData& data, Visitor& visitor) const {
     for (const auto& buffer : data.buffers) {
-      if (buffer != nullptr && buffer->is_cpu() && buffer->size() > 0) visitor(*buffer);
+      if (buffer != nullptr && buffer->is_cpu() && buffer->size() > 0) visitor(whole_ ? WholeOf(*buffer) : *buffer);
     }
     for (const auto& child : data.child_data) {
       if (child != nullptr) Each(*child, visitor);
@@ -178,10 +189,11 @@ class BufferLedger {
   }
 
   template <typename Visitor>
-  static void Each(const arrow::RecordBatch& batch, Visitor&& visitor) {
+  void Each(const arrow::RecordBatch& batch, Visitor&& visitor) const {
     for (const auto& column : batch.column_data()) Each(*column, visitor);
   }
 
+  bool whole_;
   std::unordered_map<const uint8_t*, Entry> entries_;  // by where the buffer's bytes are
   uint64_t visit_ = 0;
 };
@@ -191,9 +203,7 @@ class BufferLedger {
 /// conversion to the type of a column. A buffer knows its pool, and a slice its buffer. What a driver allocated says that
 /// it is from Arrow's own pool, so `pool` cannot be that one.
 inline bool IsForeign(const arrow::Buffer& buffer, const arrow::MemoryPool* pool) {
-  const arrow::Buffer* whole = &buffer;
-  while (whole->parent() != nullptr) whole = whole->parent().get();
-  const auto* const manager = dynamic_cast<const arrow::CPUMemoryManager*>(whole->memory_manager().get());
+  const auto* const manager = dynamic_cast<const arrow::CPUMemoryManager*>(WholeOf(buffer).memory_manager().get());
   return manager == nullptr || (manager->pool() != pool && dynamic_cast<const CountedPool*>(manager->pool()) == nullptr);
 }
 
@@ -411,7 +421,7 @@ class Collector {
   arrow::MemoryPool* pool_;
   const Origin origin_;
   BufferLedger ledger_;
-  BufferLedger foreign_;  // of what is kept, what is not from the pool
+  BufferLedger foreign_{true};  // of what is kept, what is not from the pool
   arrow::Status failure_;
   Fetched out_;
 };
@@ -554,14 +564,14 @@ class OrderedParts {
         room = false;
         failure_ = part.failure;
       }
-      part = Part{};
+      part = Part();
     }
     if (failure_.ok()) failure_ = collector.failure();
     Fetched fetched = collector.Finish(std::move(schema));
     fetched.truncated = fetched.truncated || more_;
     fetched.no_memory = !failure_.ok();
     if (account_ != nullptr) {
-      BufferLedger before = std::exchange(foreign_, {}), after;
+      BufferLedger before = std::exchange(foreign_, BufferLedger(true)), after(true);
       int64_t gone = before.total();
       for (const auto& batch : fetched.batches) gone -= after.Add(*batch, Foreign());
       if (gone > 0) account_->Shrink(gone);
@@ -576,7 +586,7 @@ class OrderedParts {
  private:
   struct Part {
     BatchVector batches;
-    BufferLedger ledger;
+    BufferLedger ledger{};
     int64_t rows = 0;
     int64_t bytes = 0;
     bool ended = false;     // the result ends after its batches, whatever later partitions have
@@ -606,7 +616,7 @@ class OrderedParts {
   std::shared_ptr<Account> account_;
   mutable std::mutex mutex_;
   std::vector<Part> parts_;
-  BufferLedger foreign_;  // of what the partitions hold, what is not from the pool
+  BufferLedger foreign_{true};  // of what the partitions hold, what is not from the pool
   arrow::Status failure_;
   bool more_ = false;  // the source has rows that are not part of the result
 };

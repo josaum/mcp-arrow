@@ -78,6 +78,7 @@ inline std::string PercentDecoded(std::string_view text) {
 struct Quoting {
   bool escapes = false;   // as in MySQL: a backslash takes the character after it along, "#" starts a comment, and "--" only with a blank
   bool brackets = false;  // [a name], as in SQLite and SQL Server
+  bool nested = false;    // as in PostgreSQL and DuckDB: a comment in a comment, and "--" up to a carriage return too. For others the first "*/" ends both
 };
 
 /// The words of a SQL text in lower case, one after the other, without comments and quoted parts. A ";" is a word.
@@ -94,10 +95,9 @@ class SqlWords {
         return ";";
       }
       if (StartsComment()) {
-        at_ = std::min(sql_.find('\n', at_), sql_.size());
+        at_ = std::min(sql_.find_first_of(quoting_.nested ? "\r\n" : "\n", at_), sql_.size());
       } else if (sql_.substr(at_).starts_with("/*")) {
-        const size_t end = sql_.find("*/", at_ + 2);
-        at_ = end == std::string_view::npos ? sql_.size() : end + 2;
+        SkipComment();
       } else if (c == '\'' || c == '"' || c == '`') {
         SkipQuoted(c, quoting_.escapes && c != '`');
       } else if (c == '[' && quoting_.brackets) {
@@ -141,6 +141,23 @@ class SqlWords {
   [[nodiscard]] bool StartsComment() const {
     if (!quoting_.escapes) return sql_.substr(at_).starts_with("--");
     return sql_[at_] == '#' || (sql_.substr(at_).starts_with("--") && (at_ + 2 == sql_.size() || std::isspace(static_cast<unsigned char>(sql_[at_ + 2])) != 0));
+  }
+
+  void SkipComment() {
+    int depth = 0;
+    do {
+      const std::string_view rest = sql_.substr(at_);
+      if (rest.starts_with("/*") && (depth == 0 || quoting_.nested)) {
+        ++depth;
+        at_ += 2;
+      } else if (rest.starts_with("*/")) {
+        --depth;
+        at_ += 2;
+      } else {
+        ++at_;
+      }
+    } while (depth > 0 && at_ < sql_.size());
+    at_ = std::min(at_, sql_.size());
   }
 
   /// From an opening quote to after the closing one. A quote inside is written twice, which reads as two quoted
@@ -216,17 +233,17 @@ inline bool IsSqliteMemory(std::string_view name) {
 /// Whether a statement may change something. Everything that is not plainly a question is taken for a change. A SELECT that
 /// calls a function with side effects is not told from any other: see CalledFunctions.
 inline bool MayChangeData(std::string_view sql) {
-  const std::string first = SqlWords(sql).Next();
-  if (first != "with") return !OneOf(first, {"select", "values", "table", "from", "show", "explain", "describe", "desc", "summarize", "pragma"});
-  // Which quotes this database knows is not certain here, so a change that is there for any reading counts. One too
-  // many costs some reading, one too few would lose a change.
-  for (const bool escapes : {false, true}) {
-    for (const bool brackets : {false, true}) {
-      SqlWords words(sql, {escapes, brackets});
-      std::string before;
-      for (std::string word = words.Next(); !word.empty(); before = std::exchange(word, words.Next())) {
-        if (OneOf(word, {"insert", "update", "delete", "merge"}) || (before == "replace" && word == "into")) return true;
-      }
+  // Which quotes and comments this database knows is not certain here, so a change that is there for any reading counts.
+  // One too many costs some reading, one too few would lose a change.
+  for (int reading = 0; reading < 8; ++reading) {
+    SqlWords words(sql, {.escapes = (reading & 1) != 0, .brackets = (reading & 2) != 0, .nested = (reading & 4) != 0});
+    std::string before, word = words.Next();
+    if (word != "with") {
+      if (!OneOf(word, {"select", "values", "table", "from", "show", "explain", "describe", "desc", "summarize", "pragma"})) return true;
+      continue;
+    }
+    for (; !word.empty(); before = std::exchange(word, words.Next())) {
+      if (OneOf(word, {"insert", "update", "delete", "merge"}) || (before == "replace" && word == "into")) return true;
     }
   }
   return false;
@@ -250,12 +267,16 @@ inline bool HasSeveralStatements(std::string_view sql) {
   return !word.empty();
 }
 
-/// Whether a word stands in a SQL text, outside of quotes and comments.
+/// Whether a word stands in a SQL text, outside of quotes and comments: for a database that knows comments in comments, or
+/// for one that does not.
 inline bool Mentions(std::string_view sql, std::string_view wanted) {
-  SqlWords words(sql);
-  std::string word = words.Next();
-  while (!word.empty() && word != wanted) word = words.Next();
-  return !word.empty();
+  for (const bool nested : {false, true}) {
+    SqlWords words(sql, {.nested = nested});
+    for (std::string word = words.Next(); !word.empty(); word = words.Next()) {
+      if (word == wanted) return true;
+    }
+  }
+  return false;
 }
 
 /// The functions that a SQL text calls, by their names without a schema, in lower case.
@@ -274,10 +295,13 @@ inline std::vector<std::string> CalledFunctions(std::string_view sql) {
   return names;
 }
 
-/// The statements of a SQL text, each without the ";" at its end.
+/// How DuckDB reads a SQL text.
+inline constexpr Quoting kDuckDbQuoting{.nested = true};
+
+/// The statements of a SQL text for DuckDB, each without the ";" at its end.
 inline std::vector<std::string_view> Statements(std::string_view sql) {
   std::vector<std::string_view> statements;
-  SqlWords words(sql);
+  SqlWords words(sql, kDuckDbQuoting);
   size_t start = 0;
   bool empty = true;
   for (std::string word = words.Next(); !word.empty(); word = words.Next()) {
@@ -297,12 +321,12 @@ inline std::vector<std::string_view> Statements(std::string_view sql) {
 inline bool ChangesBeforeTheLast(std::string_view sql) {
   auto statements = Statements(sql);
   if (!statements.empty()) statements.pop_back();
-  return std::ranges::any_of(statements, [](std::string_view statement) { return !OneOf(SqlWords(statement).Next(), {"set", "reset", "use", "load"}) && MayChangeData(statement); });
+  return std::ranges::any_of(statements, [](std::string_view statement) { return !OneOf(SqlWords(statement, kDuckDbQuoting).Next(), {"set", "reset", "use", "load"}) && MayChangeData(statement); });
 }
 
-/// The last statement of a SQL text, for a database that runs all of them and returns what the last one does.
+/// The last statement of a SQL text for DuckDB, which runs all of them and returns what the last one does.
 inline std::string_view LastStatement(std::string_view sql) {
-  SqlWords words(sql);
+  SqlWords words(sql, kDuckDbQuoting);
   size_t start = 0, next = 0;
   for (std::string word = words.Next(); !word.empty(); word = words.Next()) {
     if (word == ";") {
@@ -316,7 +340,7 @@ inline std::string_view LastStatement(std::string_view sql) {
 
 /// A SQL text without the ";" at its end and what follows that, for a database that puts it into brackets.
 inline std::string_view WithoutEnd(std::string_view sql) {
-  SqlWords words(sql);
+  SqlWords words(sql, {.nested = true});  // PostgreSQL and DuckDB
   size_t end = std::string_view::npos;
   for (std::string word = words.Next(); !word.empty(); word = words.Next()) {
     end = word != ";" ? std::string_view::npos : std::min(end, words.at() - 1);
@@ -516,20 +540,33 @@ inline bool ProfileSets(const std::string& text, std::string_view option) {
 }
 
 /// Whether a SQL text may change how much memory a database in this process takes, or where DuckDB writes what does not fit.
-/// A statement that sets something and has the name of such a setting anywhere is taken for one that does: how the name is
-/// written, and what stands between the words, is then no matter.
+///
+/// The text is not taken apart for that: comments in comments, a line that ends at a carriage return and the like each hid
+/// a statement from this program that the database then ran. So one that has the name of such a setting and a word that
+/// sets something, anywhere and in any order, is taken for one that does. It may be harmless, and is refused all the same.
+/// To ask for the value is none: current_setting('memory_limit') is left out.
 inline bool ChangesMemory(Dialect dialect, std::string_view sql) {
-  if (dialect == Dialect::kDuckDb) {
-    return std::ranges::any_of(Statements(sql), [](std::string_view statement) {
-      const std::string text = Lower(statement);
-      return OneOf(SqlWords(statement).Next(), {"set", "reset", "pragma"}) &&
-             std::ranges::any_of(std::array<std::string_view, 3>{"memory_limit", "max_memory", "temp_directory"}, [&](std::string_view name) { return text.find(name) != std::string::npos; });
-    });
+  if (dialect != Dialect::kDuckDb && dialect != Dialect::kSqlite) return false;
+  std::string text = Lower(sql);
+  if (dialect == Dialect::kSqlite) {  // which does what some of these say when it only explains them
+    const size_t name = text.find("heap_limit");
+    return name != std::string::npos && text.find("pragma") != std::string::npos && text.find_first_of("=(", name) != std::string::npos;
   }
-  // SQLite does what some of these say when it only explains them.
-  if (dialect != Dialect::kSqlite || !Mentions(sql, "pragma")) return false;
-  const size_t name = Lower(sql).find("heap_limit");
-  return name != std::string::npos && sql.find_first_of("=(", name) != std::string_view::npos;
+  constexpr std::array<std::string_view, 3> kSettings{"memory_limit", "max_memory", "temp_directory"};
+  for (const std::string_view setting : kSettings) {
+    const std::string asked = "current_setting('" + std::string(setting) + "')";
+    for (size_t at = text.find(asked); at != std::string::npos; at = text.find(asked, at)) text.replace(at, asked.size(), "0");
+  }
+  // Whatever is no part of a plain name ends a word, blanks beyond ASCII among them.
+  const auto word = [&text](std::string_view wanted) {
+    const auto inside = [&text](size_t at) { return at < text.size() && (text[at] == '_' || (text[at] >= 'a' && text[at] <= 'z') || (text[at] >= '0' && text[at] <= '9')); };
+    for (size_t at = text.find(wanted); at != std::string::npos; at = text.find(wanted, at + 1)) {
+      if (!(at > 0 && inside(at - 1)) && !inside(at + wanted.size())) return true;
+    }
+    return false;
+  };
+  const auto has = [&text](std::string_view part) { return text.find(part) != std::string::npos; };
+  return std::ranges::any_of(kSettings, has) && (word("set") || word("reset") || word("pragma"));
 }
 
 inline arrow::Result<Target> ResolveTarget(std::string_view uri) {

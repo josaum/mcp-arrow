@@ -177,6 +177,8 @@ def test_refused_duckdb_settings_do_not_evict_handles(start, tmp_path, need):
     assert server.ok("export_handle_jsonld", {"handleId": held, "maxRows": 1})
     assert "is for this server to say" in server.refused("query_database", {"uri": "profile://lake", "sql": "set memory_limit = '1GB'"})
     assert server.ok("export_handle_jsonld", {"handleId": held, "maxRows": 1})
+    assert "a database in memory" in server.refused("ingest_arrow_handle", {"handleId": held, "uri": "duckdb://", "table": "t"})
+    assert server.ok("export_handle_jsonld", {"handleId": held, "maxRows": 1})
     error = server.refused("query_database", {"uri": "duckdb://", "sql": "select 1"})
     assert "64 MB" in error and "Release handles" in error and "wait for other calls" in error
     server.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": first}})

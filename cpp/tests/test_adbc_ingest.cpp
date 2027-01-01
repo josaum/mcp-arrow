@@ -400,15 +400,26 @@ void TestStatements() {
   CHECK(ChangesMemory(Dialect::kDuckDb, "SET temp_directory TO '/tmp'"));
   CHECK(ChangesMemory(Dialect::kDuckDb, "SET \"memory_limit\" /* comment */ TO '1GiB'"));
   CHECK(ChangesMemory(Dialect::kDuckDb, "SET memory_limit TO CASE WHEN 1=1 THEN '1GB' ELSE '2GB' END"));
-  CHECK(!ChangesMemory(Dialect::kDuckDb, "SET threads TO CASE WHEN 1=1 THEN 1 ELSE 2 END; SELECT 'memory_limit'"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SET threads TO CASE WHEN 1=1 THEN 1 ELSE 2 END; SELECT 'memory_limit'"));
   CHECK(ChangesMemory(Dialect::kDuckDb, "SET GLOBAL  \n  memory_limit = '1GB'"));
   CHECK(ChangesMemory(Dialect::kDuckDb, "SET\u00a0GLOBAL\u00a0memory_limit = '1GB'"));
   CHECK(ChangesMemory(Dialect::kDuckDb, "RESET LOCAL memory_limit"));
   CHECK(ChangesMemory(Dialect::kDuckDb, "SET SESSION max_memory = '1GiB'"));
   CHECK(ChangesMemory(Dialect::kDuckDb, "SELECT 1 /* ; */; PRAGMA \"max_memory\"='1GiB'"));
   CHECK(!ChangesMemory(Dialect::kDuckDb, "SET threads = 1; SELECT current_setting('memory_limit')"));
-  CHECK(!ChangesMemory(Dialect::kDuckDb, "SELECT 'SET memory_limit = 1', 'memory_limit' /* = */"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "SELECT 'SET memory_limit = 1', 'memory_limit' /* = */"));
   CHECK(ChangesMemory(Dialect::kDuckDb, "SET /* /* */ */ memory_limit = '1GiB'"));
+  for (const char* sql : {"/* a /* b */ select */ SET memory_limit = '9GB'", "SET /* /* ; */ ; */ memory_limit = '9GB'", "select 1 /* /* */ ; */; SET memory_limit = '9GB'", "select $$ /* $$; set max_memory = '1'"}) {
+    CHECK(ChangesMemory(Dialect::kDuckDb, sql));
+  }
+  CHECK(ChangesMemory(Dialect::kDuckDb, "select 1 -- \r; SET memory_limit = '9GB'"));
+  CHECK(ChangesMemory(Dialect::kDuckDb, "from duckdb_settings(); set max_memory = '9GB'") && ChangesMemory(Dialect::kDuckDb, "set memory_limit = current_setting('memory_limit')"));
+  for (const char* sql : {"set threads = 1; select current_setting('memory_limit'), current_setting('temp_directory')", "set threads = 1; select 1", "select 'memory_limit'", "select name as setting, 'offset' from duckdb_settings() where name = 'memory_limit'", "select value from duckdb_settings() where name = 'max_memory'"}) CHECK(!ChangesMemory(Dialect::kDuckDb, sql));
+  CHECK(mcp::adbc::LastStatement("select 1 -- \r; select 2") == " select 2");
+  CHECK(ChangesMemory(Dialect::kSqlite, "/* a /* b */ pragma hard_heap_limit = 1"));
+  CHECK(mcp::adbc::LastStatement("select 1; select /* /* */ ; */ 2") == " select /* /* */ ; */ 2");
+  CHECK(mcp::adbc::MayChangeData("/* /* */ select */ delete from t") && mcp::adbc::MayChangeData("/* /* */ delete from t") && !mcp::adbc::MayChangeData("/* /* */ */ select 1"));
+  CHECK(mcp::adbc::Mentions("/* /* */ ' */ attach 'x'", "attach") && mcp::adbc::Mentions("/* /* */ attach 'x'", "attach") && !mcp::adbc::Mentions("/* attach */ select 1", "attach"));
   CHECK(ChangesMemory(Dialect::kDuckDb, "SET -- to\n memory_limit = '1GiB'"));
   for (const char* sql : {"PRAGMA hard_heap_limit = 1", "select 1; PRAGMA main.\"soft_heap_limit\"(1)", "explain pragma [hard_heap_limit] /* to */ = 1"}) CHECK(ChangesMemory(Dialect::kSqlite, sql));
   for (const char* sql : {"PRAGMA hard_heap_limit", "PRAGMA table_info(t)", "select 'hard_heap_limit = 1'"}) CHECK(!ChangesMemory(Dialect::kSqlite, sql));

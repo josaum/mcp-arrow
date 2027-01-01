@@ -499,6 +499,15 @@ void TestTakingOver() {
       CHECK(fetched.batches[0] == batch);
     }
   }
+  {  // a piece of a buffer keeps all of it
+    const auto whole = Foreign(*Numbers(0, 1000))->column_data(0)->buffers[1];
+    const auto piece = OneColumn("n", arrow::MakeArray(arrow::ArrayData::Make(arrow::int64(), 10, {nullptr, arrow::SliceBuffer(whole, 80, 80)}, 0)));
+    const auto other = OneColumn("n", arrow::MakeArray(arrow::ArrayData::Make(arrow::int64(), 10, {nullptr, arrow::SliceBuffer(whole, 160, 80)}, 0)));
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    const auto account = std::make_shared<Counted>();
+    Collector collector({kNoLimit, kNoLimit}, &pool, Origin::kArrow, account);
+    CHECK(collector.Add(piece) && account->bytes == 8000 && collector.Add(other) && account->bytes == 8000 && collector.bytes() == 160);
+  }
   {  // the first rows of such a batch have a dictionary of their own, or the driver would keep all of it for them
     arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
     const auto account = std::make_shared<Counted>();
