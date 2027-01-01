@@ -847,7 +847,7 @@ class Connection {
       }
     }
     if (source.dialect_ == Dialect::kSqlite) connection->Execute("PRAGMA busy_timeout = 5000");  // two calls may want to write to one file
-    if (source.engine_bytes_ > 0) connection->Limit(source.engine_bytes_, source.profile_);
+    if (source.engine_bytes_ > 0) ARROW_RETURN_NOT_OK(connection->Limit(source.engine_bytes_, source.profile_));
     return connection;
   }
 
@@ -928,24 +928,29 @@ class Connection {
   /// can lower it, but not raise it.
   ///
   /// DuckDB that is named by a URI has its limit from the options that it is opened with. The one behind a profile is
-  /// told here, unless the profile says it: what stands there is the operator's.
-  void Limit(int64_t bytes, const std::string& profile) {
+  /// told here, unless the profile says it: what stands there is the operator's. A profile can keep a database from being
+  /// told. One without limits is not used then.
+  arrow::Status Limit(int64_t bytes, const std::string& profile) {
     if (dialect() == Dialect::kSqlite) Execute(("PRAGMA hard_heap_limit = " + std::to_string(bytes)).c_str());
-    if (dialect() != Dialect::kDuckDb || profile.empty()) return;
+    if (dialect() != Dialect::kDuckDb || profile.empty()) return arrow::Status::OK();
     const std::string text = TextOfProfile(profile);
-    if (!ProfileSets(text, "memory_limit") && !ProfileSets(text, "max_memory")) {
-      Execute(("SET memory_limit = '" + DuckDbMemory(bytes) + "'").c_str());
-    }
-    if (!ProfileSets(text, "temp_directory")) Execute("SET temp_directory = ''");
+    bool told = ProfileSets(text, "memory_limit") || ProfileSets(text, "max_memory") || Execute(("SET memory_limit = '" + DuckDbMemory(bytes) + "'").c_str());
+    // With enable_external_access = false the directory stays as it is, and nothing may be written to it.
+    told = told && (ProfileSets(text, "temp_directory") || Execute("SET temp_directory = ''") || Execute("SET max_temp_directory_size = '0KB'"));
+    if (told) return arrow::Status::OK();
+    return arrow::Status::Invalid("The settings of ", profile, " keep this server from limiting the memory of DuckDB, or from telling it to write nothing to a temporary directory. Whoever runs this server can put both into ",
+                                  "the [Options] of the profile, for example memory_limit = \"1GB\" and temp_directory = \"\"");
   }
 
-  /// Runs a statement that sets something. Where the database has no such setting, nothing is lost.
-  void Execute(const char* sql) {
+  /// Runs a statement that sets something, and says whether the database has done so.
+  bool Execute(const char* sql) {
     Problem ignored;
     AdbcStatement statement{};
-    if (AdbcStatementNew(&connection_, &statement, ignored.slot()) != ADBC_STATUS_OK) return;
-    if (AdbcStatementSetSqlQuery(&statement, sql, ignored.slot()) == ADBC_STATUS_OK) (void)AdbcStatementExecuteQuery(&statement, nullptr, nullptr, ignored.slot());
+    if (AdbcStatementNew(&connection_, &statement, ignored.slot()) != ADBC_STATUS_OK) return false;
+    const bool done = AdbcStatementSetSqlQuery(&statement, sql, ignored.slot()) == ADBC_STATUS_OK &&
+                      AdbcStatementExecuteQuery(&statement, nullptr, nullptr, ignored.slot()) == ADBC_STATUS_OK;
     AdbcStatementRelease(&statement, ignored.slot());
+    return done;
   }
 
   std::shared_ptr<Database> database_;

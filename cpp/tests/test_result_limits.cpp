@@ -499,6 +499,32 @@ void TestTakingOver() {
       CHECK(fetched.batches[0] == batch);
     }
   }
+  {  // a buffer without bytes keeps the memory of the driver as any other does
+    struct Release {
+      static void Call(ArrowArray* array) {
+        *static_cast<bool*>(static_cast<std::pair<ArrowArray, bool*>*>(array->private_data)->second) = true;
+        auto* own = static_cast<std::pair<ArrowArray, bool*>*>(array->private_data);
+        own->first.release(&own->first);
+        delete own;
+        array->release = nullptr;
+      }
+    };
+    const auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("n", arrow::int64()), arrow::field("s", arrow::utf8())}), 2,
+                                                {Numbers(0, 2)->column(0), MUST(arrow::json::ArrayFromJSONString(arrow::utf8(), R"(["", ""])"))});
+    bool released = false;
+    ArrowArray inner{};
+    ArrowSchema schema{};
+    CHECK(arrow::ExportRecordBatch(*batch, &inner, &schema).ok());
+    ArrowArray outer = inner;
+    outer.private_data = new std::pair<ArrowArray, bool*>(inner, &released);
+    outer.release = &Release::Call;
+    auto foreign = MUST(arrow::ImportRecordBatch(&outer, &schema));
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    const auto moved = MUST(mcp::results::TakeOver(foreign, &pool));
+    CHECK(moved->ValidateFull().ok() && moved->Equals(*foreign) && !released);
+    foreign.reset();
+    CHECK(released && moved->Equals(*batch));
+  }
   {  // a piece of a buffer keeps all of it
     const auto whole = Foreign(*Numbers(0, 1000))->column_data(0)->buffers[1];
     const auto piece = OneColumn("n", arrow::MakeArray(arrow::ArrayData::Make(arrow::int64(), 10, {nullptr, arrow::SliceBuffer(whole, 80, 80)}, 0)));

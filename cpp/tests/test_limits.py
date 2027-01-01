@@ -290,6 +290,12 @@ def test_duckdb_has_a_share_of_the_memory_and_no_more(start, tmp_path, need, mon
     assert '{"setting":"memory_limit=95.3 MiB"}\n{"setting":"temp_directory="}' in text_of(server.ok("query_database", {"uri": "profile://lake", "sql": settings}))
     assert '{"setting":"memory_limit=95.3 MiB"}\n{"setting":"temp_directory="}' in text_of(server.ok("query_database", {"uri": "profile://mere", "sql": settings}))  # a comment is no setting
     assert '{"setting":"memory_limit=3.0 GiB"}\n{"setting":"temp_directory="}' in text_of(server.ok("query_database", {"uri": "profile://pond", "sql": settings}))
+    # A profile may keep this server from changing the directory. Then nothing may be written to it. One that locks all settings is refused, unless it has both itself.
+    for name, more in (("closed", 'enable_external_access = "false"'), ("locked", 'lock_configuration = "true"'), ("ready", 'lock_configuration = "true"\nmemory_limit = "100MB"\ntemp_directory = ""')):
+        (tmp_path / f"{name}.toml").write_text(f'profile_version = 1\ndriver = "duckdb"\n\n[Options]\npath = ":memory:"\n{more}\n')
+    assert "Out of Memory Error" in server.refused("query_database", {"uri": "profile://closed", **sort}, timeout=300)
+    assert "keep this server from limiting the memory" in server.refused("query_database", {"uri": "profile://locked", "sql": "select 1"})
+    assert '{"setting":"memory_limit=95.3 MiB"}\n{"setting":"temp_directory="}' in text_of(server.ok("query_database", {"uri": "profile://ready", "sql": settings}))
     assert [name for name in os.listdir(tmp_path) if name.endswith(".tmp")] == []
 
 

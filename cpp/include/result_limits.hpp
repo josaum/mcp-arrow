@@ -280,7 +280,12 @@ struct Moves {
   [[nodiscard]] std::shared_ptr<arrow::ArrayData> Moved(const arrow::ArrayData& data) const {
     auto moved = data.Copy();
     for (auto& buffer : moved->buffers) {
-      if (!Takes(data) || !Takes(buffer.get())) continue;
+      if (!Takes(data) || buffer == nullptr) continue;
+      if (buffer->size() == 0 && buffer->is_cpu() && IsForeign(*buffer, pool)) {  // it keeps all of the driver's batch too
+        buffer = arrow::SliceBuffer(to, 0, 0);
+        continue;
+      }
+      if (!Takes(buffer.get())) continue;
       const int64_t at = places.at(buffer->data()).at, size = buffer->size();
       buffer = arrow::SliceMutableBuffer(to, at, size);
     }
