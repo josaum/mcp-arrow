@@ -1722,7 +1722,12 @@ inline arrow::Result<std::string> DecodeFramedEntities(const arrow::Schema& sche
             break;  // and so are the other items
           } else {  // a date or a UUID is written as a text, and a number is not
             FastJsonWriter value(32);
-            ARROW_RETURN_NOT_OK(WriteJsonValue(*one.array, one.row, value));
+            if (!detail::HasRoom(w, cells.max_bytes, 0)) return detail::NoRoom(cells.max_bytes);
+            JsonValueOptions remaining = cells;
+            remaining.max_bytes -= w.size();
+            remaining.not_finite = nullptr;
+            ARROW_RETURN_NOT_OK(WriteJsonValue(*one.array, one.row, value, remaining));
+            if (!detail::HasRoom(value, remaining.max_bytes, 0)) return detail::NoRoom(cells.max_bytes);
             scratch = value.Finish();
             if (scratch.size() < 2 || scratch.front() != '"') continue;
             text = std::string_view(scratch).substr(1, scratch.size() - 2);
