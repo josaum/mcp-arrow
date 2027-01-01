@@ -388,6 +388,15 @@ void TestStatements() {
 /// A URI names a driver, never a library, and its parts reach the driver under the names that it knows.
 void TestTargets() {
   using mcp::adbc::ResolveTarget;
+  // What SQLite keeps in memory, and what only looks like it.
+  for (const char* memory : {"sqlite://", "sqlite://:memory:", "sqlite://file::memory:", "sqlite://file::memory:?cache=shared", "sqlite://file:name?mode=memory",
+                             "sqlite://file:/data/x.db?cache=shared&mode=memory", "sqlite://file:name?mode=memory#part"}) {
+    CHECK(MUST(ResolveTarget(memory)).in_memory);
+  }
+  for (const char* file : {"sqlite:///data/x.db", "sqlite://file:/data/x.db", "sqlite://file:/data/x.db?notmode=memory", "sqlite://file:/data/x.db?x=mode=memory",
+                           "sqlite://file:/data/x.db#mode=memory", "sqlite://file::memory:tail", "sqlite://file:/data/mode=memory", "sqlite://file:/data/x.db?mode=memoryx"}) {
+    CHECK(!MUST(ResolveTarget(file)).in_memory);
+  }
   using Options = std::vector<std::pair<std::string, std::string>>;
   const auto loads = [](const char* uri, const char* driver, const Options& options) {
     const auto target = MUST(ResolveTarget(uri));

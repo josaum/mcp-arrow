@@ -3273,11 +3273,9 @@ class Server {
     if (config_.everything || std::find(config_.allow.begin(), config_.allow.end(), uri) != config_.allow.end()) return Status::OK();
     if (config_.allow.empty()) {
       // Nobody has said what this server is for. A database in memory is gone with its call, and SQL there is kept
-      // from files (see TargetFor and CheckSql), so that much is always open.
-      const std::string scheme = SchemeOf(uri);
-      if (scheme == "sqlite" || scheme == "duckdb") {
-        if (const auto target = mcp::adbc::ResolveTarget(uri); target.ok() && target->in_memory) return Status::OK();
-      }
+      // from files (see TargetFor and CheckSql), so that much is always open: under these names and no others. A name
+      // with parameters in it, or one that SQLite reads in a way of its own, has to be listed like any other.
+      if (mcp::adbc::OneOf(uri, {"sqlite://", "sqlite://:memory:", "duckdb://", "duckdb://:memory:"})) return Status::OK();
       return Status::Invalid("This server was started without a list of sources it may open, so it only opens databases in memory (sqlite:// and duckdb://). ",
                              "Whoever starts it names the others with --allow");
     }

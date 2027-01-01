@@ -1010,24 +1010,30 @@ def test_files_that_are_not_what_they_say(server, tmp_path):
     assert server.process.poll() is None
 
 
-def test_nothing_is_open_that_nobody_listed(tmp_path, need):
+def test_nothing_is_open_that_nobody_listed(tmp_path, monkeypatch):
     """Started without --allow, the server has databases in memory and nothing else. There SQL cannot open a file either."""
-    need("duckdb")
     (tmp_path / "secret.csv").write_text("key\nhunter2\n")
-    sqlite3.connect(tmp_path / "there.db").execute("create table t (n)").connection.commit()
+    there = sqlite3.connect(tmp_path / "there.db")
+    there.execute("create table t (n)").execute("insert into t values (7)").connection.commit()
+    monkeypatch.chdir(tmp_path)  # where a name without a directory would be made
     server = Raw(everything=False)  # as an operator starts it who has said nothing
     try:
-        for uri in ("sqlite://", "duckdb://", "sqlite://:memory:"):
+        for uri in ("sqlite://", "sqlite://:memory:"):
             assert rows_of(server.ok("query_database", {"uri": uri, "sql": "select 42 as answer"})) == [{"answer": 42}]
         without = "started without a list of sources it may open, so it only opens databases in memory"
         for name, arguments in (("scan_object_storage", {"uri": str(tmp_path / "secret.csv")}), ("scan_object_storage", {"uri": "s3://bucket/key.parquet"}),
                                 ("query_database", {"uri": f"sqlite:///{tmp_path}/there.db", "sql": "select 1"}), ("query_database", {"uri": f"duckdb://{tmp_path}/new.duckdb", "sql": "select 1"}),
                                 ("query_database", {"uri": "postgresql://127.0.0.1:1/db", "sql": "select 1"}), ("query_database", {"uri": "profile://anything", "sql": "select 1"})):
             assert without in server.refused(name, arguments), arguments
-        assert not (tmp_path / "new.duckdb").exists()
-        assert "hunter2" not in server.refused("query_database", {"uri": "duckdb://", "sql": f"select * from read_csv('{tmp_path}/secret.csv')"})
+        # Nor under a name that has "memory" in it and is a file all the same, or that SQLite reads in a way of its own.
+        for name in (f"file:{tmp_path}/there.db?notmode=memory", f"file:{tmp_path}/there.db?x=mode=memory", f"file:{tmp_path}/there.db#mode=memory", "file::memory:tail",
+                     f"file:{tmp_path}/there.db?mode=memory", "file::memory:?cache=shared", f"/{tmp_path}/there.db?mode=ro", ":memory:?cache=shared"):
+            assert without in server.refused("query_database", {"uri": f"sqlite://{name}", "sql": "select n from t"}), name
+            assert without in server.refused("query_database", {"uri": f"sqlite://{name}", "sql": "update t set n = 8"}), name
+        assert without in server.refused("query_database", {"uri": "duckdb://?access_mode=read_only", "sql": "select 1"})
+        assert sorted(os.listdir(tmp_path)) == ["secret.csv", "there.db"] and there.execute("select n from t").fetchall() == [(7,)]
         assert "may open another file" in server.refused("query_database", {"uri": "sqlite://", "sql": f"attach '{tmp_path}/there.db' as there"})
-        held = server.ok("query_database", {"uri": "duckdb://", "sql": "select 1 as n"})["structuredContent"]["handleId"]
+        held = server.ok("query_database", {"uri": "sqlite://", "sql": "select 1 as n"})["structuredContent"]["handleId"]
         assert without in server.refused("ingest_arrow_handle", {"handleId": held, "uri": f"sqlite:///{tmp_path}/there.db", "table": "copied"})
         assert server.ok("export_handle_jsonld", {"handleId": held})
     finally:
@@ -1037,9 +1043,29 @@ def test_nothing_is_open_that_nobody_listed(tmp_path, need):
         wide = Raw(*(part for entry in entries for part in ("--allow", entry)))
         try:
             assert fetch(wide.ok("scan_object_storage", {"uri": str(tmp_path / "secret.csv")})).to_pylist() == [{"key": "hunter2"}]
-            assert rows_of(wide.ok("query_database", {"uri": "duckdb://", "sql": f"select * from read_csv('{tmp_path}/secret.csv')"})) == [{"key": "hunter2"}]
+            assert rows_of(wide.ok("query_database", {"uri": f"sqlite://file:{tmp_path}/there.db?notmode=memory", "sql": "select n from t"})) == [{"n": 7}]
         finally:
             wide.stop()
+
+
+def test_duckdb_in_memory_reads_no_file_that_nobody_listed(tmp_path, need):
+    """DuckDB reads files from SQL. Without --allow it has its databases in memory, and no file."""
+    need("duckdb")
+    (tmp_path / "secret.csv").write_text("key\nhunter2\n")
+    server = Raw(everything=False)
+    try:
+        for uri in ("duckdb://", "duckdb://:memory:"):
+            assert rows_of(server.ok("query_database", {"uri": uri, "sql": "select 42 as answer"})) == [{"answer": 42}]
+            assert "hunter2" not in server.refused("query_database", {"uri": uri, "sql": f"select * from read_csv('{tmp_path}/secret.csv')"})
+            assert "Permission" in server.refused("query_database", {"uri": uri, "sql": f"copy (select 1) to '{tmp_path}/out.csv'"})
+        assert sorted(os.listdir(tmp_path)) == ["secret.csv"]
+    finally:
+        server.stop()
+    wide = Raw()
+    try:
+        assert rows_of(wide.ok("query_database", {"uri": "duckdb://", "sql": f"select * from read_csv('{tmp_path}/secret.csv')"})) == [{"key": "hunter2"}]
+    finally:
+        wide.stop()
 
 
 def test_only_listed_sources(start, tmp_path):
