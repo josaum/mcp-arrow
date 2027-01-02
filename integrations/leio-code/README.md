@@ -20,7 +20,7 @@ Flight on macOS, Flight or shm-posix on Linux) and reads bounded slices.
 | `triples` | `.leio-code/exports/knowledge-v1/formal.nq` | formal wiki graph (subject/predicate/object/graph, the graph empty for the default graph); says how many lines it could not read |
 | `graph` | `leio-code graph … --json` | callers/callees/importers/symbols-in/dead-code; entities and evidence in one table, each with its own fields |
 | `sparql` | `leio-code knowledge sparql … --json` | bindings over the formal graph |
-| `explain` | `leio-code knowledge explain … --json` | SPARQL-grounded answer with the FCA lattice trail (functors, coherence, reasoning); refuses when unbound. Read whole, with no handle: the first 50 of each list, and how many were left out |
+| `explain` | `leio-code knowledge explain … --json` | SPARQL-grounded answer with the FCA lattice trail (functors, coherence, reasoning); refuses when unbound. Read whole, with no handle, so it has at most 32,000 characters: the first 50 of each list and 2,000 characters of each text, or fewer items where that is still too long. `left_out` and `shortened_texts` say what is missing |
 
 Everything is a real on-disk export or a live CLI query — no sample or curated
 data. The code-graph N-Quads export (`graph.nq`) can be GB-scale, so `graph`

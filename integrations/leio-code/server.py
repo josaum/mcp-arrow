@@ -196,8 +196,46 @@ async def sparql(ctx: Context, query: str) -> CallToolResult:
                         rest={"grounded": data.get("meta", {}).get("grounded"), "warnings": data.get("warnings", [])})
 
 
-EXPLAIN_ITEMS = 50
-EXPLAIN_CHARS = 32_000
+EXPLAIN_ITEMS = 50  # of each list
+EXPLAIN_TEXT = 2000  # characters of each text
+EXPLAIN_CHARS = 32_000  # of the whole answer
+
+
+def _fit(payload: dict) -> str:
+    """Makes `payload` small enough for a context, in place, and returns it as text.
+
+    The answer of `explain` is read whole, with no handle behind it. What does not fit is taken from it, and the
+    answer says so: `shortened_texts` is how many texts were cut, and `left_out` how many items each list had besides.
+    """
+    shortened = 0
+
+    def cut(value):
+        nonlocal shortened
+        if isinstance(value, str) and len(value) > EXPLAIN_TEXT:
+            shortened += 1
+            return f"{value[:EXPLAIN_TEXT]} ... (the first {EXPLAIN_TEXT} of {len(value)} characters)"
+        if isinstance(value, list):
+            return [cut(item) for item in value]
+        if isinstance(value, dict):
+            return {name: cut(item) for name, item in value.items()}
+        return value
+
+    left_out: dict[str, int] = {}
+    for name, value in payload.items():
+        if isinstance(value, list) and len(value) > EXPLAIN_ITEMS:
+            left_out[name] = len(value) - EXPLAIN_ITEMS
+            value = value[:EXPLAIN_ITEMS]
+        payload[name] = cut(value)
+    while True:
+        notes = ({"left_out": left_out} if left_out else {}) | ({"shortened_texts": shortened} if shortened else {})
+        text = json.dumps(payload | notes, indent=1)
+        lists = [name for name, value in payload.items() if isinstance(value, list) and value]
+        if len(text) <= EXPLAIN_CHARS or not lists:
+            payload.update(notes)
+            return text
+        longest = max(lists, key=lambda name: len(json.dumps(payload[name])))
+        payload[longest].pop()
+        left_out[longest] = left_out.get(longest, 0) + 1
 
 
 @server.tool()
@@ -219,18 +257,7 @@ async def explain(ctx: Context, needle: str) -> CallToolResult:
         "evidence": data.get("evidence", []),
         "warnings": data.get("warnings", []),
     }
-    # This answer is read whole, with no handle behind it, so it is kept to what a context can take: the first
-    # EXPLAIN_ITEMS of each list, and how many there were besides.
-    left_out = {}
-    for name, value in payload.items():
-        if isinstance(value, list) and len(value) > EXPLAIN_ITEMS:
-            left_out[name] = len(value) - EXPLAIN_ITEMS
-            payload[name] = value[:EXPLAIN_ITEMS]
-    if left_out:
-        payload["left_out"] = left_out
-    text = json.dumps(payload, indent=1)
-    if len(text) > EXPLAIN_CHARS:
-        text = text[:EXPLAIN_CHARS] + f"\n... cut here: the answer has {len(text)} characters, and all of it is in structuredContent"
+    text = _fit(payload)
     return CallToolResult(content=[{"type": "text", "text": text}], structuredContent=payload)
 
 
