@@ -64,16 +64,6 @@ Visit **[josaum.github.io/mcp-arrow](https://josaum.github.io/mcp-arrow/)** to t
 
 ## Install and quick start
 
-### Codebase SQL in one line (`leio-sql`)
-
-Requires [uv](https://docs.astral.sh/uv/) and a C++ compiler (no clone needed):
-
-```bash
-claude mcp add leio-sql -- uvx --from "mcp-arrow[leio] @ git+https://github.com/josaum/mcp-arrow#subdirectory=python" leio-sql
-```
-
-See [integrations/leio-code/README.md](integrations/leio-code/README.md#set-up) for other MCP clients, `LEIO_REPO`, prebuilding with `leio-sql --where`, and Lean 4 tables.
-
 ### Python package (`mcp-arrow`)
 
 Needs Python 3.11+ (and a C++20 compiler when building from source; prebuilt wheels are attached to GitHub Releases and runs of "Build and test"):
@@ -82,10 +72,10 @@ Needs Python 3.11+ (and a C++20 compiler when building from source; prebuilt whe
 pip install "mcp-arrow @ git+https://github.com/josaum/mcp-arrow#subdirectory=python"         # or "mcp-arrow[leio] @ ..."
 ```
 
-From a clone:
+From a clone (with the `dev` extra that the examples and tests import):
 
 ```bash
-pip install ./python                       # or pip install "./python[dev]" for examples and tests
+pip install "./python[dev]"                # or pip install ./python for the library alone
 python python/examples/data_client.py      # out-of-band handles example
 python python/examples/flight_server.py    # Arrow Flight server
 ```
@@ -112,30 +102,11 @@ npm run example:http                                     # Arrow and JSON over H
 PYTHON=python npm test                                   # also tests against the Python package
 ```
 
-### Qwen Code data-plane bridge (`integrations/qwen-code`)
+### C++23 server and integrations
 
-Requires Node 22+ and root `npm install` completed first (the bridge loads the MCP SDK and Arrow from the checkout root):
-
-```bash
-# From the mcp-arrow checkout root
-npm install
-cd integrations/qwen-code
-npm install --ignore-scripts
-qwen extensions link "$PWD"
-```
-
-See [integrations/qwen-code/README.md](integrations/qwen-code/README.md#install) for configuring `ARROW_TARGETS`.
-
-### C++23 ADBC and object-storage server (`arrow_mcp_server`)
-
-Linux only, built from source against Apache Arrow C++ 27 and ADBC 25:
-
-```bash
-cmake -S cpp -B cpp/build -G Ninja
-cmake --build cpp/build
-```
-
-See [cpp/README.md](cpp/README.md#build) for system packages and ADBC drivers (`dbc`), and [Connect a client](cpp/README.md#connect-a-client) for MCP client configuration with `--allow` and `--memory-limit`.
+- **C++23 ADBC and object-storage server (`arrow_mcp_server`):** Linux only, built from source against Apache Arrow C++ 27 and ADBC 25. See [Build](cpp/README.md#build) for system packages, CMake/Ninja, and `dbc` drivers, and [Connect a client](cpp/README.md#connect-a-client) for MCP client configuration with `--allow` and `--memory-limit`.
+- **Codebase SQL (`leio-sql`):** starts in one line with [uv](https://docs.astral.sh/uv/) and a C++ compiler (no clone needed). See [integrations/leio-code/README.md](integrations/leio-code/README.md#set-up) for the setup command, other MCP clients, `LEIO_REPO`, prebuilding with `leio-sql --where`, and Lean 4 tables.
+- **Qwen Code data-plane bridge (`integrations/qwen-code`):** requires Node 22+ and root `npm install` completed first. See [integrations/qwen-code/README.md](integrations/qwen-code/README.md#install) to link the extension and configure `ARROW_TARGETS`.
 
 ## Handles: large tables without large messages
 
