@@ -184,6 +184,17 @@ async def test_sql_answers_what_no_single_tool_does(repo, server):
         assert "kept" in await ask("select * from kept")
 
 
+async def test_sql_about_a_graph_answer_without_rows_is_an_answer_without_rows(fresh):
+    """A repository with no dead code: the example of the README gives no row there, and no error."""
+    root, server = fresh
+    (root / "tools/report.py").unlink()
+    join = "select distinct g.symbol_name, g.file, a.source_path from graph g join articles a on contains(a.body, '`' || g.symbol_name || '`')"
+    async with Client(server) as client:
+        for arguments in ({"query": join, "graph_kind": "dead-code"}, {"query": "select name, path, line + 1 as next from graph where name is not null", "graph_kind": "callers-of", "graph_needle": "not_there"}):
+            answer = await client.call_tool("sql", arguments)
+            assert not answer.is_error and answer.structured_content["rows"] == [], answer.content[0].text
+
+
 async def test_sql_ends_when_it_takes_too_long_or_gives_too_much(repo, server):
     short = StdioServerParameters(command=server.command, args=server.args, env={**server.env, "LEIO_SQL_SECONDS": "1"})
     async with Client(short) as client:
@@ -192,6 +203,11 @@ async def test_sql_ends_when_it_takes_too_long_or_gives_too_much(repo, server):
         many = await client.call_tool("sql", {"query": "select * from range(20000000)"})
         assert many.structured_content["truncated"] is True and "more than" in many.content[0].text
         assert (await client.call_tool("sql", {"query": "select 1 as n"})).structured_content["rows"] == [{"n": 1}]
+    # What is held for a client that fetches it is no more than the limit either.
+    arrow = DataClient()
+    async with Client(server, extensions=[arrow]) as client:
+        found, table = await asked(arrow, client, "sql", {"query": "select repeat('x', 20000) as text from range(6000)"})
+        assert found.result.structured_content["truncated"] is True and 60 * 2**20 < table.nbytes <= 64 * 2**20
 
 
 @pytest.mark.skipif(shutil.which("node") is None or not (ROOT / "node_modules").exists(), reason="needs node and node_modules")

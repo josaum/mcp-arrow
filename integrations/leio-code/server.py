@@ -253,6 +253,12 @@ def _matches(total: int, shown: pa.Table, what: str) -> str:
     return text + (f" `limit` keeps the first {shown.num_rows}." if shown.num_rows < total else "")
 
 
+def _unread(lines: int) -> str:
+    if not lines:
+        return ""
+    return f" {lines} line{'' if lines == 1 else 's'} of formal.nq {'is' if lines == 1 else 'are'} no statement that this reads, and {'is' if lines == 1 else 'are'} left out."
+
+
 def _contains(col: pa.ChunkedArray, needle: str) -> pa.ChunkedArray:
     return pc.match_substring(pc.utf8_lower(col), needle.lower())
 
@@ -304,6 +310,20 @@ async def _graph(kind: str, needle: str) -> tuple[dict, pa.Table]:
     return data, _table(rows)
 
 
+# What leio-code gives the rows of its graph, whichever kind was asked for. An answer without rows has no fields, and a
+# question in SQL about it is right all the same.
+GRAPH_TEXTS = ("symbol_name", "name", "qual_name", "symbol", "kind", "file", "path", "language", "reason", "owner", "owner_name", "owner_qual_name", "owner_kind", "expr", "import", "evidence", "entity_json")
+GRAPH_NUMBERS = ("line", "caller_count", "importer_count")
+
+
+def _with_graph_fields(table: pa.Table) -> pa.Table:
+    for names, type_ in ((GRAPH_TEXTS, pa.string()), (GRAPH_NUMBERS, pa.int64())):
+        for name in names:
+            if name not in table.column_names:
+                table = table.append_column(name, pa.nulls(table.num_rows, type_))
+    return table
+
+
 SQL_TABLES = """symbols(domain, name, name_lower, qual_name, qual_name_lower, kind, path, line, language, tokens), articles(title, body, topic, source_path, kind, heading_path, line), triples(s, p, o, graph)"""
 
 
@@ -325,7 +345,7 @@ async def sql(ctx: Context, query: str, graph_kind: str = "", graph_needle: str 
         now = await _current("symbols", "articles", "triples")
         tables = dict(now.tables)
         if graph_kind:
-            tables["graph"] = (await _graph(graph_kind, graph_needle))[1]
+            tables["graph"] = _with_graph_fields((await _graph(graph_kind, graph_needle))[1])
     except Refused as why:
         return _refusal(why)
     # An engine for this call alone, in memory. It reaches these tables and nothing else: no file, no network, no
@@ -345,10 +365,15 @@ async def sql(ctx: Context, query: str, graph_kind: str = "", graph_needle: str 
         reader = asked.to_arrow_reader(10_000)
         batches, size = [], 0
         for batch in reader:
+            if size + batch.nbytes > SQL_MAX_BYTES:
+                # As many of its rows as fit, in memory of their own: a slice would keep all of the batch.
+                fit = batch.num_rows * (SQL_MAX_BYTES - size) // batch.nbytes
+                while fit and size + batch.slice(0, fit).nbytes > SQL_MAX_BYTES:
+                    fit = fit * 9 // 10
+                batches.append(batch.take(pa.array(range(fit), pa.int64())))
+                return pa.Table.from_batches(batches, reader.schema), True
             batches.append(batch)
             size += batch.nbytes
-            if size > SQL_MAX_BYTES:
-                return pa.Table.from_batches(batches, reader.schema), True
         return pa.Table.from_batches(batches, reader.schema), False
 
     def run() -> tuple[pa.Table, bool] | Exception:  # an error is handed back: a task group would wrap it
@@ -385,7 +410,12 @@ async def sql(ctx: Context, query: str, graph_kind: str = "", graph_needle: str 
     text = f"{table.num_rows} row{'' if table.num_rows == 1 else 's'}"
     if more:
         text += f", and there are more: a result of more than {SQL_MAX_BYTES // 2**20} MB is cut"
-    return _answer(ctx, table, text + "." + now.note, {**now.rest, **({"truncated": True} if more else {})})
+    text += "."
+    rest = {**now.rest, **({"truncated": True} if more else {})}
+    if now.unread and re.search(r"\btriples\b", query, re.IGNORECASE):
+        text += _unread(now.unread)
+        rest["unread_lines"] = now.unread
+    return _answer(ctx, table, text + now.note, rest)
 
 
 @server.tool()
@@ -497,8 +527,7 @@ async def triples(ctx: Context, subject: str = "", predicate: str = "", limit: i
     total = t.num_rows
     t = t.slice(0, max(1, min(limit, 50000)))
     text = _matches(total, t, "triple")
-    if now.unread:
-        text += f" {now.unread} line{'' if now.unread == 1 else 's'} of formal.nq {'is' if now.unread == 1 else 'are'} no statement that this reads, and {'is' if now.unread == 1 else 'are'} left out."
+    text += _unread(now.unread)
     return _answer(ctx, t, text + now.note, {"unread_lines": now.unread, **now.rest})
 
 

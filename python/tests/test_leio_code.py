@@ -135,6 +135,11 @@ async def test_every_statement_of_the_formal_graph_is_read_or_counted(indexed):
             {"s": "<http://w/r>", "p": "<http://w/reifies>", "o": '<<( <http://w/a> <http://w/title> "two words" )>>', "graph": ""},
             {"s": "<http://w/c>", "p": "<http://w/title>", "o": '"say \\"hi\\" now"', "graph": "_:g1"},
         ]
+        # A count in SQL over what could be read says so as well.
+        counted = await arrow.call_tool(client, "sql", {"query": "select count(*) as n from triples"})
+        assert (await counted.table())["n"].to_pylist() == [8] and "1 line of formal.nq" in text_of(counted.result) and counted.result.structured_content["unread_lines"] == 1
+        other = await client.call_tool("sql", {"query": "select count(*) as n from symbols"})
+        assert "formal.nq" not in text_of(other)
         # What is no statement is not left out without a word.
         assert text_of(result) == "8 triples match. 1 line of formal.nq is no statement that this reads, and is left out."
         rows, result = await rows_of(arrow, client, "triples", {"predicate": "CITES", "limit": 1})
