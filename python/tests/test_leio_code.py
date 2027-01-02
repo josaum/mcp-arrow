@@ -113,7 +113,7 @@ async def rows_of(arrow, client, tool, arguments):
 async def test_what_is_on_disk_is_served(indexed):
     arrow = DataClient()
     async with Client(indexed(), extensions=[arrow]) as client:
-        assert sorted(tool.name for tool in (await client.list_tools()).tools) == ["articles", "explain", "graph", "sparql", "sql", "symbols", "triples"]
+        assert sorted(tool.name for tool in (await client.list_tools()).tools) == ["articles", "explain", "graph", "lean_proofs", "sparql", "sql", "symbols", "triples"]
         rows, result = await rows_of(arrow, client, "symbols", {"name": "lower", "language": "rust"})
         assert [row["name"] for row in rows] == ["lower_option", "Lower_Other"] and text_of(result) == "2 symbols match."
         rows, _ = await rows_of(arrow, client, "articles", {"text": "tokens"})

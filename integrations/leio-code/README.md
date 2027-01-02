@@ -21,33 +21,35 @@ answers about all of the code.
 
 ## Set up
 
-It needs Python 3.11 to 3.14 and the `leio-code` command.
+One line, with [uv](https://docs.astral.sh/uv/) and a C++ compiler. In the repository that you want to ask about:
 
 ```bash
-git clone https://github.com/josaum/mcp-arrow && cd mcp-arrow
-python3 -m venv .venv && .venv/bin/pip install ./python duckdb
-LEIO=$(.venv/bin/python integrations/leio-code/fetch_leio_code.py ~/.cache/leio-code)   # or your own leio-code
+claude mcp add leio-sql -- uvx --from "mcp-arrow[leio] @ git+https://github.com/josaum/mcp-arrow#subdirectory=python" leio-sql
 ```
 
-Claude Code, in the repository that you want to ask about:
-
-```bash
-claude mcp add leio-sql -e LEIO_BIN="$LEIO" -- "$OLDPWD/.venv/bin/python" "$OLDPWD/integrations/leio-code/server.py"
-```
-
-Any other client, with the whole paths in place of `/path/to`:
+Any other client:
 
 ```json
 {
   "mcpServers": {
     "leio-sql": {
-      "command": "/path/to/mcp-arrow/.venv/bin/python",
-      "args": ["/path/to/mcp-arrow/integrations/leio-code/server.py"],
-      "env": { "LEIO_REPO": "/path/to/your/repository", "LEIO_BIN": "/path/to/leio-code" }
+      "command": "uvx",
+      "args": ["--from", "mcp-arrow[leio] @ git+https://github.com/josaum/mcp-arrow#subdirectory=python", "leio-sql"],
+      "env": { "LEIO_REPO": "/path/to/your/repository" }
     }
   }
 }
 ```
+
+The first start builds the package, which took 16 seconds here and can be longer
+than a client waits. `uvx --from "…" leio-sql --where` does it beforehand, and says
+which repository and which `leio-code` would be used.
+
+Where there is no `leio-code`, the server downloads the release 2.8.0 of it at the
+first question, 49 MB, and keeps it if its checksum is the one written in
+`leio_fetch.py`. To use your own, have it on `PATH` or name it with `LEIO_BIN`.
+
+From a clone: `pip install "./python[leio]"`, and the command is `leio-sql`.
 
 Nothing has to be indexed first. Before each answer the server has leio-code bring
 its files in `.leio-code/` up to date, which takes about 0.1 seconds when little
@@ -57,9 +59,12 @@ old they are.
 | Variable | Default | |
 |---|---|---|
 | `LEIO_REPO` | the directory it starts in | the repository |
-| `LEIO_BIN` | on `PATH`, in `~/.cargo/bin` or `~/.local/bin` | the `leio-code` command |
+| `LEIO_BIN` | on `PATH`, in `~/.cargo/bin` or `~/.local/bin`, or downloaded | the `leio-code` command |
 | `LEIO_ANSWER_MAX_BYTES` | 65536 | the rows of one answer, for a client without the data plane |
 | `LEIO_SQL_SECONDS` | 30 | how long one `sql` may take |
+| `LEANBC_ARROW` | on `PATH` | `leanbc-arrow`, for `lean_proofs` |
+| `LEANBC_SECONDS` | 300 | how long it may take for one module |
+| `LEAN_SYSROOT` | what `lean --print-prefix` says | the Lean that the project is built with |
 | `TRANSPORTS` | all of this system | data-plane transports, as `flight-uds` |
 
 ## Tools
@@ -73,6 +78,7 @@ old they are.
 | `sparql` | `leio-code knowledge sparql`: bindings over the formal graph of the wiki |
 | `explain` | `leio-code knowledge explain`: an answer grounded in SPARQL, or a refusal. It has at most 32,000 characters: the first 50 of each list and 2,000 characters of each text, or fewer. `left_out` and `shortened_texts` say what is missing |
 | `triples` | that formal graph itself, as subject, predicate, object and graph. It says how many lines it could not read |
+| `lean_proofs` | what the proofs of a compiled Lean module rest on: see [Lean](#lean) |
 
 - **An answer does not flood the chat.** A client without the data plane gets as
   many rows as fit in 65536 bytes, how many there are, and the advice to ask in
@@ -86,6 +92,42 @@ old they are.
   error, or takes more than 180 seconds, is an error of the tool with what it
   said. A needle or a query that begins with a dash is refused there, because the
   command would read it as an option.
+
+## Lean
+
+leio-code does not index Lean 4, so this server reads it itself. `sql` has it in
+three tables:
+
+| Table | What it has | What it needs |
+|---|---|---|
+| `lean` | each declaration: name, kind, module, place, statement, doc, whether `sorry` stands in it | nothing |
+| `lean_uses` | which declaration names which, as Lean resolved it | `lake build`, which leaves `.ilean` files |
+| `lean_proofs` | whether a declaration rests on `sorry` or on an axiom that is not Lean's own, through whatever lies between | the tool `lean_proofs`, with `leanbc-arrow` of [leanbc](https://github.com/josaum/leanbc) |
+
+```sql
+-- theorems that look finished and are not, after lean_proofs for their module
+select l.name, l.path, l.line from lean l join lean_proofs p using (name, module)
+where p.sorry and not l.has_sorry
+
+-- all that depends on a theorem
+with recursive d(name) as (select 'My.theorem' union select u.name from lean_uses u join d on u.uses = d.name)
+select * from d
+```
+
+- **The source is not parsed.** Lean's syntax can be extended by the code itself.
+  Commands that begin a declaration are looked for outside comments and strings. In
+  `Init` of Lean 4.36.0 that gives 91.5% of 32,505 declarations the name that Lean
+  gives them, and nearly all others are instances without a name. With a build the
+  names are Lean's own.
+- `lean_uses` is what the source names. A lemma that a tactic found by itself, as
+  `simp` does, is not in it. `lean_proofs` misses none, because it is about the proof.
+- A file that changed since its build has its names from the source and no uses, and
+  the answer says how many files that are.
+- `lean_proofs` checks a module with all that it imports: 26 seconds here for a
+  module that imports nothing but Lean's own. It is remembered until the next build.
+
+On Lean's own library, 703,598 lines and 85,672 declarations, the first question took 7
+seconds and the next ones about 1.3.
 
 ## Wire into a bridge
 
@@ -113,6 +155,9 @@ export of the held tables.
   the server is read through the bridge of `integrations/qwen-code` too.
 - `cpp/tests/test_leio_code_sql.py` joins the symbols and the wiki in SQL, in
   `arrow_mcp_server`, by their handles.
+- `python/tests/test_leio_lean.py` has a small Lean project with the files that
+  Lean 4.36.0 wrote of it, and a stand-in that answers as `leanbc-arrow` did. The
+  real one, and Lean's library, were tried by hand on 2027-01-02.
 - `python/tests/test_leio_code.py` has a stand-in for the command, for what
   leio-code answers seldom: an error, a very long answer, a slow one.
 

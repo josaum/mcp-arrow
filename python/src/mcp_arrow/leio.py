@@ -13,6 +13,13 @@ summary + handle instead of inline rows:
   explain   `leio-code knowledge explain … --json` (FCA lattice trail; refuses
             when unbound)
 
+And of Lean 4, which leio-code does not index, as tables of `sql`:
+
+  lean         declarations, from the source       (no build is needed)
+  lean_uses    which uses which, from the .ilean files of a built project
+  lean_proofs  what proofs rest on: a tool of that name has leanbc-arrow
+               check a compiled module, and the table has what was checked
+
 Before an answer from these files the server has leio-code bring them up to
 date with the repository, which makes them where there are none. What did not
 change is not done again. So nobody indexes by hand, and an agent that edits
@@ -34,6 +41,10 @@ Env:
   LEIO_ANSWER_MAX_BYTES  the rows of one answer to a client without the data
                          plane                     (default: 65536)
   LEIO_SQL_SECONDS       how long one `sql` may take  (default: 30)
+  LEANBC_ARROW           leanbc-arrow, for lean_proofs (default: the one on PATH)
+  LEANBC_SECONDS         how long it may take for one module  (default: 300)
+  LEAN_SYSROOT           the Lean that the project is built with  (default:
+                         what `lean --print-prefix` says in the repository)
   TRANSPORTS             data-plane transports, comma-separated (e.g. flight-uds)
 """
 
@@ -55,6 +66,7 @@ from mcp_types import CallToolResult, TextContent
 
 from mcp_arrow import DataPlane
 from mcp_arrow.envelope import EXT
+from mcp_arrow import leio_lean
 from mcp_arrow.leio_fetch import VERSION as LEIO_VERSION
 from mcp_arrow.leio_fetch import NotFetched, cache, fetch
 
@@ -64,6 +76,7 @@ LEIO = os.environ.get("LEIO_BIN") or shutil.which("leio-code") or next(
 KNOWLEDGE = REPO / ".leio-code/exports/knowledge-v1"
 ANSWER_MAX_BYTES = int(os.environ.get("LEIO_ANSWER_MAX_BYTES") or 65536)
 SQL_SECONDS = float(os.environ.get("LEIO_SQL_SECONDS") or 30)
+LEANBC_SECONDS = float(os.environ.get("LEANBC_SECONDS") or 300)
 SQL_MAX_BYTES = 64 * 1024 * 1024  # of a result of `sql`, as Arrow
 
 plane = DataPlane(transports=os.environ["TRANSPORTS"].split(",") if os.environ.get("TRANSPORTS") else None)
@@ -302,6 +315,8 @@ def _contains(col: pa.ChunkedArray, needle: str) -> pa.ChunkedArray:
 async def symbols(ctx: Context, name: str = "", kind: str = "", language: str = "",
                   path_contains: str = "", limit: int = 5000) -> CallToolResult:
     """Functions, types and other symbols of the code as it is now: by part of the name, kind, language, part of the path. To count them or to combine them with the documentation, use `sql`."""
+    if language.lower() == "lean":
+        return _refusal("leio-code does not index Lean, so it is not among the symbols. Ask `sql` about the tables lean and lean_uses.")
     try:
         now = await _current("symbols")
     except Refused as why:
@@ -359,7 +374,103 @@ def _with_graph_fields(table: pa.Table) -> pa.Table:
     return table
 
 
-SQL_TABLES = """symbols(domain, name, name_lower, qual_name, qual_name_lower, kind, path, line, language, tokens), articles(title, body, topic, source_path, kind, heading_path, line), triples(s, p, o, graph)"""
+LEAN = leio_lean.Lean(REPO)
+PROOFS = pa.schema([("name", pa.string()), ("module", pa.string()), ("theorem", pa.bool_()), ("sorry", pa.bool_()), ("custom_axiom", pa.bool_()), ("standard_axiom", pa.bool_()), ("declared", pa.bool_())])
+_checked: dict[str, tuple[tuple, pa.Table, int]] = {}  # by module: the build that was checked, what came of it, how many declarations that were
+_checking = anyio.Lock()
+
+
+async def _lean() -> tuple[leio_lean.Read, str]:
+    """The Lean of the repository as it is now, and what an answer has to say of it."""
+    async with _refreshing:
+        try:
+            now = await anyio.to_thread.run_sync(LEAN.read)
+        except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+            raise Refused(f"The Lean files of {REPO} cannot be read: {type(error).__name__}: {error}") from None
+    if not now.files:
+        return now, " There is no .lean file in this repository."
+    if now.built == now.files:
+        return now, ""
+    return now, (f" {now.files - now.built} of {now.files} Lean files have no build as new as they are (`lake build`): they are in `lean` by what the source says,"
+                 " and not in `lean_uses`.")
+
+
+def _build(now: leio_lean.Read) -> tuple:
+    """What tells this build of the repository from another: a proof can change by what it imports."""
+    return tuple(sorted((name, file.stat().st_mtime_ns, file.stat().st_size) for name, file in now.modules.items() if file.exists()))
+
+
+def _proofs(now: leio_lean.Read) -> tuple[pa.Table, str]:
+    """What was checked of the build that is there, and what an answer from it has to say."""
+    build = _build(now)
+    checked = {name: table for name, (of, table, _) in _checked.items() if of == build}
+    text = ""
+    if len(checked) < len(now.modules):
+        text = f" `lean_proofs` has {len(checked)} of the {len(now.modules)} modules that are built. The tool lean_proofs checks another."
+    return pa.concat_tables([PROOFS.empty_table(), *checked.values()]), text
+
+
+@server.tool()
+async def lean_proofs(ctx: Context, module: str) -> CallToolResult:
+    """Has the proof checker leanbc check one compiled Lean module with all that it imports, and says for each declaration whether it rests on `sorry` or on an axiom that is not one of Lean's three, also through other theorems.
+
+    It takes from seconds to minutes. What was checked is then the table lean_proofs of `sql`. The modules are in `select distinct module from lean where built`.
+    """
+    command = os.environ.get("LEANBC_ARROW") or shutil.which("leanbc-arrow")
+    try:
+        now, _ = await _lean()
+        if module not in now.modules:
+            raise Refused(f"{module or 'No module'} is not among the {len(now.modules)} modules with a build as new as their source: {', '.join(sorted(now.modules)[:40]) or 'none. Run `lake build`'}")
+        if command is None:
+            raise Refused("There is no leanbc-arrow here. Build tools/leanbc-arrow of https://github.com/josaum/leanbc, and name it with LEANBC_ARROW")
+        build = _build(now)
+        async with _checking:
+            if module not in _checked or _checked[module][0] != build:
+                _checked[module] = (build, *await _check(command, module, now))
+    except Refused as why:
+        return _refusal(why)
+    _, table, verified = _checked[module]
+    declared = table.filter(table["declared"])
+    count = lambda column: pc.sum(declared[column]).as_py() or 0  # noqa: E731
+    text = (f"leanbc accepts {module}: {verified} declarations were checked, what it imports among them. Of the {declared.num_rows} that its source declares, {count('sorry')} rest on `sorry`"
+            f" and {count('custom_axiom')} on an axiom that is not Lean's own, directly or through others.")
+    return _answer(ctx, table.sort_by([("declared", "descending"), ("name", "ascending")]), text, {"verified": verified})
+
+
+async def _check(command: str, module: str, now: leio_lean.Read) -> tuple[pa.Table, int]:
+    async def run(words: list[str], seconds: float):
+        try:
+            with anyio.fail_after(seconds):
+                return await anyio.run_process(words, check=False, cwd=str(REPO), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except TimeoutError:
+            raise Refused(f"{Path(words[0]).name} did not end within {seconds:g} seconds for {module} (LEANBC_SECONDS)") from None
+        except OSError as error:
+            raise Refused(f"{words[0]} could not be started: {error.strerror or error}") from None
+    root = os.environ.get("LEAN_SYSROOT")
+    if not root:
+        found = await run(["lean", "--print-prefix"], 60)
+        root = found.stdout.decode().strip()
+        if found.returncode != 0 or not root:
+            raise Refused(f"`lean --print-prefix` says nothing in {REPO}: {found.stderr.decode('utf-8', 'replace').strip()[-300:]}. LEAN_SYSROOT names the Lean of the project")
+    done = await run([command, str(now.modules[module]), *map(str, now.libraries), str(Path(root) / "lib/lean")], LEANBC_SECONDS)
+    if done.returncode != 0:  # what it printed before that counts for nothing
+        raise Refused(f"leanbc does not accept {module}: {done.stderr.decode('utf-8', 'replace').strip()[-600:] or f'it ended with {done.returncode}'}")
+    try:
+        said = pa.ipc.open_stream(done.stdout).read_all()
+        about = said.schema.metadata or {}
+        if about.get(b"leanbc.format") != b"entry-digests-v1":
+            raise ValueError(f"its format is {about.get(b'leanbc.format')}, and entry-digests-v1 was expected")
+        names = [leio_lean.plain_name(name)[0] for name in said["name"].to_pylist()]
+        ours = now.declarations.filter(pc.equal(now.declarations["module"], module))["name"].to_pylist()
+        declared = set(ours)
+        table = pa.Table.from_arrays([pa.array(names, pa.string()), pa.array([module] * len(names), pa.string()), *(said[column].combine_chunks() for column in ("theorem", "sorry", "custom_axiom", "standard_axiom")),
+                                      pa.array([name in declared for name in names], pa.bool_())], schema=PROOFS)
+        return table, int(about[b"leanbc.verified"])
+    except (ValueError, KeyError, pa.ArrowException) as error:
+        raise Refused(f"What leanbc-arrow printed for {module} cannot be read: {error}") from None
+
+
+SQL_TABLES = """symbols(domain, name, name_lower, qual_name, qual_name_lower, kind, path, line, language, tokens), articles(title, body, topic, source_path, kind, heading_path, line), triples(s, p, o, graph), lean(name, kind, module, path, line, end_line, statement, doc, private, has_sorry, built), lean_uses(name, uses, module, uses_module, path, line), lean_proofs(name, module, theorem, sorry, custom_axiom, standard_axiom, declared)"""
 
 
 @server.tool()
@@ -368,6 +479,8 @@ async def sql(ctx: Context, query: str, graph_kind: str = "", graph_needle: str 
 
     Tables: symbols(name, qual_name, kind, path, line, language), articles(title, body, topic, source_path, heading_path, line) from the documentation, triples(s, p, o, graph).
     language and kind are in lower case: 'rust', 'python', 'typescript'; 'function', 'method', 'class', 'struct', 'enum', 'constant', 'variable', 'module'. A method is no 'function': for all functions take both.
+    Lean 4 is in tables of its own and not in symbols: lean(name, kind, module, path, line, statement, doc, has_sorry, built), where kind is 'theorem', 'lemma', 'def', 'structure', 'instance', 'axiom' and so on; lean_uses(name, uses, module, uses_module, path, line), what the source of each names; lean_proofs(name, module, sorry, custom_axiom, declared), what the tool lean_proofs has checked. has_sorry is of the text alone: a theorem can rest on another's.
+    All that depends on a theorem: with recursive d(name) as (select 'My.thm' union select u.name from lean_uses u join d on u.uses = d.name) select * from d
     With graph_kind, and graph_needle where it needs one, the answer of the `graph` tool is a table too, named graph. For dead-code it has symbol_name, file, line, caller_count.
     Example, dead code that the documentation still names, with graph_kind "dead-code":
     select distinct g.symbol_name, g.file, a.source_path from graph g join articles a on contains(a.body, '`' || g.symbol_name || '`')
@@ -378,7 +491,13 @@ async def sql(ctx: Context, query: str, graph_kind: str = "", graph_needle: str 
         return _refusal("`sql` needs DuckDB in the environment of this server: pip install 'mcp-arrow[leio]'")
     try:
         now = await _current("symbols", "articles", "triples")
-        tables, warnings = dict(now.tables), []
+        tables, warnings, lean_note = dict(now.tables), [], ""
+        if re.search(r"\blean(_uses|_proofs)?\b", query, re.IGNORECASE):
+            lean, lean_note = await _lean()
+            tables |= {"lean": lean.declarations, "lean_uses": lean.uses}
+            tables["lean_proofs"], unchecked = _proofs(lean)
+            if re.search(r"\blean_proofs\b", query, re.IGNORECASE):
+                lean_note += unchecked
         if graph_kind:
             data, answer = await _graph(graph_kind, graph_needle)
             tables["graph"], warnings = _with_graph_fields(answer), data.get("warnings", [])
@@ -454,6 +573,7 @@ async def sql(ctx: Context, query: str, graph_kind: str = "", graph_needle: str 
     if now.unread and re.search(r"\btriples\b", query, re.IGNORECASE):
         text += _unread(now.unread)
         rest["unread_lines"] = now.unread
+    text += lean_note
     if warnings:
         text += " leio-code says of its graph: " + "; ".join(map(str, warnings)) + "."
         rest["warnings"] = warnings
