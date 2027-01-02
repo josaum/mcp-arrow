@@ -27,7 +27,7 @@ def test_the_options_in_the_readme_are_the_usage_text():
 def test_the_readme_lists_the_tools_that_the_server_has():
     asked = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": MODERN}}) + "\n"
     tools = json.loads(subprocess.run([str(BINARY)], input=asked, capture_output=True, text=True, timeout=60).stdout)["result"]["tools"]
-    listed = re.findall(r"^\| `(\w+)` \|", section("Tools"), flags=re.M)
+    listed = re.findall(r"^\| `(\w+)` \|", section("Tools").split("\n### ", 1)[0], flags=re.M)  # the table before the first tool's own part
     assert listed == [tool["name"] for tool in tools], 'The table under "Tools" in cpp/README.md does not have the tools of tools/list, in their order.'
 
 

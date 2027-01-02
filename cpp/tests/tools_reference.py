@@ -35,7 +35,7 @@ def reference(binary: Path = BINARY) -> str:
         out += [f"## `{tool['name']}`", "", plain(tool["description"]), "",
                 "Hints for the host: " + ", ".join(f"`{key}` {str(value).lower()}" for key, value in hints.items()) + ".", "",
                 "| Argument | Type | Default | What it is |", "|---|---|---|---|"]
-        for name, spec in schema["properties"].items():
+        for name, spec in schema.get("properties", {}).items():
             kind = spec.get("type", "any")
             kind = ", ".join(f"`{value}`" for value in spec["enum"]) if "enum" in spec else kind if isinstance(kind, str) else " or ".join(kind)
             limits = " ".join(f"{word} {spec[key]}" for key, word in LIMITS if key in spec)

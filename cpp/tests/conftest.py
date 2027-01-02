@@ -64,7 +64,7 @@ def pytest_collection_modifyitems(config, items):
 
 
 def _no_skips(report):
-    if NO_SKIPS and report.skipped:
+    if NO_SKIPS and report.skipped and not hasattr(report, "wasxfail"):  # a test that is expected to fail is no skip
         why = report.longrepr[2] if isinstance(report.longrepr, tuple) else str(report.longrepr)
         report.outcome = "failed"
         report.longrepr = f"ARROW_MCP_TESTS_NO_SKIPS=1, and this would have been skipped: {why}"

@@ -1,9 +1,10 @@
 """Faults of Arrow C++ 27 that this repository works around, each shown as it is today.
 
-A test here fails on the day its fault is gone. Then the workaround that its docstring names can be taken out, and with it
-the test, the script and the row in docs/upstream/README.md. Each test runs the script that a report to Arrow would have,
-with the Arrow that PyArrow brings. That is not the library that the server is linked to. Both are Arrow 27 as long as
-python/pyproject.toml and cpp/CMakeLists.txt name the same version.
+A test here fails on the day its fault is gone from the Arrow that PyArrow brings, which is what each script runs with: the
+script that a report to Arrow would have. That is not the library that the server is linked to. Both are Arrow 27 as long
+as python/pyproject.toml and cpp/CMakeLists.txt name the same version, but PyArrow takes a 27.0.1 by itself and the server
+is built with 27.0.0 until the workflow says otherwise. So a workaround in the server is taken out only when the server's
+Arrow has the fix too, and then the test, the script and the row in docs/upstream/README.md go with it.
 """
 
 import resource
