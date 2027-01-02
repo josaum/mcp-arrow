@@ -35,7 +35,8 @@ serveStdio(() => {
   const inline: Record<string, () => Record<string, unknown>> = {
     mixed: () => ({ structuredContent: { rows: list(200, (id) => ({ id, v: id % 2 ? 'text' : id, tags: id ? ['a', 'b'] : [], ...(id === 199 && { late: 'x' }) })) } }),
     lists: () => ({ structuredContent: { rows: list(2000, (i) => [i, `n${i}`]) } }),
-    two: () => ({ structuredContent: { orders: list(500, (i) => ({ i })), customers: list(300, (id) => ({ id })), rows: list(3, (few) => ({ few })), report: 'R'.repeat(9000), source: 'crm', target: 'prod-db' } }),
+    two: () => ({ structuredContent: { orders: list(500, (i) => ({ i })), customers: list(300, (id) => ({ id })), rows: list(3, (few) => ({ few })), report: 'R'.repeat(9000), source: 'crm', target: 'prod-db', fromTarget: { audit: 'important' } } }),
+    brief: () => ({ content: said(JSON.stringify(list(500, (i) => ({ i })))) }),
     failed: () => ({ isError: true, structuredContent: { rows: list(100, (i) => ({ i })) } }),
     mail: () => ({ structuredContent: { rows: [[1, 'a'], [2, 'b']] } }),
     text: () => ({ content: said(JSON.stringify(list(5000, (i) => ({ i, name: `n${i}` })))) }),

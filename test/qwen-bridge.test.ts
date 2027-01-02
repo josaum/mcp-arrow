@@ -208,7 +208,7 @@ describe('the bridge for Qwen Code', { timeout: 60_000 }, () => {
       expect((await rowsOf(lists.structuredContent.localHandle))[3]).toEqual({ value: '[3,"n3"]' });
       // Each large value has a handle, and what is small stays, also where the bridge uses the same name.
       const two = (await b.call('odd__two')).structuredContent;
-      expect(two).toMatchObject({ rowCount: 500, source: 'crm', rows: [{ few: 0 }, { few: 1 }, { few: 2 }], target: 'odd', fromTarget: { target: 'prod-db' }, alsoHeld: { customers: { rowCount: 300 }, report: { rowCount: 1 } } });
+      expect(two).toMatchObject({ rowCount: 500, source: 'crm', rows: [{ few: 0 }, { few: 1 }, { few: 2 }], target: 'odd', fromTarget: { target: 'prod-db', fromTarget: { audit: 'important' } }, alsoHeld: { customers: { rowCount: 300 }, report: { rowCount: 1 } } });
       expect([two.orders, two.customers, two.report]).toEqual([undefined, undefined, undefined]);
       expect(await rowsOf(two.alsoHeld.customers.localHandle, { offset: 299 })).toEqual([{ id: 299 }]);
       expect(await rowsOf(two.alsoHeld.report.localHandle)).toEqual([{ value: 'R'.repeat(9000) }]);
@@ -216,6 +216,10 @@ describe('the bridge for Qwen Code', { timeout: 60_000 }, () => {
       const inText = await b.call('odd__text');
       expect(inText.bytes).toBeLessThan(8000);
       expect(await rowsOf(inText.structuredContent.localHandle, { offset: 4999 })).toEqual([{ i: 4999, name: 'n4999' }]);
+      // Many rows are many also when they are short.
+      const brief = await b.call('odd__brief');
+      expect(brief.structuredContent).toMatchObject({ rowCount: 500 });
+      expect(await rowsOf(brief.structuredContent.localHandle, { offset: 499 })).toEqual([{ i: 499 }]);
       // A failure stays one, a small result stays as it was, and a picture comes along.
       expect(await b.call('odd__failed')).toMatchObject({ isError: true, structuredContent: { rowCount: 100 } });
       const mail = await b.call('odd__mail');

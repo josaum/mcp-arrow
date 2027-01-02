@@ -343,7 +343,7 @@ function answer(targetName: string, found: any, fetched: any, result: any) {
   let given: unknown = result.structuredContent;
   // Some servers send their rows as JSON in the text, and nothing beside it.
   let fromText: unknown;
-  if (said.length > INLINE_HANDLE_BYTES && texts.length === 1) { try { fromText = JSON.parse(said); } catch { /* a text */ } }
+  if (texts.length === 1 && /^\s*[[{]/.test(said)) { try { fromText = JSON.parse(said); } catch { /* a text */ } }
   if (given === undefined && fromText !== undefined && typeof fromText === 'object') {
     given = Array.isArray(fromText) ? { rows: fromText } : fromText;
     said = '';
@@ -385,7 +385,8 @@ function answer(targetName: string, found: any, fetched: any, result: any) {
     expiresAt: entry.expires ? new Date(entry.expires).toISOString() : undefined,
     ...(beside.length && { alsoHeld: Object.fromEntries(beside.map(h => [h.key, { localHandle: h.entry.id, rowCount: h.entry.table.numRows, byteSize: h.entry.bytes }])) }),
   };
-  const both = Object.entries(kept).filter(([k]) => k in own);
+  let both = Object.entries(kept).filter(([k]) => k in own);
+  if (both.length) both = Object.entries(kept).filter(([k]) => k in own || k === 'fromTarget'); // its own goes in there too
   for (const [k] of both) delete kept[k];
   const text = [
     said, describe(entry),
