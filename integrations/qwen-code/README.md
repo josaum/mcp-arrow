@@ -15,6 +15,14 @@ Qwen Code ── standard JSON MCP ── arrow-bridge ── data-plane MCP ─
 
 - Mirrored target tools `<target>__<tool>`: large results come back as a
   summary + local handle `ah_N`; the rows stay in the bridge.
+  The summary keeps what the target said beside its rows, up to 2000
+  characters, so a remark such as "this table was cut" is not lost. Rows that
+  a target sends in the message under a key of its own are kept out in the
+  same way, and a table that came with a handle is held even when it is empty.
+- `arrow_stats` adds 64-bit integers up exactly, and writes a result that a
+  double cannot hold as text. Numbers behind a dictionary are counted.
+- What a target writes to its error output goes to the bridge's own, under
+  the target's name.
 - `arrow_tables / arrow_head / arrow_slice / arrow_schema / arrow_stats /
   arrow_export / arrow_release / arrow_extend / arrow_targets`: bounded
   inspection and disk export (IPC/JSON/CSV).
@@ -119,5 +127,10 @@ benchmark suite:
 
 `test/qwen-bridge.test.ts` starts the bridge with the orders demo as its target
 and drives it over stdio as Qwen Code does: handles, the two bounds, where
-export may write, and the end of input. CI runs it with the TypeScript tests,
-and `tsc` checks `src/server.ts`. Qwen Code itself is not part of the test.
+export may write, and the end of input. A second target, `test/qwen-target.ts`,
+gives the answers that the demo does not: rows under another key, a remark
+after the rows, integers beyond a double. CI runs it with the TypeScript tests,
+and `tsc` checks `src/server.ts`. Qwen Code itself is not part of the test, and
+an empty table that comes with a handle was tried by hand against
+`arrow_mcp_server` only: the two servers in this test send such a table
+inline.
