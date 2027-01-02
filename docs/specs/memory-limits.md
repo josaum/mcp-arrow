@@ -6,7 +6,7 @@
 
 The process stays within one limit that the operator sets, and CI fails when it does not. #9 and #10 met R1 to R7 and R9. R8 and R10 are not started.
 
-**Measured.** The step "The memory of the process stays below its limit" in `.github/workflows/build.yml` runs `python cpp/tests/memory_profile.py --allocator system --ceiling 798435456` on every push. That is every scenario of the script (27 of them at `91f5b38`) with limits of 530 MB, and so with a ceiling of 798 MB: the limits, and the 256 MiB that are set aside for the process. In several runs the most that any of them took was 755 MB, which is 0.95 of the ceiling. [cpp/ARCHITECTURE.md](../../cpp/ARCHITECTURE.md#memory-one-budget) has the figures before and after this work, and is where they are kept.
+**Measured.** The step "The memory of the process stays below its limit" in `.github/workflows/build.yml` runs `python cpp/tests/memory_profile.py --allocator system --ceiling 798435456` for every pull request and for each commit of `main`. That is every scenario of the script (27 of them at `91f5b38`) with limits of 530 MB, and so with a ceiling of 798 MB: the limits, and the 256 MiB that are set aside for the process. In several runs the most that any of them took was 755 MB, which is 0.95 of the ceiling. [cpp/ARCHITECTURE.md](../../cpp/ARCHITECTURE.md#memory-one-budget) has the figures before and after this work, and is where they are kept.
 
 | Requirement | Outcome |
 |---|---|

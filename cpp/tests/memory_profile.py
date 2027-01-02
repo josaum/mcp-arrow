@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Where the memory of the C++ server goes (requirement R1 of the spec "memory limits that hold").
+"""Where the memory of the C++ server goes (requirement R1 of docs/specs/memory-limits.md).
 
     ADBC_DRIVER_PATH=<drivers> python3 cpp/tests/memory_profile.py [--tmp DIR] [--json FILE] [--only NAME ...] [--jobs N]
 

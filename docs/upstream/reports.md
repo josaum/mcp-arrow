@@ -134,4 +134,6 @@ Segmentation fault
 
 **Expected:** the continuations keep the reader alive, as the generator does, or do not run once it is gone.
 
-**Workaround in this repository:** `ArrowFileInput` in `cpp/src/arrow_mcp_server.cpp` reads at once what the reader asks for while the generator is made, so that the work for every batch has run when the generator is there. The destructor of `ArrowRows` keeps the reader until the batches that were asked for have come. `test_a_file_of_many_batches_of_which_few_rows_are_wanted` in `cpp/tests/test_sources.py` holds both.
+**Workaround in this repository:** `ArrowFileInput` in `cpp/src/arrow_mcp_server.cpp` stands between the reader and the file, and counts what the reader asks for while the generator is made. The scan waits until all of that has come and Arrow has done its work with it (`Settle`), so none of it is left when the reader goes; the requests still run side by side. The destructor of `ArrowRows` keeps the reader until the batches that were asked for have come. `test_a_file_of_many_batches_of_which_few_rows_are_wanted` in `cpp/tests/test_sources.py` holds both, and `test_some_columns_of_an_arrow_file_on_a_store` that the requests are not made one after the other.
+
+**No way round it:** `ReadRecordBatch(i)`, which leaves nothing behind, reads the whole body of a batch for some of its columns. Reading at once on the thread that asks makes one request after the other where the file is on a store.

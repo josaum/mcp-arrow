@@ -36,7 +36,7 @@ export function Hero() {
   return (
     <section id="overview" className="hero band">
       <div className="hero-inner">
-        <p className="eyebrow">MCP 2026-07-28 &amp; 2025 · Apache Arrow 27 / JS 21.2 · TypeScript · Python · C++23</p>
+        <p className="eyebrow">MCP 2026-07-28 &amp; 2025 · Apache Arrow 27 / JS 21 · TypeScript · Python · C++23</p>
         <h1>MCP over Apache Arrow</h1>
         <p className="hero-sub">
           Columnar data planes and native Arrow IPC transports for the Model Context Protocol.
@@ -126,7 +126,7 @@ export function Architecture() {
           <ul className="card-list">
             <li>Strict <code>--allow</code> source allow-list and TOML credential profiles</li>
             <li>One memory budget for handles, scans, shared memory and DuckDB. Drivers written in Go, such as Flight SQL, are not counted</li>
-            <li><code>ingest_arrow_handle</code> and JSON-LD 1.1 metadata export</li>
+            <li><code>query_handles</code> for SQL over tables from different sources, <code>ingest_arrow_handle</code>, and JSON-LD 1.1 metadata export</li>
           </ul>
           <a className="card-link" href={`${REPO}/blob/main/cpp/ARCHITECTURE.md`} target="_blank" rel="noreferrer">Read cpp/ARCHITECTURE.md →</a>
         </article>

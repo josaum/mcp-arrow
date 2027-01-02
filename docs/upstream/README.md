@@ -2,7 +2,7 @@
 
 One row for each fault that has a report drafted, or whose cause is known. A workaround can be taken out when the fault is fixed in a version that this repository builds against or installs. Read this when Arrow or a driver is raised to a new version.
 
-To see whether a fault is still there: CI runs the test of its row on every push, and that test fails when the fault is gone. Where a row has no such test, run its script. "Reported" is the other project's issue, and is empty until there is one. The text of each report that has not been filed is in [reports.md](reports.md).
+To see whether a fault is still there: CI runs the test of its row for every pull request and for each commit of `main`, and that test fails when the fault is gone. Where a row has no such test, run its script. "Reported" is the other project's issue, and is empty until there is one. The text of each report that has not been filed is in [reports.md](reports.md).
 
 | | Project and version | Fault | Worked around in | Script | Fails when the fault is gone | Reported |
 |---|---|---|---|---|---|---|

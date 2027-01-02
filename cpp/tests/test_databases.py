@@ -457,7 +457,7 @@ def test_a_commit_that_duckdb_refuses(server, tmp_path, duck):
 
 
 def test_a_duckdb_file_is_open_in_one_way_at_a_time(server, duck, producer):
-    """Who asks to read only does not get the database of somebody who writes: it would let him write, too."""
+    """Who asks to read only does not get the database of somebody who writes: it would let them write, too."""
     duck.run("create table kept as select 1 as id")
     other = producer(numbers(10))
     load = server.post("tools/call", {"name": "ingest_arrow_handle", "arguments": {"handleId": HANDED, "uri": duck.uri, "table": "loaded"}}, meta=other.meta)
@@ -1235,7 +1235,7 @@ def test_calls_that_never_end_do_not_keep_others_waiting(server, tmp_path):
     endless = "with recursive n(i) as (select i from start union all select i + 1 from n) select count(*) as c from n"
     calls = [server.post("tools/call", {"name": "query_database", "arguments": {"uri": f"sqlite:///{file}", "sql": endless}}) for file in files]
 
-    def is_read(file) -> bool:  # nobody else can have it to himself then
+    def is_read(file) -> bool:  # nobody else can have it to themselves then
         with contextlib.closing(sqlite3.connect(file, timeout=0)) as connection:
             try:
                 return connection.execute("begin exclusive") is None

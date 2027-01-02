@@ -28,7 +28,7 @@ The envelope of the data plane has a version of its own, 1.0.0 ([docs/data-plane
 - cpp: DuckDB gets a share of the budget and writes nothing to disk, so a large sort fails. SQL that names `memory_limit`, `max_memory` or `temp_directory` and has `SET`, `RESET` or `PRAGMA` anywhere is refused. A DuckDB profile with `lock_configuration` has to set `memory_limit` and `temp_directory` itself, or it is refused. SQLite has 64 MB for all its connections ([#9])
 - cpp: a JSON-RPC batch has at most 4,096 messages, its answers count as memory, and tool calls that wait or run may have 64 MiB of messages in all ([#9])
 - cpp: what CSV files and long answers take counts against the budget. A large CSV file needs a `--max-held-bytes` of about 10 MB or more: with less it is refused, where it used to be read without being counted. If there is no room for the rows of an answer, a question is refused ([#10])
-- cpp: in `query_handles`, a `numeric` of PostgreSQL is a decimal where every value of the column is a number that one decimal holds. It was text, and as text `MIN` of 2 and 10 was "10". Text that meets such a decimal in the SQL, a number in quotes or a column of text, becomes its type, and is rounded to it or refused: write numbers without quotes, and cast a column of text ([#15])
+- cpp: in `query_handles`, a `numeric` of PostgreSQL is a decimal where every value of the column is a number that one decimal holds. It was text, and as text `MIN` of 2 and 10 was "10". Text that meets such a decimal in the SQL, a number in quotes or a column of text, becomes the decimal's type where the two are compared or joined, and is rounded to it or refused; in a `UNION` the decimal becomes text. Write numbers without quotes, and cast a column of text ([#15])
 
 ### Fixed
 

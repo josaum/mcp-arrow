@@ -44,7 +44,7 @@ A release is the tag `vX.Y.Z` on a merge commit of `main` whose files say X.Y.Z.
 
 1. A pull request named "Release X.Y.Z" changes the version in those places, and moves what is under "Unreleased" in `CHANGELOG.md` to a section with the version and the date. It changes nothing else. Z is for fixes, Y for anything new, X for a change to a tool, an option, a public function or the wire format that breaks existing use. A new major version of Arrow is a new Y at least, because the wheels are built against it.
 2. When it is merged, the tag is pushed with git, and made in no other way: `git tag -s vX.Y.Z -m "Release X.Y.Z" <merge commit> && git push origin vX.Y.Z`.
-3. "Build and test" runs for the tag. It fails if the tag is not the version in the files. Otherwise it makes a draft release with the wheels that this run built and tested.
+3. The workflow "Release" (`.github/workflows/release.yml`) runs for the tag. It fails if the tag is not the version in the files, or if its commit is not on `main`. Otherwise it runs all of "Build and test" and makes a draft release with the wheels that this run built and tested.
 4. The owner reads the draft and publishes it. Until then the draft can be deleted and the tag moved. A release that is published cannot be changed, and its number cannot be used again: a mistake is corrected by the next version.
 
 The page at <https://josaum.github.io/mcp-arrow/> has no version: it is deployed from `main` after every merge.
