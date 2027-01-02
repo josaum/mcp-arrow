@@ -1,0 +1,3 @@
+# Prettier is not used in this repository: it would rewrite 4 of every 10 lines of TypeScript.
+# This makes the command, and an editor that formats on save with it, leave every file alone.
+*
