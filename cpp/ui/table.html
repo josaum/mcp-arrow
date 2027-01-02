@@ -58,11 +58,39 @@
   th .type, td { font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 12px; }
   th .type { display: block; font-weight: 400; color: var(--color-text-tertiary, GrayText); }
   .number { text-align: right; }
+  #bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 0 10px 8px; }
+  #bar[hidden], #bar [hidden] { display: none; }
+  #bar .gap { flex: 1; }
+  button, select, input {
+    font: inherit;
+    color: inherit;
+    background: var(--color-background-secondary, Canvas);
+    border: 1px solid var(--color-border-primary, GrayText);
+    border-radius: var(--border-radius-sm, 4px);
+    padding: 2px 8px;
+  }
+  input { min-width: 8ch; width: 16ch; }
+  button:disabled { opacity: 0.5; }
+  button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--color-ring-primary, Highlight); outline-offset: 1px; }
+  th button { all: unset; display: block; width: 100%; cursor: pointer; }
+  th button:focus-visible { outline: 2px solid var(--color-ring-primary, Highlight); }
+  th[aria-sort="ascending"] button span:first-child::after { content: " \2191"; }
+  th[aria-sort="descending"] button span:first-child::after { content: " \2193"; }
   td.null { color: var(--color-text-tertiary, GrayText); font-style: italic; }
 </style>
 </head>
 <body>
 <p id="status" role="status">Waiting for the result.</p>
+<div id="bar" role="group" aria-label="Rows and filter" hidden>
+<select id="column" aria-label="Column to filter"></select>
+<select id="op" aria-label="How to compare"></select>
+<input id="value" aria-label="Value to filter by" autocomplete="off">
+<button type="button" id="apply">Filter</button>
+<button type="button" id="clear" hidden>Clear filter</button>
+<span class="gap"></span>
+<button type="button" id="prev" hidden>Previous</button>
+<button type="button" id="next">Show more rows</button>
+</div>
 <div id="frame" role="region" aria-labelledby="status" tabindex="0" hidden>
 <table><thead></thead><tbody></tbody></table>
 </div>
@@ -77,7 +105,16 @@
   const frame = document.getElementById("frame");
   const head = document.querySelector("thead");
   const body = document.querySelector("tbody");
+  const bar = document.getElementById("bar");
+  const column = document.getElementById("column");
+  const op = document.getElementById("op");
+  const value = document.getElementById("value");
+  const clear = document.getElementById("clear");
+  const prev = document.getElementById("prev");
+  const next = document.getElementById("next");
   let locale;
+  let live = false; // whether the host passes a call of this page on to the server
+  let table = null; // the table behind the handle that the answer named, and what of it is shown
 
   // ---- MCP Apps, the side of the page: JSON-RPC 2.0 with the host, which is the window that holds this one.
   let asked = 0;
@@ -136,8 +173,15 @@
         // not a language that this browser knows: the numbers stay as they were
       }
     }
-    const room = context.containerDimensions && (context.containerDimensions.height || context.containerDimensions.maxHeight);
-    if (Number.isFinite(room) && room > 0) root.style.setProperty("--room", Math.max(120, room - status.offsetHeight - 2) + "px");
+    const given = context.containerDimensions && (context.containerDimensions.height || context.containerDimensions.maxHeight);
+    if (Number.isFinite(given) && given > 0) room = given;
+    place();
+  }
+
+  // The rows take what the host's room leaves beside the sentence and the controls.
+  let room = 0;
+  function place() {
+    if (room > 0) root.style.setProperty("--room", Math.max(120, room - status.offsetHeight - bar.offsetHeight - 2) + "px");
   }
 
   // The size of the page, for a host that gives it as much room as it takes. Measured as the SDK of MCP Apps measures it.
@@ -168,12 +212,16 @@
   function say(text, failed) {
     status.textContent = text;
     status.classList.toggle("failed", failed === true);
+    place();
   }
 
   function empty() {
     head.replaceChildren();
     body.replaceChildren();
     frame.hidden = true;
+    frame.removeAttribute("aria-busy");
+    bar.hidden = true;
+    table = null;
   }
 
   /** One cell. Whatever the value is, it becomes text: a value that reads like markup is shown as what it reads like. */
@@ -197,16 +245,17 @@
     say(reason === "" ? "The call was cancelled." : "The call was cancelled: " + reason);
   }
 
-  function show(result) {
-    empty();
-    if (result === null || typeof result !== "object") return say("This answer has no table.");
+  // What an answer has for this page: the columns, the rows, their number, and what else is said of them. Null, and
+  // the sentence that says why, where it has no table.
+  function read(result) {
+    if (result === null || typeof result !== "object") return { why: "This answer has no table." };
     const blocks = Array.isArray(result.content) ? result.content : [];
     const block = blocks.find((one) => one !== null && typeof one === "object" && one.type === "text" && typeof one.text === "string");
-    if (result.isError === true) return say(block === undefined ? "The call failed." : block.text, true);
+    if (result.isError === true) return { why: block === undefined ? "The call failed." : block.text, failed: true };
     const described = result.structuredContent;
     const meta = result._meta !== null && typeof result._meta === "object" ? result._meta[PREVIEW] : undefined;
     const remark = meta !== null && typeof meta === "object" && typeof meta.remark === "string" ? meta.remark : "";
-    if (described === null || typeof described !== "object" || !Array.isArray(described.columns)) return say("This answer has no table.");
+    if (described === null || typeof described !== "object" || !Array.isArray(described.columns)) return { why: "This answer has no table." };
     const columns = described.columns.map((column) => {
       const given = column !== null && typeof column === "object" ? column : {};
       return { name: typeof given.name === "string" ? given.name : "", type: typeof given.arrowType === "string" ? given.arrowType : "" };
@@ -214,46 +263,187 @@
     if (columns.length === 0) {
       const changed = described.rowsAffected;
       const ran = Number.isSafeInteger(changed) ? "The statement ran and changed " + counted(changed, "row") + "." : "The statement ran.";
-      return say(ran + " " + (remark || "It returned no table."));
+      return { why: ran + " " + (remark || "It returned no table.") };
     }
+    const rows = meta !== null && typeof meta === "object" && Array.isArray(meta.rows) ? meta.rows.filter(Array.isArray) : [];
+    const count = Number.isSafeInteger(described.rowCount) && described.rowCount >= rows.length ? described.rowCount : rows.length;
+    const handle = typeof described.handleId === "string" ? described.handleId : "";
+    return { columns, rows, count, remark, handle, cut: described.truncated === true };
+  }
 
+  function draw(columns, rows) {
     const names = document.createElement("tr");
-    for (const column of columns) {
-      const title = cell("th", column.name);
+    columns.forEach((described, at) => {
+      const title = cell("th", described.name);
       const name = document.createElement("span");
       name.textContent = title.textContent;
       const type = document.createElement("span");
       type.className = "type";
-      type.textContent = column.type;
+      type.textContent = described.type;
       title.replaceChildren(name, type);
       title.scope = "col";
-      if (numeric(column.type)) title.classList.add("number");
+      if (numeric(described.type)) title.classList.add("number");
+      if (table !== null) {
+        // The name sorts: once upwards, again downwards, and a third time not at all.
+        const button = document.createElement("button");
+        button.type = "button";
+        button.append(name, type);
+        button.addEventListener("click", () => sort(at));
+        title.replaceChildren(button);
+        if (table.sort !== null && table.sort.at === at) title.setAttribute("aria-sort", table.sort.down ? "descending" : "ascending");
+      }
       names.append(title);
-    }
-    head.append(names);
+    });
+    head.replaceChildren(names);
 
-    const rows = meta !== null && typeof meta === "object" && Array.isArray(meta.rows) ? meta.rows.filter(Array.isArray) : [];
-    for (const row of rows) {
+    const lines = rows.map((row) => {
       const line = document.createElement("tr");
-      columns.forEach((column, at) => {
+      columns.forEach((described, at) => {
         const value = row[at];
         const made = cell("td", value === null ? "null" : written(value));
         if (value === null) made.classList.add("null");
-        if (numeric(column.type)) made.classList.add("number");
+        if (numeric(described.type)) made.classList.add("number");
         line.append(made);
       });
-      body.append(line);
-    }
+      return line;
+    });
+    body.replaceChildren(...lines);
     frame.hidden = false;
+  }
 
-    const total = Number.isSafeInteger(described.rowCount) && described.rowCount >= rows.length ? described.rowCount : rows.length;
-    let text = counted(total, "row") + " in " + counted(columns.length, "column") + ".";
-    if (rows.length === 0 && total > 0) text += " The rows are not in this answer.";
-    else if (rows.length < total) text += rows.length === 1 ? " This is the first." : " These are the first " + rows.length.toLocaleString(locale) + ".";
-    if (described.truncated === true) text += " The source has more rows: the result was cut.";
-    if (remark !== "") text += " " + remark; // what else the answer says of these rows
+  function show(result) {
+    empty();
+    const got = read(result);
+    if (got.why !== undefined) return say(got.why, got.failed);
+    if (live && got.handle !== "") {
+      // What the answer brought is shown as it came. The controls ask the server for the rest.
+      table = { handle: got.handle, columns: got.columns, named: false, total: got.count, whole: got.count, shown: got.rows.length, from: 0, before: [], paged: false, sort: null, where: null, asked: 0 };
+      offer(got.columns);
+      controls();
+      bar.hidden = false;
+    }
+    draw(got.columns, got.rows);
+
+    let text = counted(got.count, "row") + " in " + counted(got.columns.length, "column") + ".";
+    if (got.rows.length === 0 && got.count > 0) text += " The rows are not in this answer.";
+    else if (got.rows.length < got.count) text += got.rows.length === 1 ? " This is the first." : " These are the first " + got.rows.length.toLocaleString(locale) + ".";
+    if (got.cut) text += " The source has more rows: the result was cut.";
+    if (got.remark !== "") text += " " + got.remark; // what else the answer says of these rows
+    if (table !== null) table.note = (got.cut ? " The source has more rows: the result was cut." : "") + (got.remark === "" ? "" : " " + got.remark);
     say(text);
   }
+
+  // ---- more rows than the answer has: the page writes a statement and the server runs it over the table of the handle.
+  // A name goes into it in double quotes and a value in single quotes, each with its own doubled, so that neither is ever SQL.
+  const quotedName = (name) => '"' + name.replace(/"/g, '""') + '"';
+  const quotedText = (text) => "'" + text.replace(/'/g, "''") + "'";
+  const COMPARED = [["=", "="], ["\u2260", "<>"], ["<", "<"], ["\u2264", "<="], [">", ">"], ["\u2265", ">="], ["contains", ""], ["is empty", "IS NULL"], ["is not empty", "IS NOT NULL"]];
+  for (const [label] of COMPARED) {
+    const option = document.createElement("option");
+    option.textContent = label;
+    op.append(option);
+  }
+
+  function offer(columns) {
+    const chosen = column.selectedIndex;
+    column.replaceChildren(
+      ...columns.map((described) => {
+        const option = document.createElement("option");
+        option.textContent = described.name;
+        return option;
+      }),
+    );
+    if (chosen >= 0 && chosen < columns.length) column.selectedIndex = chosen;
+  }
+
+  function condition(where) {
+    const [label, sql] = COMPARED[where.how];
+    const name = quotedName(table.columns[where.at].name);
+    if (label === "contains") return "contains(lower(CAST(" + name + " AS VARCHAR)), lower(" + quotedText(where.value) + "))";
+    return sql.startsWith("IS") ? name + " " + sql : name + " " + sql + " " + quotedText(where.value);
+  }
+
+  // The table behind the handle has the name "result" in a statement, which a sentence of the server may repeat.
+  function statement({ sort, where }, from) {
+    let sql = "SELECT * FROM result";
+    if (where !== null) sql += " WHERE " + condition(where);
+    if (sort !== null) sql += " ORDER BY " + quotedName(table.columns[sort.at].name) + (sort.down ? " DESC" : " ASC") + " NULLS LAST";
+    return from > 0 ? sql + " OFFSET " + from : sql;
+  }
+
+  const call = (sql) => request("tools/call", { name: "query_table_view", arguments: { tables: { result: table.handle }, sql } });
+
+  // Reads the rows from `from` on, with the sort and the filter that are shown and what `change` changes of them, and
+  // shows them. Only an answer makes that what is shown: where the server refuses, or another step has followed, the
+  // rows stay as they are and so does what the next step goes by. The server's sentence says why it refused.
+  async function load(change, from, before) {
+    const now = table;
+    const wanted = { sort: now.sort, where: now.where, ...change };
+    const turn = ++now.asked;
+    const current = () => table === now && now.asked === turn;
+    frame.setAttribute("aria-busy", "true");
+    try {
+      if (!now.named) {
+        // Two columns of one name have other names where the statement runs: the server says which.
+        if (new Set(now.columns.map((one) => one.name.toLowerCase())).size < now.columns.length) {
+          const got = read(await call("SELECT * FROM result LIMIT 0"));
+          if (!current()) return;
+          if (got.why !== undefined) return say(got.why, true);
+          now.columns = got.columns;
+          offer(got.columns);
+        }
+        now.named = true;
+      }
+      const got = read(await call(statement(wanted, from)));
+      if (!current()) return;
+      if (got.why !== undefined) return say(got.why, true);
+      Object.assign(now, wanted, { from, before, paged: true, shown: got.rows.length, total: from + got.count });
+      draw(got.columns, got.rows);
+      frame.scrollTop = 0;
+      controls();
+      const columns = counted(got.columns.length, "column");
+      let text;
+      if (now.shown > 0) {
+        text = "Rows " + (from + 1).toLocaleString(locale) + "\u2013" + (from + now.shown).toLocaleString(locale) + " of " + counted(now.total, "row") + " in " + columns + ".";
+      } else {
+        text = counted(now.total, "row") + " in " + columns + "." + (got.count > 0 ? " The rows are too long to show here." : "");
+      }
+      if (now.where !== null) text += " Filtered.";
+      say(text + now.note + (got.remark === "" || now.note.includes(got.remark) ? "" : " " + got.remark));
+    } catch (error) {
+      if (current()) say("The host did not pass the request on: " + (error !== null && typeof error === "object" && typeof error.message === "string" ? error.message : "it was refused") + ".", true);
+    } finally {
+      if (current()) frame.removeAttribute("aria-busy");
+    }
+  }
+
+  function controls() {
+    prev.hidden = !table.paged;
+    prev.disabled = table.before.length === 0;
+    next.textContent = table.paged ? "Next" : "Show more rows";
+    next.disabled = table.paged ? table.shown === 0 || table.from + table.shown >= table.total : table.shown >= table.total;
+    clear.hidden = table.where === null;
+    value.hidden = COMPARED[op.selectedIndex][1].startsWith("IS");
+  }
+
+  function sort(at) {
+    const was = table.sort !== null && table.sort.at === at ? table.sort.down : null;
+    load({ sort: was === null ? { at, down: false } : was ? null : { at, down: true } }, 0, []);
+  }
+
+  const filter = () => load({ where: { at: column.selectedIndex, how: op.selectedIndex, value: value.value } }, 0, []);
+  document.getElementById("apply").addEventListener("click", filter);
+  value.addEventListener("keydown", (event) => event.key === "Enter" && filter());
+  op.addEventListener("change", () => table !== null && controls());
+  clear.addEventListener("click", () => {
+    value.value = "";
+    load({ where: null }, 0, []);
+  });
+  next.addEventListener("click", () => {
+    if (!table.paged) return load({}, 0, []);
+    load({}, table.from + table.shown, [...table.before, table.from]);
+  });
+  prev.addEventListener("click", () => load({}, table.before.at(-1), table.before.slice(0, -1)));
 
   // ---- the start
   if (host === window) {
@@ -262,6 +452,8 @@
   }
   request("ui/initialize", { appInfo: { name: "arrow-mcp-table", version: "1" }, appCapabilities: { availableDisplayModes: ["inline"] }, protocolVersion: "2026-01-26" }).then(
     (result) => {
+      const can = result !== null && typeof result === "object" && result.hostCapabilities;
+      live = Boolean(can && typeof can === "object" && can.serverTools);
       fit(result !== null && typeof result === "object" ? result.hostContext : undefined);
       notify("ui/notifications/initialized", {});
       const watch = new ResizeObserver(measure);

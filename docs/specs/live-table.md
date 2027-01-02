@@ -1,6 +1,6 @@
 # Spec: a result can be looked at as a table in the chat
 
-**Status:** Accepted · **Component:** `cpp/` · **Opened:** 2027-01-02 · **Pull requests:** #33
+**Status:** Accepted · **Component:** `cpp/` · **Opened:** 2027-01-02 · **Pull requests:** #33, #35
 
 ## Outcome
 
@@ -57,16 +57,16 @@ P0 unless marked. Every box says how it is shown: a test, a step of CI or a comm
 
 **R4. The page reads more rows through one tool that only a page can call.**
 
-- [ ] The tool takes handles by the names that a statement has for them, and one SQL statement, as `query_handles` does, and runs it in the same engine, which reaches no file, no network and no other database. It answers with the first rows of what the statement gives and with how many rows that is. *Shown by:* `cpp/tests/test_table_view.py`, against the same rows read with Arrow Flight, and with the statements that `query_handles` is tested to refuse.
-- [ ] The page writes the statements for paging, sorting and filtering itself. What the person types as a value, and every name of a column, goes into a statement quoted: a value with a quote, a semicolon or a comment in it filters by that text, and is no SQL. *Shown by:* the test in a browser.
-- [ ] It has `_meta.ui.visibility` of `["app"]`, and is in `tools/list` only for clients of R2. *Shown by:* the same test.
-- [ ] It makes no handle, and what it reads to answer counts against the budget: a sort that does not fit is refused with a sentence, and the page shows that sentence. *Shown by:* the same test with a small `--memory-limit`, and `cpp/tests/memory_profile.py` with a scenario for it.
-- [ ] One call answers with no more rows and no more bytes than the owner sets below. *Shown by:* the same test.
+- [x] The tool takes handles by the names that a statement has for them, and one SQL statement, as `query_handles` does, and runs it in the same engine, which reaches no file, no network and no other database. It answers with the first rows of what the statement gives and with how many rows that is. *Shown by:* `cpp/tests/test_table_view.py`, against the same rows read with Arrow Flight, and with the statements that `query_handles` is tested to refuse.
+- [x] The page writes the statements for paging, sorting and filtering itself. What the person types as a value, and every name of a column, goes into a statement quoted: a value with a quote, a semicolon or a comment in it filters by that text, and is no SQL. *Shown by:* the test in a browser.
+- [x] It has `_meta.ui.visibility` of `["app"]`, and is in `tools/list` only for clients of R2. *Shown by:* the same test.
+- [x] It makes no handle, and what it reads to answer counts against the budget: a sort that does not fit is refused with a sentence, and the page shows that sentence. *Shown by:* the same test with a small `--memory-limit`, and `cpp/tests/memory_profile.py` with a scenario for it.
+- [x] One call answers with no more rows and no more bytes than the owner sets below. *Shown by:* the same test.
 
 **R5. A page can call nothing else.**
 
 - [x] Every other tool has `_meta.ui.visibility` of `["model"]` for clients of R2, which a host has to refuse when a page calls it. That includes `query_handles`: the page has its own tool, which makes no handle. *Shown by:* `cpp/tests/test_table_view.py`.
-- [ ] `SECURITY.md` says what a page can reach, and what the server relies on the host for: that a script in the page can run SQL over every handle whose id it has, that R3 is what keeps a value from becoming such a script, and that the host is what keeps a page from the other tools. *Shown by:* `scripts/check_docs.py` for its links, and the review.
+- [x] `SECURITY.md` says what a page can reach, and what the server relies on the host for: that a script in the page can run SQL over every handle whose id it has, that R3 is what keeps a value from becoming such a script, and that the host is what keeps a page from the other tools. *Shown by:* `scripts/check_docs.py` for its links, and the review.
 
 **R6. The page fits the host (P1).**
 
@@ -132,4 +132,4 @@ Questions of engineering. When one is answered, say so under it, and where.
 - **What does the page say to the model?** MCP Apps lets a page tell the model what the person is looking at (`ui/update-model-context`). Sending the filter that the person set would let the next question be about those rows. It would also put words into the conversation that the person did not type.
 - **In which pull requests?** One for the resource, the tools' `_meta` and a page that shows the rows of the answer (R1 to R3, R5). One for the tool and for paging, sorting and filtering (R4). One for P1: the host's look, the lease and the person's own statement (R6 to R8).
 
-  #33 is the first. It has the first box of R6 as well, because a page that told its host no size would not be seen. The second box of R5 waits for R4: what `SECURITY.md` says of a page and SQL can only be written when a page can send some.
+  #33 is the first. It has the first box of R6 as well, because a page that told its host no size would not be seen. The second box of R5 waited for R4: what `SECURITY.md` says of a page and SQL can only be written when a page can send some. #35 is the second.

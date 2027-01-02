@@ -112,6 +112,10 @@ interface Options {
   sandbox?: string;
   /** The page is in a frame of a document of another origin, as the reference host has it. */
   behindProxy?: boolean;
+  /** The host passes the page's calls of the server's tools on. */
+  tools?: boolean;
+  /** How many milliseconds the host takes over the answer to a statement. */
+  slow?: (sql: string) => number;
 }
 
 /** The hosts that a test opened. They are closed after it, whether or not the page got ready in them. */
@@ -120,6 +124,8 @@ const open: Shown[] = [];
 /** One host with the page in it. Everything that a test must not see happen is collected here. */
 class Shown {
   readonly requests: string[] = [];
+  /** The calls of tools that the page made, as the host passed them on. */
+  readonly calls: Json[] = [];
   readonly errors: string[] = [];
   /** The document of the page, inside its frame. */
   view!: Frame;
@@ -146,7 +152,14 @@ class Shown {
     shown.page.on('console', (message) => (message.type() === 'error' || message.type() === 'warning') && shown.errors.push(`console: ${message.text()}`));
     shown.page.on('dialog', (dialog) => (shown.errors.push(`dialog: ${dialog.message()}`), dialog.dismiss()));
     await shown.page.goto(HOST);
+    if (options.tools) {
+      await shown.page.exposeFunction('callServer', (name: string, args: Json) => {
+        shown.calls.push({ name, ...args });
+        return new Promise((resolve) => setTimeout(resolve, options.slow?.(args.sql) ?? 0)).then(() => server.call(name, args));
+      });
+    }
     await shown.page.addScriptTag({ content: bundle });
+    if (options.tools) await shown.page.evaluate(() => window.host.allowTools());
     await shown.page.evaluate(() => window.addEventListener('message', (event) => event.data === 'reached the host' && document.body.setAttribute('data-reached', '')));
     const ready = options.behindProxy
       ? shown.page.evaluate(([proxy, document, given]) => window.host.openBehind(proxy, document, given), [PROXY, html, hostContext] as const)
@@ -580,7 +593,7 @@ describe('R1: the page asks no other site for anything', () => {
     expect(shown.requests).toEqual([HOST, 'https://other.test/from-a-stranger']);
   });
 
-  it('is the only thing that the tools name, and no tool can be called from it', () => {
+  it('is the only thing that the tools name, and one tool alone can be called from it', () => {
     // R5, as a host reads it: the SDK's own reading of what the server says of its tools.
     expect(tools.map((tool) => [tool.name, tool._meta.ui.visibility, typeof tool._meta.ui.resourceUri])).toEqual([
       ['query_database', ['model'], 'string'],
@@ -588,6 +601,7 @@ describe('R1: the page asks no other site for anything', () => {
       ['query_handles', ['model'], 'string'],
       ['ingest_arrow_handle', ['model'], 'undefined'],
       ['export_handle_jsonld', ['model'], 'undefined'],
+      ['query_table_view', ['app'], 'undefined'],
     ]);
   });
 });
@@ -661,6 +675,140 @@ describe('the page fits its host', () => {
     await shown.result(await server.sql(wide, { previewRows: 30 }));
     expect((await shown.state()).frameHeight).toBeLessThanOrEqual(260);
     expect(await shown.view.evaluate(() => [document.documentElement.scrollWidth <= innerWidth, document.querySelector('#frame')!.scrollWidth > document.querySelector('#frame')!.clientWidth])).toEqual([true, true]);
+    await shown.clean();
+  });
+});
+
+describe('R4: the page reads more rows, sorts and filters', () => {
+  const THOUSAND = "with recursive n(i) as (select 0 union all select i + 1 from n limit 1000) select i, 'row ' || i as label from n";
+
+  /** Waits until the status says what is wanted. A call goes to the server and back. */
+  const says = (shown: Shown, wanted: string) => expect.poll(() => shown.status(), { timeout: 10_000 }).toBe(wanted);
+  const first = async (shown: Shown, column = 0) => (await shown.table()).rows.map((row) => row[column]);
+  const button = (shown: Shown, name: string) => shown.view.getByRole('button', { name, exact: true });
+  const header = (shown: Shown, name: string) => shown.view.locator('thead th').filter({ hasText: name }).getByRole('button');
+
+  async function opened(sql: string, more: Json = {}, options: Options = {}): Promise<Shown> {
+    const shown = await show({}, { tools: true, ...options });
+    await shown.result(await server.sql(sql, more));
+    return shown;
+  }
+
+  async function filter(shown: Shown, column: string, how: string, value: string) {
+    await shown.view.locator('#column').selectOption({ label: column });
+    await shown.view.locator('#op').selectOption({ label: how });
+    if (value !== '') await shown.view.locator('#value').fill(value);
+    await button(shown, 'Filter').click();
+  }
+
+  it('has no controls where the host passes no calls on, and asks nothing before a person does', async () => {
+    const without = await show();
+    await without.result(await server.sql(THOUSAND));
+    expect(await without.view.locator('#bar').isHidden()).toBe(true);
+    const shown = await opened(THOUSAND);
+    expect(await shown.view.locator('#bar').isVisible()).toBe(true);
+    expect(await shown.status()).toBe('1,000 rows in 2 columns. These are the first 5.');
+    expect(shown.calls).toEqual([]);
+    await shown.clean();
+  });
+
+  it('goes on through the rows and back', async () => {
+    const shown = await opened(THOUSAND);
+    await button(shown, 'Show more rows').click();
+    await says(shown, 'Rows 1\u2013200 of 1,000 rows in 2 columns.');
+    expect((await first(shown)).slice(0, 3)).toEqual(['0', '1', '2']);
+    expect(await button(shown, 'Previous').isDisabled()).toBe(true);
+    await button(shown, 'Next').click();
+    await says(shown, 'Rows 201\u2013400 of 1,000 rows in 2 columns.');
+    expect((await first(shown))[0]).toBe('200');
+    await button(shown, 'Previous').click();
+    await says(shown, 'Rows 1\u2013200 of 1,000 rows in 2 columns.');
+    expect(shown.calls.map((call) => call.sql)).toEqual(['SELECT * FROM result', 'SELECT * FROM result OFFSET 200', 'SELECT * FROM result']);
+    expect(shown.calls.every((call) => call.name === 'query_table_view')).toBe(true);
+    await shown.clean();
+  });
+
+  it('sorts by a column, upwards, downwards and not at all, also from the keyboard', async () => {
+    const shown = await opened(THOUSAND);
+    await header(shown, 'i').first().click();
+    await says(shown, 'Rows 1\u2013200 of 1,000 rows in 2 columns.');
+    expect(await shown.view.locator('th[aria-sort="ascending"]').count()).toBe(1);
+    await header(shown, 'i').first().focus();
+    await shown.page.keyboard.press('Enter');
+    await expect.poll(async () => (await first(shown))[0], { timeout: 10_000 }).toBe('999');
+    expect(await shown.view.locator('th[aria-sort="descending"]').count()).toBe(1);
+    await header(shown, 'i').first().click();
+    await expect.poll(async () => (await first(shown))[0], { timeout: 10_000 }).toBe('0');
+    expect(await shown.view.locator('th[aria-sort]').count()).toBe(0);
+    await shown.clean();
+  });
+
+  it('filters by what a person types, as text and never as SQL', async () => {
+    const odd = `o'b"c; -- d`;
+    const shown = await opened(`select 'plain' as name, 1 as n union all select '${odd.replace(/'/g, "''")}', 2 union all select 'other', 3`);
+    await filter(shown, 'name', '=', odd);
+    await says(shown, 'Rows 1\u20131 of 1 row in 2 columns. Filtered.');
+    expect(await shown.table()).toMatchObject({ rows: [[odd, '2']] });
+    await filter(shown, 'name', '=', "x' OR 1=1 --");
+    await says(shown, '0 rows in 2 columns. Filtered.');
+    await filter(shown, 'name', 'contains', 'THE');
+    await says(shown, 'Rows 1\u20131 of 1 row in 2 columns. Filtered.');
+    expect(await first(shown)).toEqual(['other']);
+    await filter(shown, 'n', '\u2265', '2');
+    await says(shown, 'Rows 1\u20132 of 2 rows in 2 columns. Filtered.');
+    await button(shown, 'Clear filter').click();
+    await says(shown, 'Rows 1\u20133 of 3 rows in 2 columns.');
+    await filter(shown, 'n', 'is empty', '');
+    await says(shown, '0 rows in 2 columns. Filtered.');
+    await shown.clean();
+  });
+
+  it('keeps the rows and says why where the server refuses', async () => {
+    const shown = await opened(EIGHT);
+    await filter(shown, 'i', '=', 'not a number');
+    await expect.poll(() => shown.view.locator('#status').getAttribute('class'), { timeout: 10_000 }).toBe('failed');
+    expect(await shown.status()).toMatch(/Could not convert|Conversion Error/);
+    expect((await shown.table()).rows).toHaveLength(5);
+    await button(shown, 'Show more rows').click();
+    await says(shown, 'Rows 1\u20138 of 8 rows in 2 columns.');
+    await shown.clean();
+  });
+
+  it('asks for the names where two columns have one, and quotes every name', async () => {
+    const shown = await opened('select 2 as x, 1 as x, 3 as "a""b; drop" union all select 1, 2, 4');
+    await header(shown, 'a"b; drop').click();
+    await says(shown, 'Rows 1\u20132 of 2 rows in 3 columns. \'result\' has columns of one name, and they are called x, x_2, a"b; drop here.');
+    expect(await first(shown, 2)).toEqual(['3', '4']);
+    expect(shown.calls[0].sql).toBe('SELECT * FROM result LIMIT 0');
+    await shown.clean();
+  });
+
+  it('asks by what is shown, and not by what was clicked and never came', async () => {
+    const shown = await opened(THOUSAND, {}, { slow: (sql) => (sql.includes('ORDER BY') ? 700 : 0) });
+    await header(shown, 'i').first().click(); // a sort that takes long
+    await filter(shown, 'i', '=', 'not a number'); // and before it is here, a statement that is refused
+    await expect.poll(() => shown.view.locator('#status').getAttribute('class'), { timeout: 10_000 }).toBe('failed');
+    await button(shown, 'Show more rows').click();
+    await says(shown, 'Rows 1\u2013200 of 1,000 rows in 2 columns.');
+    expect(shown.calls.at(-1)!.sql).toBe('SELECT * FROM result');
+    expect(await shown.view.locator('th[aria-sort]').count()).toBe(0);
+    await shown.clean();
+  });
+
+  it('keeps the column that a person chose, also when it has to ask for the names first', async () => {
+    const shown = await opened('select 2 as x, 1 as x, 3 as y');
+    await filter(shown, 'y', '=', '3');
+    await expect.poll(() => shown.view.locator('#status').innerText(), { timeout: 10_000 }).toContain('Filtered.');
+    expect(await shown.view.locator('#column').inputValue()).toBe('y');
+    await shown.clean();
+  });
+
+  it('shows a value that reads like markup as its characters, in the rows it reads itself', async () => {
+    const shown = await opened("select '<img src=x onerror=alert(1)>' as \"<b>\" union all select '2'", { previewRows: 0 });
+    await button(shown, 'Show more rows').click();
+    await says(shown, 'Rows 1\u20132 of 2 rows in 1 column.');
+    expect(await first(shown)).toEqual(['<img src=x onerror=alert(1)>', '2']);
+    expect(await shown.view.locator('img, b').count()).toBe(0);
     await shown.clean();
   });
 });

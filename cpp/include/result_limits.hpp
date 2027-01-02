@@ -29,6 +29,7 @@ using BatchVector = std::vector<std::shared_ptr<arrow::RecordBatch>>;
 struct Limits {
   int64_t max_rows;
   int64_t max_bytes;
+  bool count_all = false;  // read to the end all the same, and say in Fetched::seen how many rows there were
 };
 
 /// Memory that counts against the limit of the server without having come from its pool: what somebody else allocated, or
@@ -70,6 +71,7 @@ struct Fetched {
   std::string lost = {};       // why the rows of a statement that has changed data are not here
   bool no_memory = false;      // it was cut because there was no memory for more, and not at a limit
   bool changed = false;        // it is of a statement that may have changed data, which is not undone by an error
+  int64_t seen = 0;            // rows of the whole result, where Limits::count_all asked for them
 };
 
 /// `data` with an empty buffer wherever a union has none.
