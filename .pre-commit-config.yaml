@@ -1,0 +1,63 @@
+# What is checked before a push, and again in CI: the job "lint" of .github/workflows/build.yml runs every hook of this
+# file on every file.
+#
+#   uvx pre-commit@4.7.0 run --all-files
+#
+# The first run fetches the tools from GitHub, PyPI and the Go module proxy, and Go itself where there is none; after
+# that no hook needs the network.
+# It is run by hand and not installed with `pre-commit install`: that hook puts changes that are not staged aside
+# while it runs and writes them back, so a source that was only edited has a new modification time and is built again.
+#
+# Every `rev` is the commit that was read, with its tag beside it, as the workflows name their actions. It has to be
+# a commit: zizmor, one of the hooks, reads this file too and fails on a tag.
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c  # frozen: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-merge-conflict
+        # Without this the hook looks only while git is in the middle of a merge, so never in CI.
+        args: [--assume-in-merge]
+      - id: check-added-large-files
+        # Every file and not only new ones, so that CI checks it too. The largest is the server's source, 369 kB.
+        args: [--maxkb=1024, --enforce-all]
+      - id: check-yaml
+
+  # Python: the rules of ruff.toml. Nothing is fixed or formatted here: `ruff check --fix` is for you to run.
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: 580f4ecf88124e8226fb96231fe92f115d14b339  # frozen: v0.17.8
+    hooks:
+      - id: ruff-check
+
+  # C++: .clang-format. Version 18 is also the clang-format of Ubuntu 24.04, and the two format alike.
+  - repo: https://github.com/pre-commit/mirrors-clang-format
+    rev: 7d85583be209cb547946c82fbe51f4bc5dd1d017  # frozen: v18.1.8
+    hooks:
+      - id: clang-format
+        types_or: [c++]  # by default this hook also rewrites JSON files
+
+  # The workflows: their syntax, their expressions and the shell of their `run:` steps. The shell is checked where
+  # shellcheck is installed, as it is on the runners of GitHub.
+  - repo: https://github.com/rhysd/actionlint
+    rev: 914e7df21a07ef503a81201c76d2b11c789d3fca  # frozen: v1.7.12
+    hooks:
+      - id: actionlint
+
+  # The workflows again, for what can be misused: permissions, actions that are not named by a commit, text of a pull
+  # request that reaches a shell. It reads this file and .github/dependabot.yml as well.
+  - repo: https://github.com/zizmorcore/zizmor-pre-commit
+    rev: a8821fe59d8acea05adef9c37bbe982230518200  # frozen: v1.34.0
+    hooks:
+      - id: zizmor
+        args: [--no-progress, --offline]
+
+  - repo: local
+    hooks:
+      # The project's own compiler, at the version of package-lock.json.
+      - id: typecheck
+        name: tsc --noEmit (run "npm ci" first if tsc is not found)
+        language: system
+        entry: node_modules/.bin/tsc --noEmit
+        pass_filenames: false
+        files: \.tsx?$|^tsconfig\.json$|^package(-lock)?\.json$
