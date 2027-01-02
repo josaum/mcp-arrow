@@ -1,0 +1,8 @@
+# What zizmor, one of the hooks of .pre-commit-config.yaml, leaves alone.
+rules:
+  # It asks every entry of .github/dependabot.yml for a `cooldown`: days to wait before a new release is proposed, so
+  # that one that is withdrawn for a fault is not taken up. Whether updates wait, and how long, is for the owner of the
+  # repository to decide. Take this out once the file has its cooldowns, and zizmor holds it to them.
+  dependabot-cooldown:
+    ignore:
+      - dependabot.yml
