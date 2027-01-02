@@ -51,12 +51,11 @@ const codec = await import(tsUrl('src/arrow/codec.ts'));
 const { McpServer, fromJsonSchema } = await import(pkgUrl('@modelcontextprotocol/server'));
 const { serveStdio } = await import(pkgUrl('@modelcontextprotocol/server', './stdio'));
 const { Client } = await import(pkgUrl('@modelcontextprotocol/client'));
-const { StdioClientTransport } = await import(pkgUrl('@modelcontextprotocol/client', './stdio'));
+const { StdioClientTransport, getDefaultEnvironment } = await import(pkgUrl('@modelcontextprotocol/client', './stdio'));
 const arrow = await import(pkgUrl('apache-arrow'));
 const z = await import(pkgUrl('zod'));
 
 const EXT: string = dp.EXT;
-const HANDLE_RE = /^hdl_[0-9A-HJKMNP-TV-Z]{26}$/;
 const LOCAL_MAX_ENTRIES = Number(process.env.ARROW_LOCAL_MAX_ENTRIES ?? 64);
 const LOCAL_MAX_BYTES = Number(process.env.ARROW_LOCAL_MAX_BYTES ?? 1 << 30);
 const INLINE_HANDLE_ROWS = Number(process.env.ARROW_INLINE_HANDLE_ROWS ?? 50);
@@ -107,8 +106,18 @@ const okJson = (value: unknown) => ({
 });
 
 function tableBytes(table: any): number {
+  // Bound memory: a full IPC write of a large inline table doubles resident
+  // memory transiently. Serialize a sample and scale for big tables; the
+  // result feeds eviction caps and the "~MB" summary, so an estimate is fine.
   try {
-    return arrow.RecordBatchFileWriter.writeAll(table).toUint8Array(true).length;
+    const n = table.numRows;
+    if (n <= 2000) return arrow.RecordBatchFileWriter.writeAll(table).toUint8Array(true).length;
+    // Two-sample differential cancels the fixed schema/footer overhead so the
+    // per-row rate is honest (a single sample scaled by n overestimates).
+    const b200 = arrow.RecordBatchFileWriter.writeAll(table.slice(0, 200)).toUint8Array(true).length;
+    const b400 = arrow.RecordBatchFileWriter.writeAll(table.slice(0, 400)).toUint8Array(true).length;
+    const perRow = Math.max(0, (b400 - b200) / 200);
+    return Math.round(b200 + perRow * (n - 200));
   } catch {
     return table.numRows * 64;
   }
@@ -235,7 +244,12 @@ function summarize(entry: LocalEntry, clean: any) {
 
 function bigInline(result: any, table: any): boolean {
   if (table.numRows > INLINE_HANDLE_ROWS) return true;
-  try { return JSON.stringify(result?.structuredContent ?? {}).length > INLINE_HANDLE_BYTES; } catch { return true; }
+  try {
+    if (JSON.stringify(result?.structuredContent ?? {}).length > INLINE_HANDLE_BYTES) return true;
+    // A target may put data in content text rather than structuredContent.
+    const textLen = (result?.content ?? []).reduce((a: number, c: any) => a + (typeof c?.text === 'string' ? c.text.length : 0), 0);
+    return textLen > INLINE_HANDLE_BYTES;
+  } catch { return true; }
 }
 
 async function forward(targetName: string, toolName: string, args: any) {
@@ -245,7 +259,13 @@ async function forward(targetName: string, toolName: string, args: any) {
   const found = await dataClient.callTool(t.client, { name: toolName, arguments: rewriteArgs(args ?? {}) });
   const result = found.result ?? {};
   let table: any = null;
-  try { table = await found.table(); } catch (e) { log(`out-of-band fetch failed for ${toolName}:`, e); }
+  let fetchError: any = null;
+  try { table = await found.table(); } catch (e) { fetchError = e; log(`out-of-band fetch failed for ${toolName}:`, e); }
+  // A server handle the bridge could not fetch must not dangle in the result:
+  // arrow_* tools cannot service a raw hdl_ id, so surface the failure plainly.
+  if (found.handle && !table) {
+    return errResult(`${targetName}__${toolName}: the server returned a handle but the out-of-band fetch failed (${fetchError?.message ?? fetchError}). No rows are available; retry or check the target's transport.`);
+  }
   const clean: any = { ...result };
   if (clean._meta) {
     const m = { ...clean._meta };
@@ -268,7 +288,9 @@ function entryOrError(handle: string): LocalEntry | any {
 async function connectTarget(spec: TargetSpec) {
   const transport = new StdioClientTransport({
     command: spec.command, args: spec.args ?? [], cwd: spec.cwd ?? HOME,
-    ...(spec.env ? { env: { ...process.env, ...spec.env } } : {}),
+    // Least privilege: merge the target's env over the SDK's safe default
+    // environment, not over the bridge's full process.env.
+    ...(spec.env ? { env: { ...getDefaultEnvironment(), ...spec.env } } : {}),
     stderr: 'pipe',
   });
   const client = new Client({ name: 'qwen-arrow-bridge', version: '0.1.0' }, { extensions: [dataClient] });
@@ -394,7 +416,7 @@ server.registerTool('arrow_export', {
       const cell = (v: any) => {
         if (v === null || v === undefined) return '';
         const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
-        return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+        return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
       };
       text = [cols.join(','), ...rows.map((r: any) => cols.map((c: string) => cell(r[c])).join(','))].join('\n') + '\n';
     }
@@ -447,3 +469,18 @@ for (const spec of specs) {
 }
 
 process.on('unhandledRejection', (e) => log('unhandled rejection', e));
+
+let shuttingDown = false;
+async function shutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const ids = [...locals.keys()];
+  log(`${signal}: releasing ${ids.length} held table(s)`);
+  await Promise.race([
+    Promise.allSettled(ids.map(id => releaseLocal(id))),
+    new Promise(r => setTimeout(r, 3000)),
+  ]);
+  process.exit(0);
+}
+process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
+process.on('SIGINT', () => { void shutdown('SIGINT'); });
