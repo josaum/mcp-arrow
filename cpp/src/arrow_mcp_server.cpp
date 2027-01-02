@@ -2615,15 +2615,22 @@ struct OpenArrow {
 
   /// Opens the stream that follows the one that has ended, if one does: a file that streams were added to one after
   /// the other has several, and each has its own end. With the columns of `whole`, which are those of the first one, it
-  /// is more rows of the same table. With other columns it is not read, and `other` says that it is there. Bytes that are
-  /// no stream, as padding is, are left alone.
-  Result<bool> Following(const arrow::Schema& whole, const arrow::ipc::IpcReadOptions& options, bool* other) {
+  /// is more rows of the same table. With other columns it is not read, and `other` says that it is there. One that ends
+  /// in its first message was cut, and `cut` says so: its rows are missing. Bytes that are no stream, as padding is, are
+  /// left alone.
+  Result<bool> Following(const arrow::Schema& whole, const arrow::ipc::IpcReadOptions& options, bool* other, bool* cut) {
     int32_t first[2] = {0, 0};
-    if (input->ran_out() || input->left() < static_cast<int64_t>(sizeof(first))) return false;
+    if (input->ran_out() || input->left() < static_cast<int64_t>(sizeof(int32_t))) return false;
     ARROW_ASSIGN_OR_RAISE(std::string_view next, input->Peek(sizeof(first)));
-    if (next.size() < sizeof(first)) return false;
-    std::memcpy(first, next.data(), sizeof(first));
+    if (next.size() < sizeof(int32_t)) return false;
+    std::memcpy(first, next.data(), std::min(next.size(), sizeof(first)));
     const bool marked = first[0] == -1;
+    // What begins with the marker of a message and ends before the message does: a stream that was being added.
+    if (marked && (next.size() < sizeof(first) || (first[1] > 0 && first[1] <= kMostStreamSchema && first[1] + static_cast<int64_t>(sizeof(first)) > input->left()))) {
+      *cut = true;
+      return false;
+    }
+    if (next.size() < sizeof(first)) return false;
     const int64_t message = (marked ? first[1] : first[0]) + static_cast<int64_t>(marked ? sizeof(first) : sizeof(int32_t));
     if (message <= static_cast<int64_t>(sizeof(first)) || message > std::min<int64_t>(input->left(), kMostStreamSchema)) return false;
     // Its columns are looked at before it is read: a reader cannot be asked for the third column of a stream that has two.
@@ -2847,12 +2854,12 @@ class ArrowRows {
           return read.WithMessage("The Arrow stream '", path, "' could not be read to its end (", read.message(), "). It may have been cut short, or is still being written");
         }
         if (batch != nullptr) break;
-        bool other = false;
-        ARROW_ASSIGN_OR_RAISE(const bool more, open_.Following(*whole_, options_, &other));
+        bool other = false, cut = false;
+        ARROW_ASSIGN_OR_RAISE(const bool more, open_.Following(*whole_, options_, &other, &cut));
         if (more) continue;
         ended_ = true;
         const std::lock_guard lock(reading_.notes->mutex);
-        if (!open_.HasEnd()) reading_.notes->cut.insert(path);
+        if (cut || !open_.HasEnd()) reading_.notes->cut.insert(path);
         if (other) reading_.notes->other.insert(path);
         return nullptr;
       }
@@ -4666,22 +4673,36 @@ class Server {
   }
 
   /// Two decimals that meet in a UNION, an IN or a COALESCE get one type that holds both. Where that takes more digits
-  /// than a decimal has, DuckDB drops digits after the point and says nothing. So the decimals that are made here from
-  /// values fit one decimal together, in all tables of a call: the widest of them stays text until they do.
+  /// than a decimal has, DuckDB drops digits after the point and says nothing. So the decimals of all tables of a call
+  /// fit one decimal together, those that were declared among them. Only one that is made from its values gives way,
+  /// and stays text: the one without which the others come closest to fitting, as long as one of them is in the way.
   static void KeepApart(std::vector<std::vector<Numeric>>* tables) {
-    for (;;) {
+    // The digits that the decimals need together, before and after the point, without `apart`.
+    const auto together = [tables](const Numeric* apart) {
       int32_t whole = 0, scale = 0;
-      Numeric* widest = nullptr;
+      for (const auto& table : *tables) {
+        for (const auto& numeric : table) {
+          if (&numeric == apart || !numeric.text.empty()) continue;
+          whole = std::max(whole, numeric.whole);
+          scale = std::max(scale, numeric.scale);
+        }
+      }
+      return whole + scale;
+    };
+    for (int32_t digits = together(nullptr); digits > arrow::Decimal128Type::kMaxPrecision; digits = together(nullptr)) {
+      Numeric* given_up = nullptr;
+      int32_t least = digits;
       for (auto& table : *tables) {
         for (auto& numeric : table) {
           if (numeric.declared || !numeric.text.empty()) continue;
-          whole = std::max(whole, numeric.whole);
-          scale = std::max(scale, numeric.scale);
-          if (widest == nullptr || numeric.precision() > widest->precision()) widest = &numeric;
+          if (const int32_t without = together(&numeric); without < least) {
+            least = without;
+            given_up = &numeric;
+          }
         }
       }
-      if (widest == nullptr || whole + scale <= arrow::Decimal128Type::kMaxPrecision) return;
-      widest->text = "with the other numerics here it has more digits than a decimal holds";
+      if (given_up == nullptr) return;  // what is left was declared so, or two of them have the most digits: no single one is in the way
+      given_up->text = "with the other numerics here it has more digits than a decimal holds";
     }
   }
 
@@ -4721,6 +4742,24 @@ class Server {
     std::shared_ptr<arrow::Schema> schema_;
     size_t next_ = 0;
     arrow::compute::ExecContext context_{BudgetPool::Instance()};
+  };
+
+  /// The batches of a reader under other names for their columns, each when it is asked for.
+  class Renamed final : public arrow::RecordBatchReader {
+   public:
+    Renamed(std::shared_ptr<arrow::RecordBatchReader> from, std::shared_ptr<arrow::Schema> schema) : from_(std::move(from)), schema_(std::move(schema)) {}
+
+    std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
+
+    Status ReadNext(std::shared_ptr<arrow::RecordBatch>* out) override {
+      ARROW_RETURN_NOT_OK(from_->ReadNext(out));
+      if (*out != nullptr) *out = arrow::RecordBatch::Make(schema_, (*out)->num_rows(), (*out)->columns());
+      return Status::OK();
+    }
+
+   private:
+    const std::shared_ptr<arrow::RecordBatchReader> from_;
+    const std::shared_ptr<arrow::Schema> schema_;
   };
 
   /// The numerics that are inside another column, as "order.total": a field of a struct, or an item of a list in one.
@@ -4843,10 +4882,7 @@ class Server {
         if (const auto distinct = WithDistinctNames(*source.reader->schema())) {
           // The names of a stream cannot be changed, and those of a table can.
           if (source.local == nullptr) return Status::Invalid("Table '", name, "' has two columns of one name. Give them different names where it is made");
-          BatchVector batches;
-          ARROW_ASSIGN_OR_RAISE(batches, source.reader->ToRecordBatches());
-          for (auto& batch : batches) batch = arrow::RecordBatch::Make(distinct, batch->num_rows(), batch->columns());
-          ARROW_ASSIGN_OR_RAISE(source.reader, arrow::RecordBatchReader::Make(std::move(batches), distinct));
+          source.reader = std::make_shared<Renamed>(std::move(source.reader), distinct);  // batch by batch: decimals may be made of each
           std::string now;
           for (const auto& column : distinct->fields()) now += (now.empty() ? "" : ", ") + column->name();
           remark += std::format(" '{}' has columns of one name, and they are called {} here.", name, now);

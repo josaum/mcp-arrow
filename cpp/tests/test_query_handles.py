@@ -309,6 +309,16 @@ def test_decimals_that_are_made_fit_one_decimal_together(server, tmp_path):
     # Alone, each of them is a decimal.
     for held, kind in ((wide, "DECIMAL(30,0)"), (fine, "DECIMAL(11,10)")):
         assert rows_of(server.ok("query_handles", {"tables": {"t": held}, "sql": "select distinct typeof(n) as kind from t"})) == [{"kind": kind}]
+    # One that was declared counts among them and does not give way: the one that is made beside it does, and only that
+    # one, whose digits are in the way. A whole number fits beside the declared one.
+    numerics(tmp_path / "declared.arrow", ((38 << 16) | 0) + 4, id=["12345678901234567890123456789012345678", "5"])
+    numerics(tmp_path / "whole.arrow", n=["5", "7", "12345678901234567890"])
+    declared, whole = (keep(server, "scan_object_storage", {"uri": str(tmp_path / f"{name}.arrow")}) for name in ("declared", "whole"))
+    found = server.ok("query_handles", {"tables": {"d": declared, "f": fine, "w": whole}, "previewRows": 10,
+                                        "sql": "select v::varchar as v from (select id as v from d union all select n from f union all select n from w) order by 1"})
+    assert [row["v"] for row in rows_of(found)] == ["12345678901234567890", "12345678901234567890123456789012345678", "5", "5", "5.0000000001", "6.9999999999", "7", "7.0000000000"], text_of(found)
+    assert "In 'd', what PostgreSQL has as numeric is a decimal here: id (DECIMAL(38,0))." in text_of(found) and "In 'w', what PostgreSQL has as numeric is a decimal here: n (DECIMAL(20,0))." in text_of(found)
+    assert "In 'f', n is a numeric of PostgreSQL and text here: with the other numerics here it has more digits than a decimal holds." in text_of(found)
 
 
 def test_decimals_are_made_as_the_table_is_read(start, tmp_path):
@@ -318,6 +328,15 @@ def test_decimals_are_made_as_the_table_is_read(start, tmp_path):
     held = keep(server, "scan_object_storage", {"uri": str(tmp_path / "many.arrow"), "previewRows": 0})
     found = server.ok("query_handles", {"tables": {"t": held}, "sql": "select count(*) as rows, sum(n)::bigint as total, any_value(typeof(n)) as kind from t"})
     assert rows_of(found) == [{"rows": 2_500_000, "total": 11_250_000, "kind": "DECIMAL(1,0)"}], text_of(found)
+    # Also where two columns have one name and get others: that is said of each batch as it is read, too.
+    says = {"ADBC:postgresql:typname": "numeric"}
+    twice = pa.schema([pa.field("n", pa.string(), metadata=says), pa.field("N", pa.string(), metadata=says)])
+    with pa.ipc.new_file(tmp_path / "twice.arrow", twice) as writer:
+        digits = pa.array([str(n % 10) for n in range(1_200_000)])
+        writer.write_table(pa.Table.from_arrays([digits, digits], schema=twice), max_chunksize=100_000)
+    held = keep(server, "scan_object_storage", {"uri": str(tmp_path / "twice.arrow"), "previewRows": 0})
+    found = server.ok("query_handles", {"tables": {"t": held}, "sql": "select count(*) as rows, (sum(n) + sum(N_2))::bigint as total from t"})
+    assert rows_of(found) == [{"rows": 1_200_000, "total": 10_800_000}] and "has columns of one name, and they are called n, N_2 here" in text_of(found), text_of(found)
 
 
 def rows_of(result) -> list:
