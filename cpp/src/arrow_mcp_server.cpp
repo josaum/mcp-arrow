@@ -4731,13 +4731,22 @@ class Server {
     return said;
   }
 
+  /// Keeps the SQL of a DuckDB from everything outside its database. DuckDB (2.0.1) still lets a database write its own
+  /// log beside itself. Of one in memory, which is named ":memory:", that is ":memory:.wal", with ".checkpoint" and
+  /// ".recovery", in the directory that this process was started in: files that a statement could write with COPY and
+  /// that a later call could read. Such a database needs no file at all, so it gets no file system.
+  static void KeepInside(mcp::adbc::Target& target) {
+    target.options.emplace_back("enable_external_access", "false");
+    target.no_files = target.in_memory;
+  }
+
   /// The database that `uri` names, as this server may open it.
   Result<mcp::adbc::Target> TargetFor(std::string_view uri) {
     ARROW_RETURN_NOT_OK(CheckSource(uri));
     ARROW_ASSIGN_OR_RAISE(auto target, mcp::adbc::ResolveTarget(uri));
     // SQL in DuckDB reads and writes other files, and loads extensions from the network. Unless every source is
     // open, what is not on the list is not for a statement to open.
-    if (!config_.everything && SchemeOf(uri) == "duckdb") target.options.emplace_back("enable_external_access", "false");
+    if (!config_.everything && SchemeOf(uri) == "duckdb") KeepInside(target);
     // SQLite and DuckDB run in this process. DuckDB would take four fifths of the memory of this machine, and then write
     // what does not fit to a directory .tmp where this process was started. Neither is for it to decide: it has its share,
     // and no directory. What does not fit then fails, and DuckDB says so. SQLite has one limit for all its connections,
@@ -5208,7 +5217,7 @@ class Server {
 
     auto target = mcp::adbc::ResolveTarget("duckdb://");
     if (!target.ok()) return ToolError(call, target.status().message());
-    target->options.emplace_back("enable_external_access", "false");
+    KeepInside(*target);
     target->options.emplace_back("temp_directory", "");
     // The tables are in there beside the handles, and a join makes tables of its own of them. Engines says how much of that it gets.
     if (const Status room = SetAside("duckdb://", *target, std::max(config_.max_result_bytes, 4 * bytes)); !room.ok()) return ToolError(call, room.message());

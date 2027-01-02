@@ -94,7 +94,7 @@ def free_port() -> int:
 class Raw:
     """The server as a process, spoken to one JSON line at a time."""
 
-    def __init__(self, *args, env=None, descriptors=None, stdout=subprocess.PIPE, everything=True):
+    def __init__(self, *args, env=None, descriptors=None, stdout=subprocess.PIPE, everything=True, cwd=None):
         self.errors = tempfile.TemporaryFile()
         limit = None if descriptors is None else lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (descriptors, descriptors))
         # A server opens only what it is told to. The tests are about everything else, so theirs opens all, unless a test says what.
@@ -102,7 +102,7 @@ class Raw:
         if everything and "--allow" not in args:
             args = ["--allow", "*", *args]
         self.process = subprocess.Popen(
-            [str(BINARY), *args], stdin=subprocess.PIPE, stdout=stdout, stderr=self.errors, env={**os.environ, **(env or {})}, preexec_fn=limit
+            [str(BINARY), *args], stdin=subprocess.PIPE, stdout=stdout, stderr=self.errors, env={**os.environ, **(env or {})}, preexec_fn=limit, cwd=cwd
         )
         self.lines: queue.Queue = queue.Queue()
         self.ids = 0
