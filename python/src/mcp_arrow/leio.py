@@ -41,7 +41,9 @@ Env:
   LEIO_ANSWER_MAX_BYTES  the rows of one answer to a client without the data
                          plane                     (default: 65536)
   LEIO_SQL_SECONDS       how long one `sql` may take  (default: 30)
-  LEANBC_ARROW           leanbc-arrow, for lean_proofs (default: the one on PATH)
+  LEANBC_ARROW           leanbc-arrow, for lean_proofs (default: the one on PATH.
+                         Where there is none, it is downloaded as leio-code is,
+                         at the first module that is to be checked)
   LEANBC_SECONDS         how long it may take for one module  (default: 300)
   LEAN_SYSROOT           the Lean that the project is built with  (default:
                          what `lean --print-prefix` says in the repository)
@@ -67,12 +69,12 @@ from mcp_types import CallToolResult, TextContent
 from mcp_arrow import DataPlane
 from mcp_arrow.envelope import EXT
 from mcp_arrow import leio_lean
-from mcp_arrow.leio_fetch import VERSION as LEIO_VERSION
-from mcp_arrow.leio_fetch import NotFetched, cache, fetch
+from mcp_arrow.leio_fetch import LEANBC_ARROW, LEIO_CODE, NotFetched, Program, cache, fetch
 
 REPO = Path(os.environ.get("LEIO_REPO", os.getcwd())).resolve()
 LEIO = os.environ.get("LEIO_BIN") or shutil.which("leio-code") or next(
     (str(there) for there in (Path.home() / ".cargo/bin/leio-code", Path.home() / ".local/bin/leio-code") if there.exists()), None)
+LEANBC = os.environ.get("LEANBC_ARROW") or shutil.which("leanbc-arrow")
 KNOWLEDGE = REPO / ".leio-code/exports/knowledge-v1"
 ANSWER_MAX_BYTES = int(os.environ.get("LEIO_ANSWER_MAX_BYTES") or 65536)
 SQL_SECONDS = float(os.environ.get("LEIO_SQL_SECONDS") or 30)
@@ -92,18 +94,18 @@ def _refusal(why: object) -> CallToolResult:
 
 
 _fetching = anyio.Lock()
+_commands = {LEIO_CODE.name: LEIO, LEANBC_ARROW.name: LEANBC}
 
 
-async def _command() -> str:
-    """The leio-code to run. One that nobody installed is downloaded, once, when it is first needed."""
-    global LEIO
+async def _command(program: Program) -> str:
+    """The command to run. One that nobody installed is downloaded, once, when it is first needed."""
     async with _fetching:
-        if LEIO is None:
+        if _commands[program.name] is None:
             try:
-                LEIO = str(await anyio.to_thread.run_sync(fetch, cache()))
+                _commands[program.name] = str(await anyio.to_thread.run_sync(fetch, cache(), program))
             except NotFetched as why:
-                raise Refused(f"There is no leio-code here. {why}. LEIO_BIN names one that is installed") from None
-    return LEIO
+                raise Refused(f"There is no {program.name} here. {why}. {program.variable} names one that is installed") from None
+        return _commands[program.name]
 
 
 async def _cli(args: list[str], timeout: int = 180) -> dict:
@@ -117,7 +119,7 @@ async def _cli(args: list[str], timeout: int = 180) -> dict:
     for word in args:
         if word.startswith("-"):
             raise Refused(f"leio-code {asked}: {word[:40]!r} begins with a dash, which the command would read as one of its options")
-    command = await _command()
+    command = await _command(LEIO_CODE)
     try:
         with anyio.fail_after(timeout):
             proc = await anyio.run_process([command, *args, "--repo", str(REPO), "--json"], check=False, cwd=str(REPO),
@@ -418,13 +420,11 @@ async def lean_proofs(ctx: Context, module: str) -> CallToolResult:
 
     It takes from seconds to minutes. What was checked is then the table lean_proofs of `sql`. The modules are in `select distinct module from lean where built`.
     """
-    command = os.environ.get("LEANBC_ARROW") or shutil.which("leanbc-arrow")
     try:
         now, _ = await _lean()
         if module not in now.modules:
             raise Refused(f"{module or 'No module'} is not among the {len(now.modules)} modules with a build as new as their source: {', '.join(sorted(now.modules)[:40]) or 'none. Run `lake build`'}")
-        if command is None:
-            raise Refused("There is no leanbc-arrow here. Build tools/leanbc-arrow of https://github.com/josaum/leanbc, and name it with LEANBC_ARROW")
+        command = await _command(LEANBC_ARROW)
         build = _build(now)
         async with _checking:
             if module not in _checked or _checked[module][0] != build:
@@ -697,9 +697,10 @@ async def triples(ctx: Context, subject: str = "", predicate: str = "", limit: i
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="leio-sql", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--where", action="store_true", help="say which repository and which leio-code this would use, and end")
+    parser.add_argument("--where", action="store_true", help="say which repository and which commands this would use, and end")
     if parser.parse_args().where:
-        print(f"repository  {REPO}\nleio-code   {LEIO or f'{LEIO_VERSION}, kept in {cache()} from the first question on'}")
+        print(f"repository    {REPO}\nleio-code     {LEIO or f'{LEIO_CODE.version}, kept in {cache()} from the first question on'}\n"
+              f"leanbc-arrow  {LEANBC or f'{LEANBC_ARROW.version}, kept in {cache()} from the first use of lean_proofs on'}")
         return
     server.run()
 

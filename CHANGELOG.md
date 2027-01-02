@@ -12,6 +12,7 @@ The envelope of the data plane has a version of its own, 1.0.0 ([docs/data-plane
 
 ### Added
 
+- integrations: where no `leanbc-arrow` is installed, `leio-sql` downloads 0.2.0 of it at the first use of `lean_proofs`, and keeps it if its checksum is right. Before, it had to be built with Rust. One from before 0.2.0 has to be replaced: it accepts proofs of `False` ([#50])
 - site: update the landing page with the MCP Apps table view, process-wide `--memory-limit`, and the `integrations/leio-code` (`leio-sql`) and `integrations/qwen-code` integrations
 
 ## [2.4.0] - 2027-01-02
@@ -77,3 +78,4 @@ The envelope of the data plane has a version of its own, 1.0.0 ([docs/data-plane
 [#41]: https://github.com/josaum/mcp-arrow/pull/41
 [#44]: https://github.com/josaum/mcp-arrow/pull/44
 [#45]: https://github.com/josaum/mcp-arrow/pull/45
+[#50]: https://github.com/josaum/mcp-arrow/pull/50

@@ -186,11 +186,16 @@ async def test_sql_reasons_about_it(server, project):
 
 
 @pytest.mark.anyio
-async def test_what_is_missing_is_said(server, project):
+async def test_what_is_missing_is_said(server, project, tmp_path):
     parameters, _ = server
-    async with Client(StdioServerParameters(command=parameters.command, args=parameters.args, env={**parameters.env, "LEANBC_ARROW": "", "PATH": os.defpath})) as client:
+    # No leanbc-arrow, and a network that lets nothing through.
+    nowhere = {**{name: "http://127.0.0.1:9" for name in ("https_proxy", "HTTPS_PROXY")}, "no_proxy": "", "NO_PROXY": "", "XDG_CACHE_HOME": str(tmp_path / "cache"), "HOME": str(tmp_path)}
+    async with Client(StdioServerParameters(command=parameters.command, args=parameters.args, env={**parameters.env, **nowhere, "LEANBC_ARROW": "", "PATH": os.defpath})) as client:
+        unknown = await client.call_tool("lean_proofs", {"module": "Nope"})
+        assert unknown.is_error and "is not among the 2 modules" in unknown.content[0].text  # nothing is downloaded for that
         none = await client.call_tool("lean_proofs", {"module": "Orders.Refund"})
-        assert none.is_error and "github.com/josaum/leanbc" in none.content[0].text
+        assert none.is_error and "There is no leanbc-arrow here" in none.content[0].text and "could not be downloaded from https://github.com/josaum/leanbc" in none.content[0].text
+        assert "LEANBC_ARROW names one" in none.content[0].text and not (tmp_path / "cache").exists()
         shutil.rmtree(project / "Orders")
         empty = await client.call_tool("sql", {"query": "select * from lean"})
         assert empty.structured_content["rows"] == [] and "no .lean file" in empty.content[0].text
