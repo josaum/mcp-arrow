@@ -75,7 +75,7 @@ Almost everything is in one translation unit, `src/arrow_mcp_server.cpp`, divide
 2. **Dispatch.** The call goes to a worker with a stop token. A later `notifications/cancelled` with its id requests the stop.
 3. **Allow.** `CheckSource` compares the URI with the operator's `--allow` list. SQL for an in-process engine is also checked, because SQL can open files.
 4. **Run.** The statement runs through ADBC. Batches arrive as an Arrow C stream and are collected until `maxRows` or `--max-result-bytes`. A question that is cut is stopped in the database. A statement that changes data has already run when its rows arrive, so cutting what is shown of them neither stops nor undoes it.
-5. **Check.** Driver-specific faults are looked for (see "Decisions" below). A result that cannot be trusted is refused.
+5. **Check.** Driver-specific faults are looked for (see [Decisions and their costs](#decisions-and-their-costs)). A result that cannot be trusted is refused.
 6. **Hold.** The table becomes a handle, and a transport is chosen from what the client accepts and how large the result is. If that is shared memory, the table is copied into a sealed memfd first and the handle points into it. A result small enough to travel in the message names Flight instead, because a memfd costs a file descriptor per handle.
 7. **Answer.** The model gets the summary text; `structuredContent` carries the same as JSON-LD; the extension's envelope in `_meta` tells the client how to fetch.
 8. **Fetch.** The client claims the memfd or calls Flight `DoGet` with the handle id. Neither path goes through the stdio loop.
@@ -100,7 +100,7 @@ Almost everything is in one translation unit, `src/arrow_mcp_server.cpp`, divide
 
 **No encoder from JSON-LD, no shape validation.** The server describes tables and refuses contexts that would make readers drop data. It does not parse JSON-LD into Arrow or check SHACL ([#1]).
 
-The README's "Notes on the design" lists further points, including the Arrow 27 workarounds.
+The README's [Notes on the design](README.md#notes-on-the-design) lists further points, including the Arrow 27 workarounds.
 
 ## Memory: one budget
 
@@ -140,7 +140,7 @@ Not in the budget: one batch for each call before the server has it, the memory 
 
 ## Cancellation and shutdown
 
-- **A cancelled call** has its statement cancelled in the database, and keeps no handle, whenever the cancellation arrives. A `query_database` statement that changes data is not undone by stopping the reading of its rows. A load on one connection, the default, is one transaction and is rolled back; what was already committed by then stays. A load over `parallelConnections` is not one transaction, and the rows it has written stay. So a cancelled load is not proof that nothing was written: stderr says what became of it, and the README's "Stopping a call" has the details.
+- **A cancelled call** has its statement cancelled in the database, and keeps no handle, whenever the cancellation arrives. A `query_database` statement that changes data is not undone by stopping the reading of its rows. A load on one connection, the default, is one transaction and is rolled back; what was already committed by then stays. A load over `parallelConnections` is not one transaction, and the rows it has written stay. So a cancelled load is not proof that nothing was written: stderr says what became of it, and the README's [Stopping a call](README.md#stopping-a-call) has the details.
 - **End of input:** running calls are answered and clients may go on fetching until `--drain-seconds` is over; a fetch still in progress then is cut off. If nothing had to be stopped, the exit code is 0. Calls still running after `--drain-seconds` are stopped and the exit code is 1. Calls the client had already cancelled are not waited for.
 - **SIGTERM or SIGINT:** calls are stopped at once; sockets are removed in every case.
 
