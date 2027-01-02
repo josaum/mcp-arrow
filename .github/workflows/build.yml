@@ -23,6 +23,30 @@ concurrency:
 
 # Actions are named by the commit that was run and read, with its tag beside it: a tag can be moved to other code.
 jobs:
+  # The hooks of .pre-commit-config.yaml, every one on every file: the same hooks as locally, at the versions that the
+  # file names. A new check goes into that file, and not into a step here.
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: { node-version: 22 }
+      # The hook that checks the types runs the TypeScript that package-lock.json names.
+      - run: npm ci
+      - run: pipx run pre-commit==4.7.0 run --all-files --show-diff-on-failure
+
+  # What the documents say is compared with the repository. The script needs Python and nothing else; what needs the
+  # built server is among the server's tests.
+  docs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false }
+      - run: python3 scripts/check_docs.py
+
   typescript:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -116,7 +140,7 @@ jobs:
           ADBC_DRIVER_PATH="$RUNNER_TEMP/older" "$RUNNER_TEMP/dbc/dbc" install postgresql=1.12.0
       - run: pip install "./python[dev]" -r cpp/tests/requirements.txt
         if: ${{ !matrix.build_only }}
-      - run: npm install --global azurite@3.38.0
+      - run: npm install --global azurite@3.38.0  # zizmor: ignore[adhoc-packages] an emulator for the tests, in a job that can only read
         if: ${{ !matrix.build_only }}
       - run: sudo systemctl start mysql  # it comes with the runner, with this user and password
         if: ${{ !matrix.build_only }}
@@ -201,7 +225,7 @@ jobs:
   ci:
     name: ci
     if: ${{ always() }}
-    needs: [typescript, cpp-server, wheels]
+    needs: [lint, docs, typescript, cpp-server, wheels]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
