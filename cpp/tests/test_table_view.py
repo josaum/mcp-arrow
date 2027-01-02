@@ -331,6 +331,23 @@ def test_the_rows_for_the_page_are_the_rows_of_the_text(server):
     assert 56 * 1024 < len(json.dumps([row], separators=(",", ":"))) <= 64 * 1024
 
 
+def test_a_number_that_is_not_finite_has_its_name_for_the_page(server):
+    """JSON has no NaN and no infinity, and the text has null for each, as it always had. A person would take that for a value that is missing."""
+    sql = "select 'nan'::double as n, 'inf'::float as up, -'inf'::double as down, null::double as missing, ['nan'::double, 1.5] as parts"
+    called = server.ok("query_database", {"uri": "duckdb://", "sql": sql}, meta=SHOWS)
+    assert called["_meta"][PREVIEW]["rows"] == [["NaN", "Infinity", "-Infinity", None, ["NaN", 1.5]]]
+    assert rows_of(text_of(called)) == [[None, None, None, None, [None, 1.5]]]
+
+    # The words are longer than null. Where they make the rows longer than the limit, the page gets fewer rows: the call is
+    # still answered, as it is to a client that shows no pages.
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    names = [a + b + c for a in letters for b in letters for c in letters][:5700]  # a row of the text has 63 kB, and the same for the page would have 68
+    sql = "select " + ", ".join(f"-'inf'::double as {name}" for name in names)
+    wide = server.ok("query_database", {"uri": "duckdb://", "sql": sql}, meta=SHOWS)
+    assert len(wide["structuredContent"]["columns"]) == len(names) and "The row:" in text_of(wide)
+    assert wide["_meta"][PREVIEW]["rows"] == []
+
+
 def test_the_rows_for_the_page_beside_the_data_plane(server):
     """A client that shows pages and also takes rows as Arrow gets both in `_meta`, each under its own key."""
     both = {CAPABILITIES: capable(**{EXT: {"version": "1.0.0", "transports": ["flight-grpc"]}})}

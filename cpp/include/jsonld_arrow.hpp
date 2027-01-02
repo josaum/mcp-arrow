@@ -227,6 +227,9 @@ struct JsonValueOptions {
   size_t max_bytes = std::numeric_limits<size_t>::max();
   /// Where to count the NaNs and infinities that were written as null, for whoever has to say so.
   int64_t* not_finite = nullptr;
+  /// Write them as the strings "NaN", "Infinity" and "-Infinity" and not as null: for a person, to whom null says
+  /// that there is no value.
+  bool name_not_finite = false;
 };
 
 /// True for a name that a JSON-LD document must not use for data: "@" and what follows, after any number
@@ -550,7 +553,12 @@ inline arrow::Status WriteJsonValue(const arrow::Array& array, int64_t i, FastJs
     case Type::DOUBLE: {
       const double number = detail::DoubleOf(value, at);
       if (options.not_finite != nullptr && !std::isfinite(number)) ++*options.not_finite;
-      w.WriteDouble(number);
+      if (options.name_not_finite && !std::isfinite(number)) {
+        w.WriteJsonString(std::isnan(number) ? "NaN" : number > 0 ? "Infinity"
+                                                                  : "-Infinity");
+      } else {
+        w.WriteDouble(number);
+      }
       break;
     }
     case Type::DECIMAL32: w.WriteJsonString(detail::DecimalText<arrow::Decimal32>(value, at)); break;

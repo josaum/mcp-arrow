@@ -5842,7 +5842,14 @@ class Server {
       int64_t shown = 0;
       JsonValueOptions brief{200, 16, 4};
       brief.max_bytes = 64 * 1024;
-      bool full = false;
+      // The cells for the page: as the text has them, but with NaN and infinity by name, since a person takes null for a
+      // value that is missing. The names are longer than null, so these rows can be longer than those of the text. Then
+      // the page gets fewer of them. Two bytes are for the brackets that close them.
+      JsonValueOptions named = brief;
+      named.name_not_finite = true;
+      named.max_bytes -= 2;
+      int64_t paged = 0;  // rows that the page gets
+      bool full = false, page_full = false;
       for (const auto& batch : held->batches) {
         for (int64_t row = 0; row < batch->num_rows() && shown < preview_rows && !full; ++row) {
           const size_t before = preview.size();
@@ -5850,14 +5857,24 @@ class Server {
           const Status written = WriteJsonRow(*batch, row, names, preview, brief);
           if (!written.ok() && !written.IsCapacityError()) return ToolError(call, written.message());
           if (written.ok()) {
-            if (call.pages) {
-              cells.WriteByte(shown == 0 ? '[' : ',');
-              for (int column = 0; column < batch->num_columns(); ++column) {
+            if (call.pages && !page_full) {
+              const size_t rows_before = cells.size();
+              cells.WriteByte(paged == 0 ? '[' : ',');
+              for (int column = 0; column < batch->num_columns() && !page_full; ++column) {
                 cells.WriteByte(column == 0 ? '[' : ',');
-                const Status cell = WriteJsonValue(*batch->column(column), row, cells, brief);  // shorter than the row of the text, which had room
-                if (!cell.ok()) return ToolError(call, cell.message());
+                const Status cell = WriteJsonValue(*batch->column(column), row, cells, named);
+                if (cell.IsCapacityError()) {
+                  page_full = true;
+                } else if (!cell.ok()) {
+                  return ToolError(call, cell.message());
+                }
               }
-              cells.WriteByte(']');
+              if (page_full) {
+                cells.Truncate(rows_before);
+              } else {
+                cells.WriteByte(']');
+                ++paged;
+              }
             }
             ++shown;
           } else {
@@ -5866,7 +5883,7 @@ class Server {
           full = !written.ok() || preview.size() >= 16 * 1024;
         }
       }
-      if (call.pages) page_rows = shown == 0 ? std::string("[]") : cells.Finish() + "]";
+      if (call.pages) page_rows = paged == 0 ? std::string("[]") : cells.Finish() + "]";
       if (shown > 0) {
         text += shown == held->rows ? (shown == 1 ? std::string("\nThe row:") : std::format("\nAll {} rows:", shown)) : std::format("\nFirst {} rows:", shown);
         text += preview.Finish();

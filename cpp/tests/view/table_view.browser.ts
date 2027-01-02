@@ -1,9 +1,10 @@
 /**
  * The page that shows a result as a table (cpp/ui/table.html), in a browser.
  *
- * The page is the one that the server serves, and the results are those of the server's tools. The host is host.ts: a
- * sandboxed frame, and the host's end of MCP Apps as the official SDK implements it. cpp/tests/test_table_view.py has
- * what the server does; docs/specs/live-table.md has the requirements that the tests name.
+ * The page is the one that the server serves, and the results are those of the server's tools, but for a few of shapes
+ * that the server does not send. The host is host.ts: a sandboxed frame, and the host's end of MCP Apps as the official
+ * SDK implements it. cpp/tests/test_table_view.py has what the server does; docs/specs/live-table.md has the
+ * requirements that the tests name.
  *
  *   npx vitest run --config cpp/tests/view/vitest.config.ts      ARROW_MCP_SERVER=<binary> tries another build
  */
@@ -232,7 +233,7 @@ describe('the page and its host', () => {
     const seen = await shown.state();
     expect(seen.initialized).toBe(true);
     expect(seen.app).toEqual({ name: 'arrow-mcp-table', version: '1' });
-    expect(seen.capabilities).toEqual({});
+    expect(seen.capabilities).toEqual({ availableDisplayModes: ['inline'] }); // a view has to say which it can be shown in
     expect(await shown.status()).toBe('Waiting for the result.');
     expect(await shown.view.locator('#frame').isVisible()).toBe(false);
     await shown.settled();
@@ -392,6 +393,12 @@ describe('R3: the page shows the result that it was opened for', () => {
     await shown.clean();
   });
 
+  it('says which numbers are not finite, and does not show them as missing', async () => {
+    const shown = await show();
+    await shown.result(await server.call('query_database', { uri: 'duckdb://', sql: "select 'nan'::double as n, 'inf'::double as up, -'inf'::double as down, null::double as missing" }));
+    expect((await shown.table()).rows).toEqual([['NaN', 'Infinity', '-Infinity', 'null']]);
+  });
+
   it('shows HTML and script in a value or a name as those characters, and runs nothing', async () => {
     const shown = await show();
     const texts = ['<img src=x onerror="parent.postMessage(\'reached the host\', \'*\')">', "<script>parent.postMessage('reached the host', '*')</script>", '<svg onload=alert(1)><a href="javascript:alert(2)">x</a>', '</td></tr></table><h1>out</h1>', '&lt;b&gt; &amp; \u202e'];
@@ -528,7 +535,7 @@ describe('R1: the page asks no other site for anything', () => {
     expect(shown.requests).toEqual([HOST]);
   });
 
-  it('could not if it tried, whatever its host allows', async () => {
+  it('could not load or send a request if it tried, whatever its host allows', async () => {
     // A host that gives the page its own origin, which no host should. The page's own policy still holds.
     const shown = await show({}, { sandbox: 'allow-scripts allow-same-origin allow-forms allow-popups' });
     // First, that this test would see a request: a frame beside the page, which has no policy, asks for something.

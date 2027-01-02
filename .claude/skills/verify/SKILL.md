@@ -47,8 +47,9 @@ Flows worth driving:
   `{"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}}` in place of the `{}`
   of `clientCapabilities` in `META`. `tools/list` then names the page in the `_meta` of the three tools that answer
   with a table, `resources/read` with that `uri` returns it, and an answer with a table has its rows under
-  `io.github.josaum/arrow-preview` in `_meta`. With `{}` none of that is there, unless the server was started with
-  `--table-view all`. What the page does with an answer is seen in a browser: `cpp/README.md`, "Tested".
+  `io.github.josaum/arrow-preview` in `_meta`. With `{}` the tools name no page and an answer has no such rows, unless
+  the server was started with `--table-view all`; `resources/list` and `resources/read` give the page to any client
+  unless it was started with `none`. What the page does with an answer is seen in a browser: `cpp/README.md`, "Tested".
 - Ways out: end of input and SIGTERM (normally `exit 0`), and a call that is still running when the input ends.
   SIGTERM exits with 1 if a running call does not stop within three seconds; input ending also exits with 1
   if a call exceeds `--drain-seconds`.

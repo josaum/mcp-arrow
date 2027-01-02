@@ -17,9 +17,7 @@ To see whether a fault is still there: CI runs the test of its row for every pul
 
 The tests of rows 1, 2 and 6 are in `cpp/tests/test_upstream_faults.py`, which runs the scripts with the Arrow that PyArrow brings. Those of rows 3 and 4 are in `cpp/tests/test_databases.py`: they ask for a remark that the server only makes while the driver has the fault.
 
-Row 8 has one too, `test_the_page_for_every_client` in `cpp/tests/test_table_view.py`. Nothing in this repository runs that host, so nothing here fails when it begins to say what it shows.
-
-Rows 5 and 7 have a test that holds the workaround and not the fault: `test_drivers_written_in_go_find_their_setting` in `cpp/tests/test_protocol.py`, and `test_a_file_of_many_batches_of_which_few_rows_are_wanted` in `cpp/tests/test_sources.py`. Both pass whether or not the fault is still there. For row 7, the test fails on a server without the workaround while Arrow has the fault (#15).
+Rows 5, 7 and 8 have a test that holds the workaround and not the fault: `test_drivers_written_in_go_find_their_setting` in `cpp/tests/test_protocol.py`, `test_a_file_of_many_batches_of_which_few_rows_are_wanted` in `cpp/tests/test_sources.py`, and `test_the_page_for_every_client` in `cpp/tests/test_table_view.py`. All pass whether or not the fault is still there. Nothing in this repository runs the host of row 8, so nothing here fails when it begins to say what it shows. For row 7, the test fails on a server without the workaround while Arrow has the fault (#15).
 
 ## Running a script
 
