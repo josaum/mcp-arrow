@@ -77,28 +77,93 @@ A handle result has three parts, for three readers:
 | Part | Reader | Holds |
 |---|---|---|
 | `content` | The model | A summary: rows, size, schema, the first rows, and the handle id |
-| `structuredContent` | The model or the host | `handleId`, `rowCount`, `byteSize`, `columns`, `expiresAt` |
+| `structuredContent` | The model or the host | `handleId`, `rowCount`, `byteSize`, `columns`, `expiresAt`: see [The terms of a result](#the-terms-of-a-result) |
 | `_meta["io.github.josaum/arrow"]` | The host program only | The envelope: where the bytes are and how to fetch them |
 
 Socket paths, tokens and tickets appear only in the envelope, so they stay out of the model's context. The envelope's JSON Schema is [`schemas/transport-envelope.schema.json`](schemas/transport-envelope.schema.json).
 
+An envelope for shared memory, as `python/examples/data_server.py` gave it for 50,000 embeddings. `schemaIpcBase64` is shortened here.
+
 ```json
 {
   "version": "1.0.0",
-  "handleId": "hdl_01MB5PT7FFH44TQS20NVKBM1PK",
+  "handleId": "hdl_01MB9VSPF5TABMDWXPB6Z1YGPS",
   "format": { "ipcFraming": "file", "metadataVersion": "V5", "compression": "none", "schemaIpcBase64": "…" },
-  "stats": { "numRows": 50000, "numBatches": 1, "totalBytes": 205600930 },
-  "lease": { "issuedAt": "2026-12-31T09:10:00.000Z", "expiresAt": "2026-12-31T09:12:00.000Z", "releasePolicy": "explicit_or_ttl" },
-  "integrity": { "algorithm": "sha256", "footerDigestHex": "…" },
+  "stats": { "numRows": 50000, "numBatches": 1, "totalBytes": 205639810 },
+  "lease": { "issuedAt": "2027-01-02T00:11:38.988Z", "expiresAt": "2027-01-02T00:13:38.853Z", "releasePolicy": "explicit_or_ttl" },
+  "integrity": { "algorithm": "sha256", "footerDigestHex": "a703a05a421399e54770f32c68ea06dec12ccf64600c0a027110f365b1d6de0b" },
   "transport": {
     "kind": "shm-memfd",
-    "udsAncillaryPath": "/run/user/1000/mcpa-k3x9/fd.sock",
-    "transferToken": "4a91e8c702f44d19b3e5a67c89012f3d",
-    "offsetBytes": 0, "lengthBytes": 205600930,
+    "udsAncillaryPath": "/tmp/mcpa-wsh5355j/fd.sock",
+    "transferToken": "d64ee3cce5564e6a604bb514c6c6b67b",
+    "offsetBytes": 0, "lengthBytes": 205639810,
     "seals": ["F_SEAL_WRITE", "F_SEAL_SHRINK", "F_SEAL_GROW", "F_SEAL_SEAL"]
   }
 }
 ```
+
+The same table over Flight, from a server that was started with `TRANSPORTS=flight-grpc`. There is no digest: a Flight stream is checked batch by batch.
+
+```json
+{
+  "version": "1.0.0",
+  "handleId": "hdl_01MB9VTESG3A2A4KT97VQNJZ28",
+  "format": { "ipcFraming": "stream", "metadataVersion": "V5", "compression": "none", "schemaIpcBase64": "…" },
+  "stats": { "numRows": 50000, "numBatches": 1, "totalBytes": 205638890 },
+  "lease": { "issuedAt": "2027-01-02T00:12:03.767Z", "expiresAt": "2027-01-02T00:14:03.760Z", "releasePolicy": "explicit_or_ttl" },
+  "transport": {
+    "kind": "flight",
+    "descriptor": { "type": "PATH", "path": ["mcp-arrow", "hdl_01MB9VTESG3A2A4KT97VQNJZ28"] },
+    "ordered": true,
+    "endpoints": [{
+      "ticketBase64": "aGRsXzAxTUI5VlRFU0czQTJBNEtUOTdWUU5KWjI4LjAuOWY3ZmExMjU1MmQ5ODU3YTkyODk5MTNlZWFkNzYzODUxOTI4MzYwOTVmZmI1N2RiZWVkYTI3OTk5OTM1NjMxOA==",
+      "locations": ["grpc://127.0.0.1:40035"],
+      "expirationTime": "2027-01-02T00:14:03.760Z"
+    }]
+  }
+}
+```
+
+### The terms of a result
+
+`structuredContent` describes the table in plain terms. The C++ server writes it as JSON-LD, with this document as the vocabulary of those terms, so this is where each of them is defined. Terms with a prefix (`dcat:`, `prov:`, `dcterms:`) belong to DCAT, PROV-O and Dublin Core, and [the server's README](../cpp/README.md#provenance) says how it uses them.
+
+Every server of this repository writes these for a result with a handle. A tool may add terms of its own.
+
+| Term | What it says |
+|---|---|
+| `handleId` | The handle: `hdl_` and a ULID. The model passes it to other tools |
+| `rowCount` | How many rows the table has. The Python server says `-1` for a `RecordBatchReader`, which it has not read yet |
+| `byteSize` | How many bytes the table takes where the server holds it. `-1` as for `rowCount` |
+| `columns` | The columns in their order. Each has its `name`, its `arrowType`, which is the Arrow type as text (`decimal128(3, 2)`), and `nullable` |
+| `expiresAt` | When the lease ends, unless it is extended |
+
+The C++ server adds these to a result with a handle:
+
+| Term | What it says |
+|---|---|
+| `truncated` | `true` if the result was cut, at `maxRows` or at what one result may take, so that the source has more rows |
+| `rowsAffected` | How many rows the statement changed, where the database says so |
+| `flightLocation` | Where any Arrow Flight client can fetch the rows, with the handle id as the ticket. Not there with `--private-tickets` |
+| `rows` | The rows themselves, when they are in the message. They are data and not terms: a column of theirs is never read as one |
+
+And it answers a load (`ingest_arrow_handle`) with these, on a node of the type `AdbcBindStreamIngest`:
+
+| Term | What it says |
+|---|---|
+| `handleId` | The handle whose rows were written |
+| `table`, `schema`, `catalog` | The table that was written to. The last two only if the call named them |
+| `mode` | `create`, `append`, `replace` or `create_append`, as the call said |
+| `rowsWritten` | How many rows were sent to the database |
+| `rowsAffected` | How many rows the database says it changed, where it says so |
+| `columns` | The columns that were written, as above |
+| `truncated` | `true` if `maxRows` of the load left rows of the handle out |
+| `sourceTruncated` | `true` if the handle itself was cut when it was made. Not there for a handle of another server |
+| `transactional` | `true` if the write was one transaction |
+| `staged` | `true` if the rows were written beside the table and took its place when they were complete. Not there otherwise |
+| `connections` | Over how many connections the rows were written |
+| `vendor` | What the database calls itself, where it says so |
+| `sourceReleased` | `true` if the handle was released after the write |
 
 ### Saying what a client can fetch
 
