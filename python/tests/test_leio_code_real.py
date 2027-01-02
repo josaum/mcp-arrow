@@ -5,6 +5,7 @@ test_leio_code.py holds what the server makes of answers that leio-code gives se
 
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,8 @@ sys.path.insert(0, str(ROOT / "python/tests"))
 from leio_repository import EACH, FILES, SECTIONS, index, leio, write_repository  # noqa: E402
 
 from mcp_arrow import DataClient  # noqa: E402
+from mcp_arrow.leio_fetch import FILES as FETCHED  # noqa: E402
+from mcp_arrow.leio_fetch import VERSION  # noqa: E402
 
 LEIO = os.environ.get("LEIO_CODE")
 SERVER = ROOT / "integrations/leio-code/server.py"
@@ -257,7 +260,20 @@ def test_the_benchmark_runs_in_every_way_also_behind_the_typescript_bridge(repo,
     assert set(found["questions"][3]["ways"]) == {"command", "rows", "handle", "bridge"} and "| every symbol |" in done.stdout
 
 
+async def test_nothing_has_to_be_installed_beside_the_package(tmp_path):
+    """No LEIO_BIN, none on PATH and none at home: the server has its own, here from the place where it keeps it."""
+    root, kept = tmp_path / "orders", tmp_path / "cache/mcp-arrow"
+    write_repository(root)
+    kept.mkdir(parents=True)
+    shutil.copy2(LEIO, kept / f"{VERSION}-{FETCHED[(platform.system(), platform.machine())][0]}")
+    env = {**{name: value for name, value in os.environ.items() if name not in ("LEIO_BIN", "LEIO_REPO")}, "PATH": os.defpath, "HOME": str(tmp_path), "XDG_CACHE_HOME": str(tmp_path / "cache")}
+    command = [sys.executable, "-m", "mcp_arrow.leio"]
+    said = subprocess.run([*command, "--where"], cwd=root, env=env, capture_output=True, text=True, check=True).stdout
+    assert str(root) in said and VERSION in said and str(kept) in said
+    async with Client(StdioServerParameters(command=command[0], args=command[1:], env=env, cwd=str(root))) as client:
+        answer = await client.call_tool("sql", {"query": "select name from symbols where language = 'python'"})
+        assert answer.structured_content["rows"] == [{"name": "read_orders"}], answer.content[0].text
+
+
 def test_the_command_is_the_version_that_is_fetched():
-    sys.path.insert(0, str(ROOT / "integrations/leio-code"))
-    from fetch_leio_code import VERSION
     assert VERSION in subprocess.run([LEIO, "--version"], capture_output=True, text=True, check=True).stdout

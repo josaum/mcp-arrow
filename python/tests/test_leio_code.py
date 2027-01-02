@@ -19,7 +19,7 @@ from mcp import Client, StdioServerParameters
 from mcp_arrow import DataClient
 
 ROOT = Path(__file__).resolve().parents[2]
-SERVER = ROOT / "integrations/leio-code/server.py"
+SERVER = ROOT / "integrations/leio-code/server.py"  # the same as `python -m mcp_arrow.leio` and the command leio-sql
 pytestmark = [pytest.mark.anyio, pytest.mark.skipif(sys.platform == "win32", reason="the stand-in for leio-code is a script with a first line that names its interpreter")]
 
 # What `leio-code ... --json` prints, by what it is asked. {"sleep": seconds} waits first.
@@ -113,7 +113,7 @@ async def rows_of(arrow, client, tool, arguments):
 async def test_what_is_on_disk_is_served(indexed):
     arrow = DataClient()
     async with Client(indexed(), extensions=[arrow]) as client:
-        assert sorted(tool.name for tool in (await client.list_tools()).tools) == ["articles", "explain", "graph", "sparql", "sql", "symbols", "triples"]
+        assert sorted(tool.name for tool in (await client.list_tools()).tools) == ["articles", "explain", "graph", "lean_proofs", "sparql", "sql", "symbols", "triples"]
         rows, result = await rows_of(arrow, client, "symbols", {"name": "lower", "language": "rust"})
         assert [row["name"] for row in rows] == ["lower_option", "Lower_Other"] and text_of(result) == "2 symbols match."
         rows, _ = await rows_of(arrow, client, "articles", {"text": "tokens"})

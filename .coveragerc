@@ -1,0 +1,4 @@
+# What `pytest python/tests --cov=mcp_arrow` counts. The tests start servers as processes of their own, as a client does,
+# and those lines are run all the same.
+[run]
+patch = subprocess
