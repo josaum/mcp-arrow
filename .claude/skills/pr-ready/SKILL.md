@@ -41,7 +41,7 @@ Write the test, see it fail for the reason that was reported, then fix. A fix wi
 
 ## 5. Run what CI runs
 
-For everything: `uvx pre-commit@4.7.0 run --all-files` and `python3 scripts/check_docs.py`. Then by what the diff touches, with the commands of the table at the top of `AGENTS.md`:
+For everything: `uvx pre-commit@4.7.0 run --all-files`. Then by what the diff touches, with the commands of the table at the top of `AGENTS.md`:
 
 - Python: `pip install "./python[dev]"`, then `ARROW_MCP_TESTS_NO_SKIPS=1 python -m pytest python/tests`. CI takes a skipped test for a failure, and so does that variable.
 - TypeScript, after the Python package is installed: `PYTHON=python npx vitest run`, which has to end with no test skipped, then `npm run build`.

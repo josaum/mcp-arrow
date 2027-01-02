@@ -8,8 +8,7 @@ Three packages in one repository, tested against each other. CI (`.github/workfl
 | `python/` | The `mcp-arrow` package. Its core, `_core.cpp`, is compiled against the Arrow inside pyarrow | `pip install "./python[dev]"`, and again after any change under `python/src`: the tests of all three packages import the installed copy | `python -m pytest python/tests` |
 | `cpp/` | `arrow_mcp_server`, for Linux | [The verify skill](.claude/skills/verify/SKILL.md): how to build it, start it and drive it | `cmake --build cpp/build`, which builds the unit tests too, then `ctest --test-dir cpp/build` and `python -m pytest cpp/tests -n 4 --dist loadfile`. `ARROW_MCP_SERVER=<binary>` tests another build. The page in `cpp/ui/` has a test in a browser as well: [Tested](cpp/README.md#tested) |
 | `docs/` | The wire format of handles, and its JSON Schema, which three test suites read. Specs in `docs/specs/`, faults of other projects in `docs/upstream/` | | |
-| everywhere | What the documents say | | `python3 scripts/check_docs.py` |
-| everywhere | What the job `lint` of CI checks | `npm ci`, for the check of the types | `uvx pre-commit@4.7.0 run --all-files`, before a push |
+| everywhere | What the job `lint` of CI checks, the documents among it | `npm ci`, for the check of the types. `git config core.hooksPath .githooks` runs it before every push | `uvx pre-commit@4.7.0 run --all-files`, before a push. `python3 scripts/check_docs.py` is the documents alone |
 
 ## Reviewing a pull request
 
