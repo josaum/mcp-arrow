@@ -340,6 +340,8 @@ class Warehouse(flight.FlightServerBase):
     """A Flight SQL server that answers every query with `parts` partitions of `rows` rows each, sent `chunk` rows at a time."""
 
     def __init__(self, parts: int, rows: int = 1000, chunk: int | None = None):
+        # It answers from here on. serve() would only wait for the end, and under load, in pyarrow 27, it has returned and
+        # taken the server with it: once in about 100 servers, and never in 15,000 without it.
         super().__init__("grpc://127.0.0.1:0")
         self.parts, self.rows, self.chunk, self.executions, self.fetched, self.sent = parts, rows, chunk or rows, 0, [], 0
         self.schema = pa.schema([("part", pa.int32()), ("i", pa.int64())])
@@ -374,7 +376,6 @@ def warehouse(need):
 
     def make(parts: int, **shape) -> Warehouse:
         server = Warehouse(parts, **shape)
-        threading.Thread(target=server.serve, daemon=True).start()
         started.append(server)
         return server
 
@@ -405,7 +406,6 @@ def gate(need):
 
     def make() -> Gate:
         started.append(Gate())
-        threading.Thread(target=started[-1].serve, daemon=True).start()
         return started[-1]
 
     yield make
