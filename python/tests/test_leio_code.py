@@ -48,6 +48,10 @@ elif asked[:2] == ["knowledge", "sparql"]:
 elif asked[:2] == ["knowledge", "explain"] and asked[2] == "everything":
     many = [{{"name": "entity %d" % n, "about": "x" * 200}} for n in range(5000)]
     print(json.dumps({{"summary": "a long answer", "confidence": 0.9, "entities": many, "evidence": ["e %d" % n for n in range(5000)], "meta": {{"grounded": True, "reasoning": ["step"] * 400}}}}))
+elif asked[:2] == ["knowledge", "explain"] and asked[2] == "one long text":
+    print(json.dumps({{"summary": "s" * 9000, "confidence": 0.9, "entities": [{{"name": "first", "body": {{"text": ["b" * 1000000]}}}}], "evidence": ["short"], "meta": {{"grounded": True}}}}))
+elif asked[:2] == ["knowledge", "explain"] and asked[2] == "many long texts":
+    print(json.dumps({{"summary": "s", "confidence": 0.9, "entities": [{{"name": "e%d" % n, "body": "b" * 1900}} for n in range(40)], "evidence": ["short"], "meta": {{"grounded": True}}}}))
 elif asked[:2] == ["knowledge", "explain"]:
     print(json.dumps({{"summary": "bound", "confidence": 0.92, "entities": [{{"name": "one"}}], "evidence": ["e"], "meta": {{"grounded": True, "functors": ["wiki_heading_to_lattice"]}}}}))
 else:
@@ -170,6 +174,22 @@ async def test_an_explanation_is_not_longer_than_a_context_can_take(indexed):
         assert len(said["entities"]) == 50 and len(said["evidence"]) == 50 and len(said["reasoning"]) == 50
         assert said["left_out"] == {"entities": 4950, "evidence": 4950, "reasoning": 350}
         assert len(text_of(long)) < 40_000 and "4950" in text_of(long)
+
+
+async def test_an_explanation_is_bounded_in_its_structured_content_too(indexed):
+    async with Client(indexed()) as client:
+        # One text that is long is cut, and the answer says how many were.
+        one = (await client.call_tool("explain", {"needle": "one long text"})).structured_content
+        assert len(json.dumps(one)) < 32_000 and one["evidence"] == ["short"] and one["entities"][0]["name"] == "first"
+        cut = one["entities"][0]["body"]["text"][0]
+        assert cut.startswith("b" * 2000 + " ...") and "1000000" in cut and one["summary"].startswith("s" * 2000 + " ...")
+        assert one["shortened_texts"] == 2 and "left_out" not in one
+        # Many that are only together too long: the last of the longest list go, and are counted.
+        many = await client.call_tool("explain", {"needle": "many long texts"})
+        said = many.structured_content
+        assert len(json.dumps(said)) < 32_000 and len(text_of(many)) <= 33_000 and said["evidence"] == ["short"] and "shortened_texts" not in said
+        kept = len(said["entities"])
+        assert 10 < kept < 20 and [e["name"] for e in said["entities"]] == [f"e{n}" for n in range(kept)] and said["left_out"] == {"entities": 40 - kept}
 
 
 async def test_a_slow_question_does_not_stop_the_others(indexed):
