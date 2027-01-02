@@ -15,7 +15,7 @@
  */
 import { homedir } from 'node:os';
 import { join, dirname, isAbsolute } from 'node:path';
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, openSync, writeSync, closeSync } from 'node:fs';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
 /** The mcp-arrow checkout: env override, the repo this file lives in, then the default clone path. */
@@ -436,20 +436,41 @@ server.registerTool('arrow_export', {
     writeFileSync(path, buf);
     bytes = buf.length;
   } else {
-    const rows = codec.rowsFromTable(e.table);
-    let text: string;
-    if (fmt === 'json') text = JSON.stringify(rows);
-    else {
-      const cell = (v: any) => {
-        if (v === null || v === undefined) return '';
-        const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
-        return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-      };
-      const cols = e.table.schema.fields.map((f: any) => f.name);
-      text = [cols.map(cell).join(','), ...rows.map((r: any) => cols.map((c: string) => cell(r[c])).join(','))].join('\n') + '\n';
+    // Windowed: materialize one bounded slice of rows at a time so peak memory
+    // stays flat and rowsFromTable's whole-table size guards (50M cells / 256MB
+    // text) never trip on a large held table.
+    const cell = (v: any) => {
+      if (v === null || v === undefined) return '';
+      const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const cols = e.table.schema.fields.map((f: any) => f.name);
+    const n = e.table.numRows;
+    const WINDOW = 5000;
+    const fd = openSync(path, 'w');
+    bytes = 0;
+    try {
+      if (fmt === 'csv') {
+        bytes += writeSync(fd, cols.map(cell).join(',') + '\n');
+        for (let s = 0; s < n; s += WINDOW) {
+          const rows = codec.rowsFromTable(e.table.slice(s, Math.min(s + WINDOW, n)));
+          if (!rows.length) continue;
+          bytes += writeSync(fd, rows.map((r: any) => cols.map((c: string) => cell(r[c])).join(',')).join('\n') + '\n');
+        }
+      } else {
+        bytes += writeSync(fd, '[');
+        let first = true;
+        for (let s = 0; s < n; s += WINDOW) {
+          const rows = codec.rowsFromTable(e.table.slice(s, Math.min(s + WINDOW, n)));
+          if (!rows.length) continue;
+          bytes += writeSync(fd, (first ? '' : ',') + rows.map((r: any) => JSON.stringify(r)).join(','));
+          first = false;
+        }
+        bytes += writeSync(fd, ']');
+      }
+    } finally {
+      closeSync(fd);
     }
-    writeFileSync(path, text);
-    bytes = Buffer.byteLength(text);
   }
   return okJson({ localHandle: e.id, path, format: fmt, rowCount: e.table.numRows, bytesWritten: bytes });
 });
