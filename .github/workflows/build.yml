@@ -168,3 +168,22 @@ jobs:
         with:
           name: wheels-${{ matrix.os }}
           path: wheels/*.whl
+
+  # One job that stands for the whole run, so that the ruleset of main can ask for a single check whose name stays the
+  # same when a job is renamed or a platform is added. It always runs, so it always reports: for a required check a job
+  # that is skipped counts as passed, and without always() this one would be skipped whenever another had failed or was
+  # cancelled. A job that is not named in `needs` is not part of it, and nothing checks that: add every new job there.
+  ci:
+    name: ci
+    if: ${{ always() }}
+    needs: [typescript, cpp-server, wheels]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "- \(.key): \(.value.result)"' <<<"$NEEDS" | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -e 'all(.[]; .result == "success")' <<<"$NEEDS" > /dev/null
