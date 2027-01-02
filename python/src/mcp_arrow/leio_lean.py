@@ -32,11 +32,13 @@ _COMMENT = re.compile(r"/-|-/")
 _PART = r"(?:«[^»\n]*»|[^\W\d][\w'!?₀-₉ₐ-ₜᵢ-ᵪ]*|\d+)"
 _NAME = rf"{_PART}(?:\.{_PART})*"
 _MODIFIER = r"(?:private|protected|public|noncomputable|partial|unsafe|nonrec|scoped|local|meta|irreducible_def)"
-_COMMAND = re.compile(rf"""^[ \t]*
+_COMMAND = re.compile(rf"""^[ \t]*(?P<opens>mutual[ \t]+(?=\S))?   # the block and its first definition on one line
     (?:(?:open|variable|universe|set_option|omit|include|attribute)\b[^\n]*?\bin[ \t]+)*   # `open Foo in theorem ...`
     (?:@\[[^\]]*\]\s*)*(?:{_MODIFIER}\s+|@\[[^\]]*\]\s*)*
-    (?P<kind>theorem|lemma|def|abbrev|structure|class\s+inductive|class\s+abbrev|class|inductive|coinductive|instance|axiom|opaque|example|namespace|section|mutual|end)
-    (?![\w'.!?])(?:[ \t]*\n?[ \t]*\(priority[^)]*\))?[ \t]*(?:\n[ \t]+)?(?P<name>{_NAME})?""", re.MULTILINE | re.VERBOSE)
+    (?:(?P<kind>theorem|lemma|def|abbrev|structure|class\s+inductive|class\s+abbrev|class|inductive|coinductive|instance|axiom|opaque)|(?P<bare>example|mutual)|(?P<scope>namespace|section|end))
+    (?![\w'.!?])(?:[ \t]*\n?[ \t]*\(priority[^)]*\))?[ \t]*
+    # A name can stand on the line after `theorem`. After `section` that is the next command, and `mutual` has no name.
+    (?(bare)|(?(scope)(?P<of>{_NAME})?|(?:\n[ \t]+)?(?P<name>{_NAME})?))""", re.MULTILINE | re.VERBOSE)
 # What ends the declaration before it: any other command at the very start of a line.
 _NEXT = re.compile(r"^(?:#|@\[|/-|[a-z]\w*)", re.MULTILINE)
 _BODY = re.compile(r"[(\[{⟨⦃]|[)\]}⟩⦄]|:=|\bwhere\b|\bderiving\b|^[ \t]*\|", re.MULTILINE)
@@ -104,7 +106,9 @@ def declarations(text: str) -> list[Declaration]:
     scopes: list[str] = []  # a namespace by its name, and "" for a section or a mutual block
     found = []
     for n, command in enumerate(commands):
-        kind, name = re.sub(r"\s+", " ", command["kind"]), command["name"]
+        group = command.lastgroup if command.lastgroup in ("kind", "bare", "scope") else "kind" if command["kind"] else "scope"
+        kind, name = re.sub(r"\s+", " ", command[group]), command["name"] or command["of"]
+        scopes += [""] * bool(command["opens"])
         if kind == "namespace":
             scopes += re.findall(_PART, name or "")
             continue
@@ -115,9 +119,9 @@ def declarations(text: str) -> list[Declaration]:
             closed = len(re.findall(_PART, name or "")) or 1
             del scopes[max(0, len(scopes) - closed):]
             continue
-        start = command.start("kind")
+        start = command.start(group)
         end = commands[n + 1].start() if n + 1 < len(commands) else len(text)
-        following = _NEXT.search(quiet, command.end("kind"), end)
+        following = _NEXT.search(quiet, command.end(group), end)
         if following is not None:
             end = following.start()
         space = ".".join(scope for scope in scopes if scope)

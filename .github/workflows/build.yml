@@ -62,8 +62,8 @@ jobs:
       # The real leio-code, at the version and with the checksum that the script names. Two files of tests start it.
       - name: leio-code
         run: echo "LEIO_CODE=$(python integrations/leio-code/fetch_leio_code.py "$RUNNER_TEMP/leio-code")" >> "$GITHUB_ENV"
-      # The Python package's tests ran 84% of its lines when this was written. Servers that they start as processes of
-      # their own are not counted.
+      # The Python package's tests ran 87% of its lines when this was written. Servers that they start as processes of
+      # their own are counted too: .coveragerc asks for it.
       - run: python -m pytest python/tests --cov=mcp_arrow --cov-fail-under=80
         env: { ARROW_MCP_TESTS_NO_SKIPS: "1" }
       - run: npm run build

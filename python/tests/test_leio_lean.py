@@ -105,6 +105,8 @@ def test_without_a_build_and_with_sources_in_a_directory_of_their_own(project):
     ('def r := r#"\ntheorem no : "q" "#\ndef k := 1', ["r", "k"]),
     ("namespace A.B\nsection C.D\nnoncomputable section\ntheorem x : True := trivial\nend\nend C.D\ndef _root_.top := 1\nend A.B\ntheorem y : True := trivial", ["A.B.x", "top", "y"]),
     ("mutual\ndef e := 1\ndef o := 2\nend\nend\nend X\ndef after := 3", ["e", "o", "after"]),
+    ("section\n  theorem x : True := by\n    sorry\nend\nnamespace A\n  def y := 1\nend A\nmutual\n  def e := 1\n  def o := 2\nend\n  def z := 3", ["x", "A.y", "e", "o", "z"]),
+    ("namespace A\nmutual def e := 1\ndef o := 2\nend\ndef z := 3", ["A.e", "A.o", "A.z"]), ("noncomputable section\n  instance : Inhabited Nat := ⟨0⟩\n  example\n    : True := trivial", ["_instance_2", "_example_3"]),
     ("theorem «my name».x' : 1 = 1 := rfl", ["my name.x'"]), ("theorem\n    far : True := trivial", ["far"]),
     ("variable (n : Nat) in\ntheorem v : n = n := rfl\nset_option maxHeartbeats 9 in theorem w : True := trivial", ["v", "w"]),
     ("@[simp, inline]\nprotected theorem N.q : True := trivial\ninstance (priority := low) foo : Inhabited Nat := ⟨0⟩", ["N.q", "foo"]),
@@ -165,6 +167,13 @@ async def test_sql_reasons_about_it(server, project):
         # After another build it counts for nothing.
         (project / ".lake/build/lib/lean/Orders/Basic.olean").write_bytes(b"compiled anew")
         assert (await ask("select * from lean_proofs"))[0] == []
+        # So it does after another build of what it imports, which is not of this repository.
+        package = project / ".lake/packages/dep/.lake/build/lib/lean/Dep.olean"
+        package.parent.mkdir(parents=True)
+        for content in (b"one", b"another"):
+            assert not (await client.call_tool("lean_proofs", {"module": "Orders.Refund"})).is_error and len((await ask("select * from lean_proofs"))[0]) == 7
+            package.write_bytes(content)
+            assert (await ask("select * from lean_proofs"))[0] == []
         (project / ".lake/build/lib/lean/broken").touch()
         wrong = await client.call_tool("lean_proofs", {"module": "Orders.Refund"})
         assert wrong.is_error and "does not accept Orders.Refund: declaration Orders.Refund.helper_eq: type mismatch" in wrong.content[0].text

@@ -396,13 +396,15 @@ async def _lean() -> tuple[leio_lean.Read, str]:
 
 
 def _build(now: leio_lean.Read) -> tuple:
-    """What tells this build of the repository from another: a proof can change by what it imports."""
-    return tuple(sorted((name, file.stat().st_mtime_ns, file.stat().st_size) for name, file in now.modules.items() if file.exists()))
+    """What tells this build from another: every compiled module that the checker can read, for a proof can change by what it
+    imports, of this repository or not, and which Lean it is."""
+    files = {file for library in now.libraries for file in library.rglob("*.olean")} | {REPO / "lean-toolchain"}
+    return tuple(sorted((str(file), file.stat().st_mtime_ns, file.stat().st_size) for file in files if file.exists()))
 
 
 def _proofs(now: leio_lean.Read) -> tuple[pa.Table, str]:
     """What was checked of the build that is there, and what an answer from it has to say."""
-    build = _build(now)
+    build = _build(now) if _checked else ()
     checked = {name: table for name, (of, table, _) in _checked.items() if of == build}
     text = ""
     if len(checked) < len(now.modules):
