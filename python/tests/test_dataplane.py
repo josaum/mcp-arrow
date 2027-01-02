@@ -503,6 +503,17 @@ def test_malformed_envelopes_are_refused():
             check_envelope(case)
 
 
+def test_the_envelopes_in_the_document_are_envelopes():
+    """docs/data-plane.md shows one envelope for shared memory and one for Flight. Both are what the schema and this package accept."""
+    document = (ROOT / "docs/data-plane.md").read_text(encoding="utf-8")
+    examples = [json.loads(block.split("```", 1)[0]) for block in document.split("```json\n")[1:]]
+    envelopes = [example for example in examples if "handleId" in example and "transport" in example]
+    assert sorted(envelope["transport"]["kind"] for envelope in envelopes) == ["flight", "shm-memfd"]
+    for envelope in envelopes:
+        jsonschema.validate(envelope, SCHEMA, format_checker=jsonschema.FormatChecker())
+        check_envelope(envelope)
+
+
 @linux
 def test_memory_left_by_killed_processes_is_reclaimed():
     code = "import time, mcp_arrow._core as c; c.shm_open('/mcpa_%x_orphan' % __import__('os').getpid(), True); print('up', flush=True); time.sleep(60)"

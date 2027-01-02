@@ -10,3 +10,12 @@ __pycache__
 .vitest
 python/wheels
 cpp/build*
+
+# where the subagents of a Claude Code session work
+.claude/worktrees/
+
+# left behind by the commands of .github/workflows/build.yml when they are run here
+.coverage
+.coverage.*
+/coverage/
+/wheels/

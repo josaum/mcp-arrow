@@ -1,19 +1,56 @@
 name: Build and test
 on:
   push:
+    branches: [main]
+  # A pull request is tested as it would be after the merge, and one from a fork is tested here too. A branch without a
+  # pull request is not run.
+  pull_request:
   workflow_dispatch:
+  # Mondays at 05:17 UTC. What this build takes from outside without a version (runner images, the Arrow APT source,
+  # packages with only a lower bound) moves by itself; this run finds that on a day when no one changed the code.
+  schedule:
+    - cron: "17 5 * * 1"
+  # release.yml runs all of this for a tag, before it makes the draft of a release with the wheels.
+  workflow_call:
 
 # Nothing here writes to the repository, and no step is handed a token that could.
 permissions:
   contents: read
 
-# A newer push to a branch ends the run of the one before it. Every commit of main is tested to its end.
+# A newer push to a pull request ends the run of the one before it. Each commit of main has a group of its own, so
+# none waits for another and none is cancelled: every commit of main is tested to its end.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: true
 
 # Actions are named by the commit that was run and read, with its tag beside it: a tag can be moved to other code.
 jobs:
+  # The hooks of .pre-commit-config.yaml, every one on every file: the same hooks as locally, at the versions that the
+  # file names. A new check goes into that file, and not into a step here.
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: { node-version: 22 }
+      # The hook that checks the types runs the TypeScript that package-lock.json names.
+      - run: npm ci
+      - run: pipx run pre-commit==4.7.0 run --all-files --show-diff-on-failure
+
+  # What the documents say is compared with the repository. The script needs Python and nothing else; what needs the
+  # built server is among the server's tests.
+  docs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false }
+      - run: python3 scripts/check_docs.py
+      # The check itself: what it has to let through, and what it has to find.
+      - run: python3 -m unittest discover -s scripts
+
   typescript:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -26,12 +63,23 @@ jobs:
         with: { python-version: "3.13" }
       - run: npm ci
       - run: pip install "./python[dev]" uvicorn pytest-cov==7.1.0
-      - run: npx vitest run
+      # Some suites of vitest run only on Linux or when PYTHON names an interpreter, and the Python tests that start
+      # TypeScript only when node_modules is there. Here all of that is so, and a skip is a failure, as it is for the C++
+      # server below. vitest has no switch for that: it writes what it counted, and the next step reads it. Once a
+      # reporter is named, the one that marks a failing test on the pull request has to be named too.
+      - run: npx vitest run --reporter=default --reporter=github-actions --reporter=json --outputFile.json="$RUNNER_TEMP/vitest.json"
         env: { PYTHON: python }
-      # The Python package's tests ran 82% of its lines when this was written. Servers that they start as processes of
+      - name: No test of vitest was skipped or is still to be written
+        run: jq -e '.numPendingTests == 0 and .numTodoTests == 0' "$RUNNER_TEMP/vitest.json"
+      # The Python package's tests ran 84% of its lines when this was written. Servers that they start as processes of
       # their own are not counted.
-      - run: python -m pytest python/tests --cov=mcp_arrow --cov-fail-under=75
+      - run: python -m pytest python/tests --cov=mcp_arrow --cov-fail-under=80
+        env: { ARROW_MCP_TESTS_NO_SKIPS: "1" }
       - run: npm run build
+      # The examples that README.md tells a reader to run, to their end. Those that serve until they are stopped are
+      # not among them. The second reads what the first wrote.
+      - name: The examples of the README run
+        run: npm run example:stdio && python examples/read_capture.py && python python/examples/data_client.py
 
   cpp-server:
     name: ${{ matrix.name }}
@@ -100,7 +148,7 @@ jobs:
           ADBC_DRIVER_PATH="$RUNNER_TEMP/older" "$RUNNER_TEMP/dbc/dbc" install postgresql=1.12.0
       - run: pip install "./python[dev]" -r cpp/tests/requirements.txt
         if: ${{ !matrix.build_only }}
-      - run: npm install --global azurite@3.38.0
+      - run: npm install --global azurite@3.38.0  # zizmor: ignore[adhoc-packages] an emulator for the tests, in a job that can only read
         if: ${{ !matrix.build_only }}
       - run: sudo systemctl start mysql  # it comes with the runner, with this user and password
         if: ${{ !matrix.build_only }}
@@ -113,8 +161,8 @@ jobs:
         env:
           ARROW_MCP_TESTS_NO_SKIPS: "1"
           ARROW_MCP_TEST_MYSQL: mysql://root:root@127.0.0.1:3306
-      # Twenty-two ways to use the server with limits of 530 MB, ten calls at once among them. With the 256 MiB that are set aside
-      # for the process itself none may take more than 798 MB, shared memory included. It takes half a minute.
+      # 27 ways to use the server with limits of 530 MB, ten calls at once among them. With the 256 MiB that are set aside for
+      # the process itself none may take more than 798 MB, shared memory included. It takes half a minute.
       - name: The memory of the process stays below its limit
         if: ${{ matrix.name == 'cpp-server' }}
         run: python cpp/tests/memory_profile.py --allocator system --ceiling 798435456
@@ -147,12 +195,20 @@ jobs:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 25  # the slowest one seen took under 9: a job that hangs must not hold a pull request for an hour
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with: { persist-credentials: false }
-      - run: pipx run cibuildwheel==4.4.0 python --output-dir wheels
+      - uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93 # v4.4.0
+        with:
+          package-dir: python
+          output-dir: wheels
+          extras: uv
         env:
+          # uv makes the environments that the wheels are built and tested in. In the first run with it this step took
+          # 210 s on macOS and 283 s on Windows, where the run before, with pip, took 299 s and 400 s. On Linux, where the
+          # wheels are built in a container, it made no difference (228 s and 226 s against 230 s and 209 s).
+          CIBW_BUILD_FRONTEND: "build[uv]"
           CIBW_BUILD: "cp311-* cp312-* cp313-* cp314-*"
           CIBW_SKIP: "*-musllinux_* *-win32 *-manylinux_i686"
           CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
@@ -163,8 +219,29 @@ jobs:
           CIBW_REPAIR_WHEEL_COMMAND_MACOS: cp {wheel} {dest_dir}
           CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: copy {wheel} {dest_dir}
           CIBW_TEST_EXTRAS: dev
-          CIBW_TEST_COMMAND: python -m pytest {package}/tests -k "not typescript and not both_languages"
+          # macOS and Windows leave some tests out. -rs names each of them, and why.
+          CIBW_TEST_COMMAND: python -m pytest {package}/tests -rs -k "not typescript and not both_languages"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wheels-${{ matrix.os }}
           path: wheels/*.whl
+          retention-days: 14  # a release keeps its wheels; these are for looking at a run
+
+  # One job that stands for the whole run, so that the ruleset of main can ask for a single check whose name stays the
+  # same when a job is renamed or a platform is added. It always runs, so it always reports: for a required check a job
+  # that is skipped counts as passed, and without always() this one would be skipped whenever another had failed or was
+  # cancelled. A job that is not named in `needs` is not part of it, and nothing checks that: add every new job there.
+  ci:
+    name: ci
+    if: ${{ always() }}
+    needs: [lint, docs, typescript, cpp-server, wheels]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "- \(.key): \(.value.result)"' <<<"$NEEDS" | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -e 'all(.[]; .result == "success")' <<<"$NEEDS" > /dev/null

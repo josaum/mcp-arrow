@@ -28,7 +28,7 @@ flowchart LR
     subgraph server["arrow_mcp_server (one process)"]
         stdio["stdio loop<br/>JSON-RPC, cancellation"]
         calls["Running calls<br/>8 worker threads"]
-        tools["Tools<br/>query / scan / ingest / export"]
+        tools["Tools<br/>query_database<br/>scan_object_storage<br/>query_handles<br/>ingest_arrow_handle<br/>export_handle_jsonld"]
         store["Handle store<br/>leases, eviction"]
         pool["Budget pool<br/>memory limit"]
         flight["Flight service"]
@@ -57,7 +57,7 @@ Almost everything is in one translation unit, `src/arrow_mcp_server.cpp`, divide
 |---|---|---|
 | stdio loop | `arrow_mcp_server.cpp`, "stdio" | Reads newline-delimited JSON-RPC, answers handshakes and pings itself, hands tool calls to workers, hears cancellations and signals. |
 | Running calls | `RunningCalls` | Eight worker threads. A cancelled call that a driver will not let go of gets a replacement thread, so others do not wait for it. |
-| Tools | "MCP" section, `class Server` | Argument checking, the source allow-list, the five tools, the text and JSON-LD of an answer. |
+| Tools | "MCP" section, `class Server` | Argument checking, the source allow-list, the tools, the text and JSON-LD of an answer. |
 | Databases | `include/adbc_session.hpp`, "ADBC" section | Opens connections by driver name or profile, runs a statement, imports the result stream, cancels. |
 | Loading | `include/adbc_ingest.hpp` | Plans how a table's types fit the destination, rewrites what Arrow or a driver cannot carry, binds the stream, commits or rolls back. |
 | Files | "object storage" section | Finds files with Arrow's dataset layer, reads Parquet and IPC batch by batch with Arrow's readers, unifies differing schemas. |
@@ -75,32 +75,36 @@ Almost everything is in one translation unit, `src/arrow_mcp_server.cpp`, divide
 2. **Dispatch.** The call goes to a worker with a stop token. A later `notifications/cancelled` with its id requests the stop.
 3. **Allow.** `CheckSource` compares the URI with the operator's `--allow` list. SQL for an in-process engine is also checked, because SQL can open files.
 4. **Run.** The statement runs through ADBC. Batches arrive as an Arrow C stream and are collected until `maxRows` or `--max-result-bytes`. A question that is cut is stopped in the database. A statement that changes data has already run when its rows arrive, so cutting what is shown of them neither stops nor undoes it.
-5. **Check.** Driver-specific faults are looked for (see "Decisions" below). A result that cannot be trusted is refused.
+5. **Check.** Driver-specific faults are looked for (see [Decisions and their costs](#decisions-and-their-costs)). A result that cannot be trusted is refused.
 6. **Hold.** The table becomes a handle, and a transport is chosen from what the client accepts and how large the result is. If that is shared memory, the table is copied into a sealed memfd first and the handle points into it. A result small enough to travel in the message names Flight instead, because a memfd costs a file descriptor per handle.
 7. **Answer.** The model gets the summary text; `structuredContent` carries the same as JSON-LD; the extension's envelope in `_meta` tells the client how to fetch.
 8. **Fetch.** The client claims the memfd or calls Flight `DoGet` with the handle id. Neither path goes through the stdio loop.
 
-`query_handles` joins what is behind several handles. It writes each table into a DuckDB in memory with the same code as a load (`IngestStream`), and runs the statement there as any other query. Every opening of a database in memory makes another one, so the call opens it once and passes it on (`Target::opened`). To copy the tables costs memory and a few tenths of a second per hundred megabytes. DuckDB can read Arrow in place, but not through ADBC, which is how this server reaches every database.
+`query_handles` joins what is behind several handles. It writes each table into a DuckDB in memory with the same code as a load (`IngestStream`), and runs the statement there as any other query. Every opening of a database in memory makes another one, so the call opens it once and passes it on (`Target::opened`). To copy the tables costs memory and a few tenths of a second per hundred megabytes. DuckDB can read Arrow in place, but not through ADBC, which is how this server reaches every database ([#14]).
 
 `ingest_arrow_handle` runs the other way: it resolves a handle (its own, or another server's, which it claims or fetches and validates in full), plans the types, and binds the stream. With one connection, the default, that is one transaction where the database has one; with `parallelConnections` it is several writers and no single transaction.
 
 ## Decisions and their costs
 
-**Refuse rather than repair silently.** Several drivers and Arrow itself mishandle particular values: SQLite infers a column's type per batch and rounds numbers next to text; DuckDB's unsigned 128-bit integers overflow; a Parquet row group without rows can end the process. Each case has a detection and a message that names a way around it. The cost is that some queries fail that other tools would answer wrongly.
+**Refuse rather than repair silently.** Several drivers and Arrow itself mishandle particular values: SQLite infers a column's type per batch and rounds numbers next to text; DuckDB's unsigned 128-bit integers overflow; a Parquet row group without rows can end the process. Each case has a detection and a message that names a way around it. The cost is that some queries fail that other tools would answer wrongly ([#1]).
 
-**One process, drivers loaded into it.** Simple to deploy, and results move without a copy between driver and store. The cost: a driver's memory and threads are the server's, a driver that cannot be interrupted occupies a thread until it returns, and a crash in a driver is a crash of the server. The Flight SQL driver's Go runtime once stalled under load; the server now re-executes itself once at start with a runtime setting that avoids it.
+**One process, drivers loaded into it.** Simple to deploy, and nothing is serialized between a driver and the store: the batches of a driver are read where it made them, and copied once into the server's pool (see [Memory: one budget](#memory-one-budget)). The cost: a driver's memory and threads are the server's, a driver that cannot be interrupted occupies a thread until it returns, and a crash in a driver is a crash of the server. The Flight SQL driver's Go runtime once stalled under load; the server now re-executes itself once at start with a runtime setting that avoids it ([#1]).
 
-**Handles are bearer references.** Whoever knows a handle id can fetch its rows from Flight unless `--private-tickets` is set. Flight listens on loopback without TLS by default; a Unix socket restricts it to one user. This keeps hosts and other servers simple at the cost of relying on the machine's boundaries.
+**Handles are bearer references.** Whoever knows a handle id can fetch its rows from Flight unless `--private-tickets` is set. Flight listens on loopback without TLS by default; a Unix socket restricts it to one user. This keeps hosts and other servers simple at the cost of relying on the machine's boundaries ([#1]).
 
-**The allow-list is compared as text, conservatively.** A URI is refused if it is not written plainly enough to check (`..`, percent-escapes of separators) or carries a parameter that could redirect it. Relative entries are made absolute at start; entries containing `..` are refused. The cost is that some harmless spellings are refused.
+**Sources are refused unless the operator listed them.** Until [#4] a server that was started without `--allow` opened every database and path that its process could reach. Now it opens databases in memory only, and `--allow '*'` has to be written out. An entry is one place unless it ends in `/`: `--allow .` once opened the whole tree under the directory that the server was started in ([#5]). An entry with `..` in it that is written from where the server is started is refused at start and not worked out, because a link on the way makes it another place than the path says. One that begins at the root is taken as it is written, and matches nothing. The cost: [#4] broke every setup that had no `--allow`, and the list does not tell reading from writing.
 
-**Parquet and Arrow files are read by the server's own loop, not Arrow's scanner.** Arrow streams too, which Arrow's dataset layer does not read at all: `ArrowFileOrStream` tries a file first and reads what does not begin as one as a stream. The scanner reads ahead by row count regardless of size. Reading batch by batch lets the memory limit apply; it costs code that Arrow would otherwise provide. CSV has a loop of its own as well, around Arrow's streaming reader. The scanner takes what it needs for a CSV file from Arrow's own pool, where nobody counts it: ten scans at once took 867 to 978 MB of the 798 that were allowed.
+**The allow-list is compared as text, conservatively.** A URI is refused if it is not written plainly enough to check (`..`, percent-escapes of separators) or carries a parameter that could redirect it. Relative entries are made absolute at start. The cost is that some harmless spellings are refused ([#1]).
 
-**No encoder from JSON-LD, no shape validation.** The server describes tables and refuses contexts that would make readers drop data. It does not parse JSON-LD into Arrow or check SHACL.
+**Parquet and Arrow files are read by the server's own loop, not Arrow's scanner.** Arrow streams too, which Arrow's dataset layer does not read at all: `ArrowFileOrStream` tries a file first and reads what does not begin as one as a stream. The scanner reads ahead by row count regardless of size. Reading batch by batch lets the memory limit apply; it costs code that Arrow would otherwise provide. CSV has a loop of its own as well, around Arrow's streaming reader. The scanner takes what it needs for a CSV file from Arrow's own pool, where nobody counts it: ten scans at once took 867 to 978 MB of the 798 that were allowed ([#1], CSV in [#10], streams in [#15]).
 
-The README's "Notes on the design" lists further points, including the Arrow 27 workarounds.
+**No encoder from JSON-LD, no shape validation.** The server describes tables and refuses contexts that would make readers drop data. It does not parse JSON-LD into Arrow or check SHACL ([#1]).
+
+The README's [Notes on the design](README.md#notes-on-the-design) lists further points, including the Arrow 27 workarounds.
 
 ## Memory: one budget
+
+The requirements and the decisions behind this section are in [docs/specs/memory-limits.md](../docs/specs/memory-limits.md).
 
 `--max-held-bytes` and `--max-result-bytes` add up to one budget, which `BudgetPool` keeps. Two things count in it:
 
@@ -109,17 +113,17 @@ The README's "Notes on the design" lists further points, including the Arrow 27 
 
 Rows of a driver are copied into the pool batch by batch (`TakeOver`). That costs a few percent of a query. It makes the count exact and lets the driver's memory go, which for DuckDB is 1.4 times what its rows need.
 
-When something does not fit, the oldest handles that nobody is fetching are dropped. If that is not enough, the call is refused. It is not queued: a call that waits holds what it has, and several that wait for each other would never end.
+When something does not fit, the oldest handles that nobody is fetching are dropped. If that is not enough, the call is refused. It is not queued: a call that waits holds what it has, and several that wait for each other would never end ([#9]).
 
-**Arrow's CSV parser must not be refused.** It ends the process when an allocation fails (27.0.0). So it gets a view of the pool that always hands out and always counts (`BudgetPool::unrefusing`). `CsvInput`, the stream that it reads, and `CsvRows`, which takes its rows, ask `Settle` before they go on. That drops handles for what was taken beyond the limit, or ends the scan. `CsvInput` also keeps the parser from reading far ahead: by itself it has 32 blocks of 1 MiB waiting for each file.
+**Arrow's CSV parser must not be refused.** It ends the process when an allocation fails (27.0.0). So it gets a view of the pool that always hands out and always counts (`BudgetPool::unrefusing`). `CsvInput`, the stream that it reads, and `CsvRows`, which takes its rows, ask `Settle` before they go on. That drops handles for what was taken beyond the limit, or ends the scan. `CsvInput` also keeps the parser from reading far ahead: by itself it has 32 blocks of 1 MiB waiting for each file ([#10]).
 
-**An answer is written once.** Rows in a message can take a hundred times as much as JSON as they do as Arrow, up to 16 MB for each of eight calls. They are counted while they are written (`AnswerRoom`), a megabyte at a time, and until the client has read them. The rest of the message is put around them in the same memory.
+**An answer is written once.** Rows in a message can take a hundred times as much as JSON as they do as Arrow, up to 16 MiB for each of eight calls. They are counted while they are written (`AnswerRoom`), a megabyte at a time, and until the client has read them. The rest of the message is put around them in the same memory ([#10]).
 
-**What is free has to go back.** An allocator keeps freed memory in a heap for each thread, where neither another thread nor shared memory can use it. `Trimmer` gives it back a second after things are quiet, and at once when the process is larger than its budget and half of what is set aside for the process itself, or three quarters of that with its code and drivers. Arrow's own allocator kept the most, so the system's is used, with eight heaps at most and not eight for each core.
+**What is free has to go back.** An allocator keeps freed memory in a heap for each thread, where neither another thread nor shared memory can use it. `Trimmer` gives it back a second after things are quiet, and at once when the process is larger than its budget and half of what is set aside for the process itself, or three quarters of that with its code and drivers. Arrow's own allocator kept the most, so the system's is used, with eight heaps at most and not eight for each core. The other way was Arrow's own with transparent huge pages turned off: one client that scanned files took 650 MB with that, and about 600 MB with the system's ([#9]).
 
 **What is set aside** for the process itself is 256 MiB: 118 MB for the program and three drivers, 64 MB each for SQLite and for the first DuckDB, and what is left for batches on their way.
 
-`cpp/tests/memory_profile.py` measures twenty-seven ways to use the server. With a budget of 530 MB (798 MB with what is set aside), before and after this design, on a 4-core Linux machine:
+`cpp/tests/memory_profile.py` measures 27 ways to use the server. With a budget of 530 MB (798 MB with what is set aside), before and after this design, on a 4-core Linux machine:
 
 | Situation | Before | Now |
 |---|---|---|
@@ -128,7 +132,7 @@ When something does not fit, the oldest handles that nobody is fetching are drop
 | Ten DuckDB calls, shared memory | 1,845 MB | up to 726 MB, and most of them refused |
 | Ten Parquet scans, shared memory | 1,382 MB | 707 MB |
 | Ten CSV scans, drivers loaded and full of handles | 978 MB | 755 MB |
-| Ten answers of 16 MB, the same | 818 MB | 710 MB |
+| Ten answers of 16 MiB, the same | 818 MB | 710 MB |
 
 "Before" is the version before each of them was fixed. The most that any of them took in several runs was 755 MB. CI fails when one of them takes more than the 798 MB.
 
@@ -138,16 +142,16 @@ Not in the budget: one batch for each call before the server has it, the memory 
 
 ## Cancellation and shutdown
 
-- **A cancelled call** has its statement cancelled in the database, and keeps no handle, whenever the cancellation arrives. A `query_database` statement that changes data is not undone by stopping the reading of its rows. A load on one connection, the default, is one transaction and is rolled back; what was already committed by then stays. A load over `parallelConnections` is not one transaction, and the rows it has written stay. So a cancelled load is not proof that nothing was written: stderr says what became of it, and the README's "Stopping a call" has the details.
+- **A cancelled call** has its statement cancelled in the database, and keeps no handle, whenever the cancellation arrives. A `query_database` statement that changes data is not undone by stopping the reading of its rows. A load on one connection, the default, is one transaction and is rolled back; what was already committed by then stays. A load over `parallelConnections` is not one transaction, and the rows it has written stay. So a cancelled load is not proof that nothing was written: stderr says what became of it, and the README's [Stopping a call](README.md#stopping-a-call) has the details.
 - **End of input:** running calls are answered and clients may go on fetching until `--drain-seconds` is over; a fetch still in progress then is cut off. If nothing had to be stopped, the exit code is 0. Calls still running after `--drain-seconds` are stopped and the exit code is 1. Calls the client had already cancelled are not waited for.
 - **SIGTERM or SIGINT:** calls are stopped at once; sockets are removed in every case.
 
 ## How it is tested
 
-- **Unit tests** (`tests/test_*.cpp`) for the three headers.
-- **Server tests** (`tests/test_*.py`, about 270) start the real binary and speak JSON-RPC to it, against SQLite, DuckDB, PostgreSQL, MySQL, Flight SQL, and S3 and Azure emulators.
+- **Unit tests** (`tests/test_*.cpp`) for what is in the headers.
+- **Server tests** (`tests/test_*.py`) start the real binary and speak JSON-RPC to it, against SQLite, DuckDB, PostgreSQL, MySQL, Flight SQL, and S3 and Azure emulators.
 - **Client tests** in `python/tests` and `test/` check that the Python and TypeScript clients read the same rows.
-- **CI** builds with GCC and Clang with warnings as errors, runs the suite under AddressSanitizer and UBSan, runs the unit tests under ThreadSanitizer, and fails below 95% line coverage of the server.
+- **CI** runs all of them. The README says on which builds, and what it requires: [Tested](README.md#tested).
 
 ## Known limitations
 
@@ -155,3 +159,11 @@ Not in the budget: one batch for each call before the server has it, the memory 
 - A legacy JSON-RPC batch is answered only when its last member is, so one stuck member holds back the others' answers.
 - A driver that cannot be interrupted (SQLite) runs on after a cancellation until its statement ends.
 - The JSON-LD checks do not follow every feature of a context; what they do not cover is exported unchecked.
+
+[#1]: https://github.com/josaum/mcp-arrow/pull/1
+[#4]: https://github.com/josaum/mcp-arrow/pull/4
+[#5]: https://github.com/josaum/mcp-arrow/pull/5
+[#9]: https://github.com/josaum/mcp-arrow/pull/9
+[#10]: https://github.com/josaum/mcp-arrow/pull/10
+[#14]: https://github.com/josaum/mcp-arrow/pull/14
+[#15]: https://github.com/josaum/mcp-arrow/pull/15

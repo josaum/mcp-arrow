@@ -283,7 +283,11 @@ inline std::string_view TextView(const arrow::Array& array, int64_t i) {
 }
 
 /// The extension types that JSON has a better form for than for what they are stored as.
-enum class OwnForm { kNone, kUuid, kBool8 };
+enum class OwnForm {
+  kNone,
+  kUuid,
+  kBool8
+};
 
 inline OwnForm OwnFormOf(const arrow::DataType& type) {
   if (type.id() != arrow::Type::EXTENSION) return OwnForm::kNone;
@@ -445,7 +449,7 @@ std::string DecimalText(const arrow::Array& array, int64_t i) {
 /// A length of time as ISO 8601 writes it, in seconds: "PT86400S", "-PT0.001500S". The number alone would
 /// leave out its unit.
 inline std::string DurationText(int64_t value, arrow::TimeUnit::type unit) {
-  const int digits = unit == arrow::TimeUnit::SECOND ? 0 : unit == arrow::TimeUnit::MILLI ? 3 : unit == arrow::TimeUnit::MICRO ? 6 : 9;
+  const int digits = unit == arrow::TimeUnit::SECOND ? 0 : (unit == arrow::TimeUnit::MILLI ? 3 : (unit == arrow::TimeUnit::MICRO ? 6 : 9));
   std::string text = PlainDecimal(std::to_string(value), digits);
   text.insert(text.starts_with('-') ? 1 : 0, "PT");
   return text + "S";
@@ -1002,7 +1006,7 @@ class Rfc6570Template {
     }
     if (p + 1 == parts_.size()) return Take(part, rest, seen, values, arena);
     const std::string& literal = parts_[p + 1].literal;
-    size_t end = p + 2 < parts_.size() ? rest.find(literal) : rest.ends_with(literal) ? rest.size() - literal.size() : std::string_view::npos;
+    size_t end = p + 2 < parts_.size() ? rest.find(literal) : (rest.ends_with(literal) ? rest.size() - literal.size() : std::string_view::npos);
     for (; end != std::string_view::npos; end = rest.find(literal, end + 1)) {
       if (--tries < 0) return false;
       uint64_t now = seen;
@@ -1556,7 +1560,7 @@ inline std::string JsonLdType(const arrow::DataType& type) {
 inline std::string_view NotFiniteText(const arrow::Array& array, int64_t i) {
   if (!arrow::is_floating(array.type_id())) return {};
   const double value = DoubleOf(array, i);
-  return std::isfinite(value) ? "" : std::isnan(value) ? "NaN" : value > 0 ? "INF" : "-INF";
+  return std::isfinite(value) ? "" : (std::isnan(value) ? "NaN" : (value > 0 ? "INF" : "-INF"));
 }
 
 }  // namespace detail
@@ -1587,7 +1591,7 @@ inline std::string ColumnContext(const arrow::Schema& schema, std::vector<std::s
     // A term with "/" in it has to mean what it reads as, so it cannot be mapped to another IRI either.
     if (escaped || key.find(':') != std::string::npos || (suffix != key && key.find('/') != std::string::npos)) key = suffix;
     const std::string type = schema.field(c)->HasMetadata() && schema.field(c)->metadata()->Contains(std::string(kMetaIriTemplate)) ? std::string()
-                                                                                                                                     : detail::JsonLdType(*schema.field(c)->type());
+                                                                                                                                    : detail::JsonLdType(*schema.field(c)->type());
     // "@vocab" and the name say it all, or there can be no term: not without a name, and not for one that is the
     // scheme of the IRIs around it. JSON-LD allows that one, but it sends some readers (rdflib) in circles.
     if ((suffix == key && type.empty()) || key.empty() || key == kDefaultVocab.substr(0, kDefaultVocab.find(':'))) continue;

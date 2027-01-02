@@ -23,9 +23,9 @@ void Expect(bool ok, const char* expression, const char* file, int line, const s
 }
 
 #define CHECK(expression) Expect(static_cast<bool>(expression), #expression, __FILE__, __LINE__)
-#define CHECK_EQ(actual, expected)                                                                 \
-  do {                                                                                             \
-    const std::string a_(actual), e_(expected);                                                    \
+#define CHECK_EQ(actual, expected)                                                                             \
+  do {                                                                                                         \
+    const std::string a_(actual), e_(expected);                                                                \
     Expect(a_ == e_, #actual " == " #expected, __FILE__, __LINE__, "got      " + a_ + "\n    expected " + e_); \
   } while (false)
 
@@ -147,7 +147,8 @@ void TestValues() {
 
   // No member of an object hides another one.
   const auto twice = arrow::StructArray::Make({Array(arrow::int8(), "[1]"), Array(arrow::int8(), "[2]"), Array(arrow::int8(), "[3]")},
-                                              arrow::FieldVector{field("k", arrow::int8()), field("k", arrow::int8()), field("k_2", arrow::int8())}).ValueOrDie();
+                                              arrow::FieldVector{field("k", arrow::int8()), field("k", arrow::int8()), field("k_2", arrow::int8())})
+                         .ValueOrDie();
   CHECK_EQ(Json(*twice), R"({"k":1,"k_3":2,"k_2":3})");
   CHECK_EQ(AllJson(*Array(arrow::map(arrow::utf8(), arrow::int8()), R"([[["a", 1], ["b", 2]], [["a", 1], ["a", 2]], [], null])")),
            R"({"a":1,"b":2} [{"key":"a","value":1},{"key":"a","value":2}] {} null)");
@@ -506,9 +507,10 @@ void TestFramedEntities() {
   CHECK((FieldNamesInside(*field_names_schema, {"_@json", "_@payload"}) ==
          std::vector<std::string>{"_@context", "id", "id_2", "_@json", "visible", "inside"}));
   const auto duplicated = arrow::StructArray::Make({Array(arrow::int8(), "[1]"), Array(arrow::int8(), "[2]")},
-      arrow::FieldVector{arrow::field("id", arrow::int8()), arrow::field("id", arrow::int8())}).ValueOrDie();
+                                                   arrow::FieldVector{arrow::field("id", arrow::int8()), arrow::field("id", arrow::int8())})
+                              .ValueOrDie();
   const auto alias_schema = arrow::schema({arrow::field("s", duplicated->type())},
-      arrow::key_value_metadata({"jsonld:context"}, {R"({"@vocab":"urn:x:","id_2":"@id"})"}));
+                                          arrow::key_value_metadata({"jsonld:context"}, {R"({"@vocab":"urn:x:","id_2":"@id"})"}));
   CHECK(DecodeFramedEntities(*arrow::RecordBatch::Make(alias_schema, 1, {duplicated})).status().message().find("field 'id_2' @id") != std::string::npos);
   const auto keyed = arrow::map(arrow::utf8(), arrow::list(inner));
   const auto names = arrow::RecordBatch::Make(
@@ -611,7 +613,8 @@ void TestFramedEntities() {
   // What the context cannot say of a column, because it has no term or because it depends on the row, is said with each value.
   const auto either = arrow::DenseUnionArray::Make(*Array(arrow::int8(), "[0, 1, 2, 3]"), *Array(arrow::int32(), "[0, 0, 0, 0]"),
                                                    {Array(arrow::list(arrow::int8()), "[[3, 1, 3]]"), Array(arrow::utf8(), R"(["a"])"), Array(arrow::float64(), "[NaN]"), Array(arrow::int8(), "[5]")},
-                                                   std::vector<std::string>{"l", "s", "f", "i"}).ValueOrDie();
+                                                   std::vector<std::string>{"l", "s", "f", "i"})
+                          .ValueOrDie();
   const auto in_place = arrow::RecordBatch::Make(arrow::schema({arrow::field("urn", arrow::int64()), arrow::field("", arrow::list(arrow::int8())), arrow::field("either", either->type())}), 4,
                                                  {Array(arrow::int64(), "[1152921504606846976, 5, null, null]"), Array(arrow::list(arrow::int8()), "[[2, 2], null, null, []]"), either});
   const std::string integer = R"({"@type":"http://www.w3.org/2001/XMLSchema#integer","@value":)", nan = R"({"@type":"http://www.w3.org/2001/XMLSchema#double","@value":"NaN"})";
@@ -797,8 +800,7 @@ void TestRdfQuads() {
     const auto statements_schema = arrow::schema({arrow::field("subject", arrow::utf8()), arrow::field("predicate", arrow::utf8()),
                                                   arrow::field("object", arrow::utf8()), arrow::field("object_datatype", arrow::utf8())},
                                                  arrow::key_value_metadata({"jsonld:layout"}, {"rdf_quads"}));
-    const auto statements = arrow::RecordBatch::Make(statements_schema, 10, {subjects.Finish().ValueOrDie(), predicates.Finish().ValueOrDie(),
-                                                                              objects.Finish().ValueOrDie(), datatypes.Finish().ValueOrDie()});
+    const auto statements = arrow::RecordBatch::Make(statements_schema, 10, {subjects.Finish().ValueOrDie(), predicates.Finish().ValueOrDie(), objects.Finish().ValueOrDie(), datatypes.Finish().ValueOrDie()});
     mcp::jsonld_arrow::DecodeReport measured;
     DecodeOptions bounded;
     bounded.max_rows = 100;

@@ -398,7 +398,7 @@ enum class Layouts {
 };
 
 inline Layouts LayoutsFor(Dialect dialect) {
-  return dialect == Dialect::kDuckDb ? Layouts::kDuckDb : dialect == Dialect::kPostgres ? Layouts::kPostgres : Layouts::kPlain;
+  return dialect == Dialect::kDuckDb ? Layouts::kDuckDb : (dialect == Dialect::kPostgres ? Layouts::kPostgres : Layouts::kPlain);
 }
 
 /// The name that PostgreSQL has for a type its driver does not know. It hands those out as PostgreSQL sends them.
@@ -721,9 +721,9 @@ inline std::shared_ptr<arrow::DataType> TypeForPostgres(const std::shared_ptr<ar
   const std::string extension = from->id() == Type::EXTENSION ? static_cast<const arrow::ExtensionType&>(*from).extension_name() : std::string();
   const auto converted = [&]() -> std::shared_ptr<arrow::DataType> { return Convertible(*from, to) ? to.GetSharedPtr() : nullptr; };
   if (OneOf(name, {"text", "varchar", "bpchar", "name", "citext"})) {
-    return IsPlainText(*from) || extension == "arrow.json" ? from : Convertible(*from, *arrow::utf8()) ? arrow::utf8() : nullptr;
+    return IsPlainText(*from) || extension == "arrow.json" ? from : (Convertible(*from, *arrow::utf8()) ? arrow::utf8() : nullptr);
   }
-  if (name == "json" || name == "jsonb") return extension == "arrow.json" ? from : IsPlainText(*from) ? arrow::extension::json(from) : nullptr;
+  if (name == "json" || name == "jsonb") return extension == "arrow.json" ? from : (IsPlainText(*from) ? arrow::extension::json(from) : nullptr);
   if (name == "uuid") {
     if (IsPlainText(*from)) return arrow::extension::uuid();
     return extension == "arrow.uuid" || (from->id() == Type::FIXED_SIZE_BINARY && from->byte_width() == 16) ? from : nullptr;
@@ -750,12 +750,12 @@ inline std::shared_ptr<arrow::DataType> TypeForPostgres(const std::shared_ptr<ar
   if (OneOf(name, {"int2", "int4", "int8", "float4", "float8"})) return from->Equals(to) ? from : converted();
   if (name.starts_with("_") && arrow::is_list_like(to.id()) && arrow::is_list_like(from->id()) && from->id() != Type::MAP) {
     const auto item = TypeForPostgres(from->field(0)->type(), name.substr(1), modifier, *to.field(0)->type());
-    return item == nullptr ? nullptr : item->Equals(*from->field(0)->type()) ? from : arrow::list(item);
+    return item == nullptr ? nullptr : (item->Equals(*from->field(0)->type()) ? from : arrow::list(item));
   }
   if (name.starts_with("unnamed<")) return from;  // PostgreSQL checks what it gets
   // An enum is read as text, and a domain as the type that it is made of.
   if (name != "money" && to.id() != Type::EXTENSION && !IsPlainBinary(to)) {
-    return IsPlainText(to) ? TypeForPostgres(from, "text", -1, to) : from->Equals(to) ? from : converted();
+    return IsPlainText(to) ? TypeForPostgres(from, "text", -1, to) : (from->Equals(to) ? from : converted());
   }
   // Values that PostgreSQL handed out itself in its own format (inet, ranges) can go back to where they fit.
   return IsPlainBinary(*from) ? from : nullptr;
@@ -771,7 +771,7 @@ inline std::shared_ptr<arrow::DataType> TypeForOthers(const std::shared_ptr<arro
   const auto given = NormalizedType(from), wanted = NormalizedType(to);
   if (arrow::is_list_like(given->id()) && arrow::is_list_like(wanted->id()) && given->id() != Type::MAP && wanted->id() != Type::MAP) {
     const auto of = given->field(0)->type(), item = TypeForOthers(of, wanted->field(0)->type());
-    return item == nullptr ? nullptr : item->Equals(*of) ? from : arrow::list(item);
+    return item == nullptr ? nullptr : (item->Equals(*of) ? from : arrow::list(item));
   }
   if ((given->id() == Type::STRUCT && wanted->id() == Type::STRUCT) || (given->id() == Type::MAP && wanted->id() == Type::MAP)) {
     // DuckDB puts fields where their names are, whatever the case of the letters. One that the column does not have it
@@ -1223,7 +1223,7 @@ class IngestStreamAdapter final : public arrow::RecordBatchReader {
       if (plan->empty[at]) {
         // Nulls fit everywhere, in a type that the driver can write there. It reads a numeric as text, and cannot write one from text.
         const auto number = arrow::decimal128(38, 0);
-        type = postgres == "numeric" ? number : postgres == "_numeric" ? arrow::list(number) : NormalizedType(column->type(), plan->layouts);
+        type = postgres == "numeric" ? number : (postgres == "_numeric" ? arrow::list(number) : NormalizedType(column->type(), plan->layouts));
       } else {
         // What was text before it was made a decimal is text again for a text column.
         ARROW_ASSIGN_OR_RAISE(type, detail::TypeForColumn(detail::IsPlainText(*column->type()) ? plan->types[at] : field->type(), *column, dialect));
@@ -1395,7 +1395,8 @@ inline std::shared_ptr<arrow::Schema> TableThatIsThere(Connection& connection, c
     named.catalog.reset();
     const std::string found = connection.TextOf(
         "with recursive c as (select a.attnum as at, a.attname as name, a.atttypid as type, a.atttypmod as mod, t.relnamespace as within from pg_catalog.pg_attribute a "
-        "join pg_catalog.pg_class t on t.oid = a.attrelid where a.attrelid = pg_catalog.to_regclass(" + QuotedText(QualifiedName(named, options.table, dialect), dialect) +
+        "join pg_catalog.pg_class t on t.oid = a.attrelid where a.attrelid = pg_catalog.to_regclass(" +
+        QuotedText(QualifiedName(named, options.table, dialect), dialect) +
         ") and a.attnum > 0 and not a.attisdropped union all select c.at, c.name, y.typbasetype, case when c.mod < 0 then y.typtypmod else c.mod end, c.within from c "
         "join pg_catalog.pg_type y on y.oid = c.type where y.typtype = 'd') select n.nspname || chr(30) || string_agg(c.name || chr(31) || case y.typtype when 'e' then 'text' "
         "else y.typname end || chr(31) || c.mod, chr(30) order by c.at) from c join pg_catalog.pg_type y on y.oid = c.type join pg_catalog.pg_namespace n on n.oid = c.within "
@@ -1413,7 +1414,8 @@ inline std::shared_ptr<arrow::Schema> TableThatIsThere(Connection& connection, c
         (duckdb ? "select string_agg(column_name, chr(31)) from information_schema.columns where is_generated = 'ALWAYS' and table_catalog = " +
                       within(options.catalog, "current_database()") + " and table_schema = " + within(options.db_schema, "current_schema()") + " and lower(table_name) = lower("
                 : "select cast(group_concat(column_name separator '\x1f') as char) from information_schema.columns where generation_expression <> '' and table_schema = " +
-                      within(options.catalog, "database()") + " and table_name = (") + QuotedText(options.table, dialect) + ")");
+                      within(options.catalog, "database()") + " and table_name = (") +
+        QuotedText(options.table, dialect) + ")");
     for (const std::string& name : parts(found, '\x1f')) more[name] = {{kGenerated, "true"}};
   }
   if (table == nullptr || more.empty()) return table;
@@ -1497,8 +1499,10 @@ class MySqlTables {
 
   /// The engine of the table that is written to, if it has no transactions. Empty for any other.
   std::string EngineWithoutTransactions() {
-    return connection_->TextOf("select t.engine from information_schema.tables t join information_schema.engines e on e.engine = t.engine where e.transactions <> 'YES' and "
-                               "t.table_schema = " + Within() + " and t.table_name = " + QuotedText(options_.table, Dialect::kMySql));
+    return connection_->TextOf(
+        "select t.engine from information_schema.tables t join information_schema.engines e on e.engine = t.engine where e.transactions <> 'YES' and "
+        "t.table_schema = " +
+        Within() + " and t.table_name = " + QuotedText(options_.table, Dialect::kMySql));
   }
 
  private:
@@ -1508,7 +1512,8 @@ class MySqlTables {
   /// How many tables have that name: "0" or "1". Empty if it cannot be told.
   std::string Tables(const std::string& name) {
     return Working() ? connection_->TextOf("select cast(count(*) as char) from information_schema.tables where table_schema = " + Within() + " and table_name = " +
-                                           QuotedText(name, Dialect::kMySql)) : std::string();
+                                           QuotedText(name, Dialect::kMySql))
+                     : std::string();
   }
 
   arrow::Status PutBack() {

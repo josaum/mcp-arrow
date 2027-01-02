@@ -1,0 +1,59 @@
+# Changelog
+
+What changed for the people who use the three packages of this repository: the C++ server (`cpp/`), the Python package (`python/`) and the TypeScript package (`src/`). The form is that of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Every line names its package and its pull request.
+
+A pull request that changes what a user or an operator sees adds its line under "Unreleased", in the same pull request. "Changed" is for what can break a setup that worked, and says what to do about it. Changes to tests, to CI and to the inside of a program need no line.
+
+This file starts after commit `842f123` (2026-12-31). The Python and TypeScript packages and the data plane were here by then, at 2.3.0. A release gives "Unreleased" the version and the date, and the three packages have that version together.
+
+The envelope of the data plane has a version of its own, 1.0.0 ([docs/data-plane.md](docs/data-plane.md)). A change to it is named as such under "Changed".
+
+## [Unreleased]
+
+### Added
+
+- cpp: `arrow_mcp_server`, one C++ program that is an MCP server on stdin and stdout. It puts databases and object storage behind the handles of this repository, with the tools `query_database`, `scan_object_storage`, `ingest_arrow_handle` and `export_handle_jsonld`. python, ts: a small result carries its envelope as well as its rows, so that its handle can be passed to another server ([#1])
+- cpp: `--memory-limit`, one limit in bytes for the whole process. 256 MiB of it are set aside for the process itself, and `--max-held-bytes` and `--max-result-bytes` share the rest ([#9])
+- cpp: `query_handles` runs one SQL statement over any number of earlier results, wherever they came from. python, ts: the clients find a handle of another server inside an argument as well, which is where `query_handles` has them ([#14])
+- cpp: `scan_object_storage` reads Arrow streams as well as Arrow files. A stream that ends without an end marker is said to be one, and several streams in one file are one table when they have the same columns ([#15])
+- cpp: an architecture document, `cpp/ARCHITECTURE.md` ([#7])
+- site: a landing page, badges in the README, and deployment to GitHub Pages (`41e0b77`, which was pushed to `main` without a pull request)
+- all: the project is licensed under Apache 2.0 ([#12])
+
+### Changed
+
+- cpp: **the server opens only what is listed.** Started without `--allow`, it opens only databases in memory. Before, it opened every database and path that its process could reach. A setup without `--allow` needs `--allow` for its sources, or `--allow '*'` ([#4])
+- cpp: a directory is scanned as a whole only if it was listed with `/` at its end. To scan one that was listed without it, list it with the `/` ([#5])
+- cpp: a path that is given to `--allow` from where the server is started may have no `..` in it. The server stops at start and says so: write the path without it ([#5])
+- ts: `rowsFromTable` gives the keys of a map as text, and nested lists and structs as the Python client does. A decimal or a timestamp inside a union is read by the place of its value, where it came as digits or with a fraction ([#1])
+- cpp: **the process stays within one budget**, which `--max-held-bytes` and `--max-result-bytes` make together. What does not fit is refused, and is not queued. A question that runs out of memory is an error, where it used to answer with its first rows. The defaults are larger, 8 GiB in all on every machine: one with less memory, or a container with a lower limit, needs `--memory-limit` ([#9])
+- cpp: DuckDB gets a share of the budget and writes nothing to disk, so a large sort fails. SQL that names `memory_limit`, `max_memory` or `temp_directory` and has `SET`, `RESET` or `PRAGMA` anywhere is refused. A DuckDB profile with `lock_configuration` has to set `memory_limit` and `temp_directory` itself, or it is refused. SQLite has 64 MB for all its connections ([#9])
+- cpp: a JSON-RPC batch has at most 4,096 messages, its answers count as memory, and tool calls that wait or run may have 64 MiB of messages in all ([#9])
+- cpp: what CSV files and long answers take counts against the budget. A large CSV file needs a `--max-held-bytes` of about 10 MB or more: with less it is refused, where it used to be read without being counted. If there is no room for the rows of an answer, a question is refused ([#10])
+- cpp: in `query_handles`, a `numeric` of PostgreSQL is a decimal where every value of the column is a number that one decimal holds. It was text, and as text `MIN` of 2 and 10 was "10". Text that meets such a decimal in the SQL, a number in quotes or a column of text, becomes the decimal's type where the two are compared or joined, and is rounded to it or refused; in a `UNION` the decimal becomes text. Write numbers without quotes, and cast a column of text ([#15])
+- cpp: the server says 2.3.0 for its version, in `--version` and to its clients, which is the version of the repository. It said 0.1.0 ([#22])
+
+### Fixed
+
+- cpp: what three readers reproduced in the server as it was merged. Among it: a Parquet row group without rows is not read any more, where Arrow ended the process over one whose column is a dictionary of an extension type. A call that is cancelled keeps no handle. A table of small batches goes over Flight batch by batch, and not a few rows a message. A JSON-LD context that makes a keyword of a column is refused: readers gave up on such documents, or dropped statements without a word. ts: a timestamp was read up to 1 ms forward, and a dictionary with 64-bit indices threw. The pull request has the whole list ([#5])
+- python: the client takes unions and tables without rows. The data plane puts its sockets in `/tmp` when the temporary directory is too deep for the path of a Unix socket, where it offered no shared memory at all ([#1])
+- cpp: the keys of a JSON-LD map are not read as properties. The English text of a map by language was refused as "not an IRI" ([#6])
+- cpp: the server ended when some columns of an Arrow file with some hundred record batches were read for a few rows, after a few such scans ([#15])
+- cpp: the server ended on a table whose numeric column declares no digits at all, which a file can claim ([#15])
+- cpp: a result that was cut inside a batch kept the whole batch where a column has views, and did not count it ([#15])
+- docs: the READMEs say what the server does now ([#8])
+- site: three claims on the landing page were wrong or left something out ([#11])
+
+[#1]: https://github.com/josaum/mcp-arrow/pull/1
+[#4]: https://github.com/josaum/mcp-arrow/pull/4
+[#5]: https://github.com/josaum/mcp-arrow/pull/5
+[#6]: https://github.com/josaum/mcp-arrow/pull/6
+[#7]: https://github.com/josaum/mcp-arrow/pull/7
+[#8]: https://github.com/josaum/mcp-arrow/pull/8
+[#9]: https://github.com/josaum/mcp-arrow/pull/9
+[#10]: https://github.com/josaum/mcp-arrow/pull/10
+[#11]: https://github.com/josaum/mcp-arrow/pull/11
+[#12]: https://github.com/josaum/mcp-arrow/pull/12
+[#14]: https://github.com/josaum/mcp-arrow/pull/14
+[#15]: https://github.com/josaum/mcp-arrow/pull/15
+[#22]: https://github.com/josaum/mcp-arrow/pull/22

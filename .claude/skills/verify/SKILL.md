@@ -12,14 +12,17 @@ cmake -S cpp -B cpp/build -G Ninja && ninja -C cpp/build arrow_mcp_server
 ```
 
 Other builds go into directories of their own: `-DARROW_MCP_SANITIZE=ON`, `-DARROW_MCP_COVERAGE=ON`,
-`-DARROW_MCP_WERROR=ON`, `-DCMAKE_CXX_COMPILER=clang++-18`. After editing a source while it compiles,
+`-DARROW_MCP_WERROR=ON`, `-DCMAKE_CXX_COMPILER=clang++-18`. CI builds every job with `-DARROW_MCP_WERROR=ON`, so a
+warning that passes here fails there: build with it once before a push. After editing a source while it compiles,
 `touch` it and build again: ninja can take the stale binary for current.
 
 ## Start and drive
 
 The server is a process that reads one JSON-RPC message per line on stdin and answers on stdout. It needs
 `ADBC_DRIVER_PATH` to point at installed drivers (`dbc install sqlite` is enough for the calls below). Started
-without `--allow` it opens only databases in memory; give it `--allow <path>/` or `--allow '*'` for anything else.
+without `--allow` it opens only databases in memory, `sqlite://` and `duckdb://`. A list replaces that: with
+`--allow <path>/` alone those two are refused as well. A flow that needs a file and a database in memory has both in its
+list, `--allow <path>/ --allow sqlite://:memory:`, and uses that name as the URI. `--allow '*'` opens everything.
 
 ```bash
 export ADBC_DRIVER_PATH=<directory with the drivers>
@@ -55,6 +58,17 @@ Flows worth driving:
 
 ## CI
 
-`.github/workflows/build.yml` runs on every push. To see a change to it working, read the run:
-`gh api "repos/<owner>/<repo>/actions/runs?head_sha=<sha>"`, then the jobs and their logs. A green job is not
-proof that a step did its work: read the step's own output (the coverage step prints `TOTAL … %`).
+`.github/workflows/build.yml` runs for every pull request, on the result of merging it into `main`, and for each commit of `main`. It also runs every Monday, and when it is started by hand. A branch without a pull request gets no run: open the pull request, as a draft if it is not ready.
+
+The job `ci` stands for the whole run: it passes only when every other job has passed, and the summary of the run has the result of each. When a pull request may be merged is in `CONTRIBUTING.md`. A head commit can be without `ci` for three reasons: the pull request conflicts with `main`, the message of the commit has `[skip ci]`, or the Copilot cloud agent pushed it and the run waits for "Approve and run workflows" on the pull request.
+
+The job `lint` runs the hooks of `.pre-commit-config.yaml`, and the job `docs` runs `scripts/check_docs.py`. Run both before a push, so that CI is not the first to say it:
+
+```bash
+uvx pre-commit@4.7.0 run --all-files   # after `npm ci`: one hook is the project's TypeScript compiler
+python3 scripts/check_docs.py
+```
+
+One of the hooks, actionlint, checks the shell of `run:` steps only where `shellcheck` is installed. The runners of GitHub have it. On another machine it is installed once, with `uv tool install shellcheck-py==0.12.0.1`.
+
+To see a change to a workflow working, read the run: `gh api "repos/<owner>/<repo>/actions/runs?head_sha=<sha>"`, with the last commit of the pull request's branch, then the jobs and their logs. A green job is not proof that a step did its work: read the step's own output (the coverage step prints `TOTAL … %`). `.github/workflows/release.yml` runs only for a tag `vX.Y.Z`, so a change to it is not seen working before the next release.

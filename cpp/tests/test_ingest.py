@@ -288,7 +288,7 @@ def test_a_load_that_waits_can_be_cancelled(server, tmp_path, pg):
     handle = hold(server, numbers(10), tmp_path / "n.arrow")
     pg("drop table if exists locked")
     pg("create table locked as select 1::bigint as id, 'old' as name")
-    waiting = lambda: pg("select count(*) as n from pg_stat_activity where wait_event_type = 'Lock' and query like 'COPY%locked%'").to_pylist()[0]["n"]  # noqa: E731
+    waiting = lambda: pg("select count(*) as n from pg_stat_activity where wait_event_type = 'Lock' and query like 'COPY%locked%'").to_pylist()[0]["n"]
     with dbapi.connect(pg.uri) as somebody, somebody.cursor() as cursor:
         cursor.execute("lock table locked")
         load = server.post("tools/call", {"name": "ingest_arrow_handle", "arguments": {"handleId": handle, "uri": pg.uri, "table": "locked", "mode": "append"}})

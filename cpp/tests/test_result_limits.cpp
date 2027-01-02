@@ -34,12 +34,12 @@ using mcp::results::Origin;
 
 int g_failures = 0;
 
-#define CHECK(condition)                                                          \
-  do {                                                                            \
-    if (!(condition)) {                                                           \
+#define CHECK(condition)                                                                 \
+  do {                                                                                   \
+    if (!(condition)) {                                                                  \
       std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #condition); \
-      ++g_failures;                                                               \
-    }                                                                             \
+      ++g_failures;                                                                      \
+    }                                                                                    \
   } while (false)
 
 template <typename T>
@@ -130,7 +130,7 @@ void TestLedger() {
   }
   {
     const auto empty = OneColumn("n", arrow::MakeArray(arrow::ArrayData::Make(
-        arrow::int64(), 0, {nullptr, arrow::SliceBuffer(batch->column_data(0)->buffers[1], 0, 0)}, 0)));
+                                          arrow::int64(), 0, {nullptr, arrow::SliceBuffer(batch->column_data(0)->buffers[1], 0, 0)}, 0)));
     BufferLedger pieces, roots(true);
     CHECK(pieces.Add(*empty) == 0);
     CHECK(roots.Add(*empty) == 8000 && roots.Remove(*empty) == 8000);
@@ -603,7 +603,8 @@ void TestTakingOver() {
     Collector collector({kNoLimit, 64}, &pool, Origin::kDriver, std::make_shared<Counted>());
     CHECK(collector.Add(twice) && pool.bytes_allocated() == 64);
     const auto odd = MUST(mcp::results::TakeOver(Foreign(*arrow::RecordBatch::Make(arrow::schema({arrow::field("a", arrow::int8()), arrow::field("b", arrow::int64())}), 3,
-                                                                                 {MUST(arrow::json::ArrayFromJSONString(arrow::int8(), "[1, 2, 3]")), Numbers(0, 3)->column(0)})), &pool));
+                                                                                   {MUST(arrow::json::ArrayFromJSONString(arrow::int8(), "[1, 2, 3]")), Numbers(0, 3)->column(0)})),
+                                                 &pool));
     for (const auto& column : odd->column_data()) CHECK(column->buffers[1]->address() % 64 == 0);
   }
   {  // partitions count what stays with the driver while they are read, once for all of them, and let go of what is not wanted

@@ -4,7 +4,6 @@ import datetime
 import decimal
 import json
 import sqlite3
-import threading
 import time
 
 import pyarrow as pa
@@ -16,7 +15,7 @@ from conftest import EXT, text_of
 from mcp import Client
 from mcp_arrow import DataClient
 from test_databases import HANDED, answers_to, numbers, until  # noqa: F401
-from test_limits import peer  # noqa: F401: a fixture
+from test_limits import peer  # noqa: F401 - a fixture
 from test_server_dataplane import stdio
 
 RELEASE = "io.github.josaum/arrow/release"
@@ -60,7 +59,7 @@ def test_it_reaches_nothing_but_its_tables(start, tmp_path):
     (tmp_path / "secret.csv").write_text("a\n1\n")
     server = start()
     tables = {"t": of_sql(server, "select 1 as a union all select 2")}
-    refused = lambda sql: server.refused("query_handles", {"tables": tables, "sql": sql})  # noqa: E731
+    refused = lambda sql: server.refused("query_handles", {"tables": tables, "sql": sql})
     for sql in (f"select * from '{tmp_path}/secret.csv'", f"copy t to '{tmp_path}/out.csv'", f"attach '{tmp_path}/other.db' as other", "install httpfs"):
         assert "disabled by configuration" in refused(sql), sql
     assert "Cannot enable external access" in refused("set enable_external_access = true")
@@ -74,7 +73,7 @@ def test_it_reaches_nothing_but_its_tables(start, tmp_path):
 
 def test_what_is_wrong_with_a_question(server):
     handle = of_sql(server, "select 1 as customer")
-    refused = lambda **arguments: server.refused("query_handles", {"tables": {"t": handle}, "sql": "select 1", **arguments})  # noqa: E731
+    refused = lambda **arguments: server.refused("query_handles", {"tables": {"t": handle}, "sql": "select 1", **arguments})
     assert 'Candidate bindings: "customer"' in refused(sql="select custmer from t")
     for tables in ({}, [], "t", None):
         assert "'sql' and 'tables' are required" in refused(tables=tables)
@@ -283,7 +282,7 @@ def test_numbers_that_were_text_work_as_numbers(server, tmp_path):
     numerics(tmp_path / "c.arrow", n=["1", "0.12345678901234567890"])
     numerics(tmp_path / "big.arrow", n=["9000000000000000000000000000"] * 20)
     a, b, c, big = (keep(server, "scan_object_storage", {"uri": str(tmp_path / f"{name}.arrow")}) for name in ("a", "b", "c", "big"))
-    ask = lambda sql, **tables: rows_of(server.ok("query_handles", {"tables": tables, "sql": sql}))  # noqa: E731
+    ask = lambda sql, **tables: rows_of(server.ok("query_handles", {"tables": tables, "sql": sql}))
     assert ask("select typeof(n) as n, typeof(r) as r, typeof(m) as m from a limit 1", a=a) == [{"n": "DECIMAL(13,1)", "r": "DECIMAL(20,20)", "m": "DECIMAL(4,2)"}]
     assert ask("select (n * n * n)::varchar as cube from a where n in (1000, 2.5) order by n", a=a) == [{"cube": "15.625"}, {"cube": "1000000000.000"}]
     assert ask("select coalesce(r, m)::varchar as both from a where r is not null or m is not null order by 1", a=a) == [{"both": "0.33333333333333333333"}, {"both": "12.50000000000000000000"}]
@@ -318,7 +317,7 @@ def test_numbers_that_were_text_work_as_numbers(server, tmp_path):
 
 def test_numerics_that_a_file_declares_wrongly(server, tmp_path):
     """What a file says of its columns need not be so. No digits at all are no decimal, and ended the server; PostgreSQL itself has scales that other decimals have not."""
-    typmod = lambda precision, scale: ((precision << 16) | (scale & 0x7FF)) + 4  # noqa: E731
+    typmod = lambda precision, scale: ((precision << 16) | (scale & 0x7FF)) + 4
     for name, declared, values, kind in (("none", typmod(0, 0), ["1", "22"], "DECIMAL(2,0)"), ("none-too", 65539, ["1", "22"], "DECIMAL(2,0)"), ("below", typmod(5, -2), ["12300", "-500"], "DECIMAL(5,0)"),
                                          ("above", typmod(3, 5), ["0.00123"], "DECIMAL(5,5)"), ("narrow", typmod(3, 1), ["12345.5"], "DECIMAL(6,1)"), ("right", typmod(12, 2), ["1.50", "-3.00"], "DECIMAL(12,2)")):
         numerics(tmp_path / f"{name}.arrow", declared, n=values)

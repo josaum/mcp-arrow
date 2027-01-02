@@ -1,0 +1,78 @@
+name: Release
+# A tag vX.Y.Z on a commit of main becomes the draft of a release, with the wheels that this very run built and tested.
+# It stops there: the owner of the repository reads the draft and publishes it. Once it is published a release here can
+# not be changed, and its number can not be used again. The tag is pushed with git, and in no other way.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+# Two runs for one tag wait for each other, and the second finds the draft of the first.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+# Actions are named by the commit that was run and read, with its tag beside it, as in build.yml.
+jobs:
+  # Before forty runner-minutes are spent: the tag is the version that the files name, and its commit is on main.
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, fetch-depth: 0 }  # all of the history, to see whether main has this commit
+      # The Node that the runner comes with is enough for one test that reads files, and nothing is set up or cached.
+      - run: npm ci
+      # test/repository.test.ts holds every file that has a version to the one of package.json, and the tag to it as
+      # well. The step after it says the second half again, so that a release does not rest on one test being there.
+      - run: npx vitest run test/repository.test.ts
+      - name: The tag is the version of package.json
+        run: test "$GITHUB_REF_NAME" = "v$(jq -r .version package.json)"
+      - name: The commit of the tag is on main
+        run: git merge-base --is-ancestor HEAD origin/main
+
+  # All of build.yml, as for a pull request. It can only read, here as there.
+  build:
+    needs: check
+    uses: ./.github/workflows/build.yml  # zizmor: ignore[self-repository] actionlint 1.7.12 takes the newer `$/` for a mistake
+    permissions:
+      contents: read
+
+  # The one job that is handed a token that can write. It checks nothing out and runs no code of the repository.
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write  # to create the draft and attach the wheels to it
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { pattern: wheels-*, path: dist, merge-multiple: true }
+      # The step above takes every artifact of the run whose name begins with "wheels-". What goes into a release is a
+      # wheel of this package, and of the version that was tagged.
+      - name: The wheels are of the version that was tagged
+        run: |
+          ls dist/*.whl > /dev/null
+          for wheel in dist/*; do
+            case "$(basename "$wheel")" in
+              "mcp_arrow-${GITHUB_REF_NAME#v}-"*.whl) ;;
+              *) echo "::error::$wheel is no wheel of mcp_arrow ${GITHUB_REF_NAME#v}"; exit 1 ;;
+            esac
+          done
+      # A second run for one tag would make a second draft beside the first.
+      - name: The tag has no release and no draft yet
+        run: |
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$GITHUB_REF_NAME" <<<"$tags"; then
+            echo "::error::$GITHUB_REF_NAME has a release or a draft already. Delete the draft on the page of the releases, and run this job again."
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+      # A draft can be changed and deleted. If this step fails after the draft is there, delete the draft on the page of
+      # the releases and run the job again.
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes dist/*.whl
+        env:
+          GH_TOKEN: ${{ github.token }}

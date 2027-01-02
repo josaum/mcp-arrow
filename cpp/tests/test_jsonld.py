@@ -199,7 +199,7 @@ def test_subjects_types_and_a_context(server):
             (ada, "http://schema.org/born", "1815-12-10", XSD + "date"), (ada, "http://schema.org/name", "Ada Lovelace", XSD + "string")} <= {quad[1:] for quad in found}
     assert len(found) == 6 + 4 + 2
 
-    # The table itself carries what it means, so any holder of it can say the same: the keys of docs/data-plane.md's JSON-LD section.
+    # The table itself carries what it means, so any holder of it can say the same: the keys that the top of cpp/include/jsonld_arrow.hpp lists.
     metadata = {key.decode(): value.decode() for key, value in held_schema(held).metadata.items()}
     canonical = json.dumps(CONTEXT, sort_keys=True, separators=(",", ":"), ensure_ascii=False)  # RFC 8785, for a context like this one
     assert metadata == {"jsonld:layout": "framed_entities", "jsonld:subject_template": "https://example.org/{+dept}/people/{id}{#name}", "jsonld:type": "Person",
@@ -291,7 +291,7 @@ def test_a_description_that_does_not_fit_does_not_undo_the_statement(server, tmp
                             ({"sql": "select 1 as id", "jsonldSubjectTemplate": "customer/{id}"}, "Start it with one, as in https://example.org/{id}."),
                             ({"sql": "select 1 as id", "jsonldType": "Sales Order"}, "jsonldType has a space or another character that no IRI has")]:
         result = server.ok("query_database", {"uri": "sqlite://", **arguments})
-        assert f"It is held without the JSON-LD description, which does not fit it: " in text_of(result) and says in text_of(result)
+        assert "It is held without the JSON-LD description, which does not fit it: " in text_of(result) and says in text_of(result)
         assert not any(key.startswith(b"jsonld:") for key in held_schema(result).metadata or {})  # none of it, rather than the half that fits
 
     db = tmp_path / "orders.db"

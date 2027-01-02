@@ -119,7 +119,13 @@ struct BudgetScope {
 
 // ---------------------------------------------------------------- JSON rows -> columns
 
-enum class Kind : uint8_t { kNone, kBool, kInt, kFloat, kText };
+enum class Kind : uint8_t {
+  kNone,
+  kBool,
+  kInt,
+  kFloat,
+  kText
+};
 
 struct ColumnPlan {
   Kind kind = Kind::kNone;

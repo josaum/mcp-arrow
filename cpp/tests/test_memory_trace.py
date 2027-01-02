@@ -18,7 +18,7 @@ import pytest
 import memory_profile
 from conftest import SIZES_TELL
 from test_databases import has_open, numbers, until
-from test_limits import HANDED, peer  # noqa: F401: a fixture
+from test_limits import HANDED, peer  # noqa: F401 - a fixture
 
 RELEASE = "io.github.josaum/arrow/release"
 
@@ -62,7 +62,7 @@ def test_the_server_says_where_its_memory_is(start, tmp_path):
     # Asked to, it gives back what the allocators keep, and says that it has.
     for done, what in enumerate(("arrow", "arrow-used", "malloc", "all"), 1):
         Path(f"{trace}.release").write_text(what)
-        until(lambda: last(trace)["released"] == done)  # noqa: B023
+        until(lambda: last(trace)["released"] == done)
         assert not Path(f"{trace}.release").exists()
 
 
@@ -207,7 +207,7 @@ def test_rows_of_a_batch_that_the_result_has_already(start, tmp_path):
     with pa.ipc.new_file(tmp_path / "large.arrow", table.schema) as writer:
         writer.write_table(table)
     server = start("--max-result-bytes", 256_000_000)
-    scan = lambda **wanted: server.ok("scan_object_storage", {"uri": str(tmp_path / "large.arrow"), "previewRows": 0, **wanted})["structuredContent"]  # noqa: E731
+    scan = lambda **wanted: server.ok("scan_object_storage", {"uri": str(tmp_path / "large.arrow"), "previewRows": 0, **wanted})["structuredContent"]
     whole = scan()
     assert whole["rowCount"] == rows and whole["truncated"] is False
     for wanted in ({"maxRows": 131_071}, {"maxRows": 196_607}, {"maxRows": 131_071, "columns": ["sv"]}, {"maxRows": 65_537}):
@@ -260,7 +260,7 @@ def test_shared_memory_counts_until_it_is_unmapped(start, tmp_path):
     slow.close()
 
 
-def test_rows_of_another_server_count_during_an_export(start, tmp_path, peer):
+def test_rows_of_another_server_count_during_an_export(start, tmp_path, peer):  # noqa: F811
     """They are held until the document is written."""
     wide = pa.table({"x": pa.array([b"x" * (30 << 10)] * 1000)})
 

@@ -2,7 +2,6 @@
 
 import contextlib
 import json
-import shutil
 import socket
 import sys
 import threading
@@ -10,9 +9,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-import anyio
 import httpx2
-import polars as pl
 import pyarrow as pa
 import pyarrow.flight as fl
 import pytest
@@ -23,7 +20,7 @@ from mcp_types import CallToolResult
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "python/examples"), str(ROOT / "python/tests")]
-from demo import COLUMN_TOOLS, create_server, make_orders, orders_frame  # noqa: E402
+from demo import COLUMN_TOOLS, create_server, make_orders  # noqa: E402
 from everything import check_everything_in_mcp, create_everything  # noqa: E402
 from test_mcp_arrow import check_everything, needs_node, pair, result  # noqa: E402
 

@@ -1,0 +1,18 @@
+# clang-format 18 (the version is fixed in .pre-commit-config.yaml).
+# Google style without a line limit: a line ends where its author ended it, and nothing is joined or re-wrapped.
+# When this was written it changed 78 of the 16,053 lines of C++, and only their whitespace.
+BasedOnStyle: Google
+Standard: Latest
+ColumnLimit: 0
+DerivePointerAlignment: false
+# Includes and using-declarations stay in the order they were written in, so that formatting never moves code.
+SortIncludes: Never
+SortUsingDeclarations: Never
+AlignTrailingComments:
+  Kind: Leave
+AllowShortCaseLabelsOnASingleLine: true
+AllowShortIfStatementsOnASingleLine: AllIfsAndElse
+LambdaBodyIndentation: OuterScope
+PackConstructorInitializers: BinPack
+# A one-line enum cannot be kept without a line limit; this gives it the layout the other enums have.
+AllowShortEnumsOnASingleLine: false
