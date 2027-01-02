@@ -10,6 +10,8 @@ One file for each piece of work, named for its subject. A new one starts from [T
 
 [memory-limits.md](memory-limits.md) is older than this directory. It was written in a session's scratch directory, and was checked in after its work had been merged, so its history has no draft.
 
+[live-table.md](live-table.md) is the first that was written here before its work: a result as a table that a person can page through, sort and filter in the chat.
+
 ## Status
 
 The line under the title says the status, in one of five words.
