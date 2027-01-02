@@ -17,6 +17,7 @@ A table that a tool returns as JSON passes through the model's context: 5,000 em
 |---|---|
 | See it work without installing anything | The [live demo](https://josaum.github.io/mcp-arrow/), and its [wire inspector](https://josaum.github.io/mcp-arrow/#demo) |
 | Give a model your databases and files | [cpp/README.md](cpp/README.md): one C++ server for Linux, built from source |
+| Use the data plane with Qwen Code | [integrations/qwen-code/README.md](integrations/qwen-code/README.md) |
 | Answer with handles from your own MCP server | [docs/data-plane.md](docs/data-plane.md), and [python/README.md](python/README.md) for the Python package |
 | Carry MCP messages themselves as Arrow | [Use the transport](#use-the-transport) in TypeScript, [python/README.md](python/README.md) in Python |
 | Read the wire format of handles | [docs/data-plane.md](docs/data-plane.md) |
