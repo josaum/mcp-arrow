@@ -39,18 +39,6 @@ jobs:
       - run: npm ci
       - run: pipx run pre-commit==4.7.0 run --all-files --show-diff-on-failure
 
-  # What the documents say is compared with the repository. The script needs Python and nothing else; what needs the
-  # built server is among the server's tests.
-  docs:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with: { persist-credentials: false }
-      - run: python3 scripts/check_docs.py
-      # The check itself: what it has to let through, and what it has to find.
-      - run: python3 -m unittest discover -s scripts
-
   typescript:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -245,7 +233,7 @@ jobs:
   ci:
     name: ci
     if: ${{ always() }}
-    needs: [lint, docs, typescript, cpp-server, wheels]
+    needs: [lint, typescript, cpp-server, wheels]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}

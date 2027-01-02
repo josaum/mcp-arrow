@@ -5,8 +5,9 @@
 #
 # The first run fetches the tools from GitHub, PyPI and the Go module proxy, and Go itself where there is none; after
 # that no hook needs the network.
-# It is run by hand and not installed with `pre-commit install`: that hook puts changes that are not staged aside
-# while it runs and writes them back, so a source that was only edited has a new modification time and is built again.
+# `git config core.hooksPath .githooks`, once for each clone, runs the same command before every push. It is not
+# installed with `pre-commit install`: that hook puts changes that are not staged aside while it runs and writes them
+# back, so a source that was only edited has a new modification time and is built again. With --all-files it does not.
 #
 # Every `rev` is the commit that was read, with its tag beside it, as the workflows name their actions. It has to be
 # a commit: zizmor, one of the hooks, reads this file too and fails on a tag.
@@ -61,3 +62,19 @@ repos:
         entry: node_modules/.bin/tsc --noEmit
         pass_filenames: false
         files: \.tsx?$|^tsconfig\.json$|^package(-lock)?\.json$
+      # What the documents say is compared with the repository. It needs Python and nothing else; what needs the built
+      # server is among the server's tests.
+      - id: documents
+        name: scripts/check_docs.py
+        language: system
+        entry: python3 scripts/check_docs.py
+        pass_filenames: false
+        always_run: true
+        fail_fast: true  # the tests below start from documents that are right, and would say each fault again
+      # That check itself, which copies the documents and breaks them, and the hook in .githooks.
+      - id: scripts
+        name: the tests of scripts/ and .githooks/
+        language: system
+        entry: python3 -m unittest discover -s scripts
+        pass_filenames: false
+        always_run: true
