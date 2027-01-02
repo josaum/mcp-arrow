@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(arrow_mcp_hyperplane VERSION 2.3.0 LANGUAGES CXX)
+project(arrow_mcp_hyperplane VERSION 2.4.0 LANGUAGES CXX)
 
 # C++23 is what the code needs. C++26 is used where CMake lists it for the compiler, which takes a CMake newer
 # than 3.28 and Clang 17 or GCC 14 at least. The program is the same with either.

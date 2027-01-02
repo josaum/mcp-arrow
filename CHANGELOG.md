@@ -10,6 +10,8 @@ The envelope of the data plane has a version of its own, 1.0.0 ([docs/data-plane
 
 ## [Unreleased]
 
+## [2.4.0] - 2027-01-02
+
 ### Added
 
 - cpp: `arrow_mcp_server`, one C++ program that is an MCP server on stdin and stdout. It puts databases and object storage behind the handles of this repository, with the tools `query_database`, `scan_object_storage`, `ingest_arrow_handle` and `export_handle_jsonld`. python, ts: a small result carries its envelope as well as its rows, so that its handle can be passed to another server ([#1])
@@ -34,7 +36,7 @@ The envelope of the data plane has a version of its own, 1.0.0 ([docs/data-plane
 - cpp: a JSON-RPC batch has at most 4,096 messages, its answers count as memory, and tool calls that wait or run may have 64 MiB of messages in all ([#9])
 - cpp: what CSV files and long answers take counts against the budget. A large CSV file needs a `--max-held-bytes` of about 10 MB or more: with less it is refused, where it used to be read without being counted. If there is no room for the rows of an answer, a question is refused ([#10])
 - cpp: in `query_handles`, a `numeric` of PostgreSQL is a decimal where every value of the column is a number that one decimal holds. It was text, and as text `MIN` of 2 and 10 was "10". Text that meets such a decimal in the SQL, a number in quotes or a column of text, becomes the decimal's type where the two are compared or joined, and is rounded to it or refused; in a `UNION` the decimal becomes text. Write numbers without quotes, and cast a column of text ([#15])
-- cpp: the server says 2.3.0 for its version, in `--version` and to its clients, which is the version of the repository. It said 0.1.0 ([#22])
+- cpp: the server says the version of the repository for its own, in `--version` and to its clients. It said 0.1.0 ([#22])
 
 ### Fixed
 
