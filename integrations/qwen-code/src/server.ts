@@ -65,9 +65,11 @@ const SLICE_CAP = 500;
 
 type TargetSpec = { name: string; command: string; args?: string[]; cwd?: string; env?: Record<string, string> };
 type Target = { spec: TargetSpec; client: any; tools: any[]; error?: string };
+type ColumnInfo = { name: string; arrowType: string; nullable: boolean };
 type LocalEntry = {
   id: string; target: string; original: string | null; found: any; table: any;
-  bytes: number; remoteLive: boolean; expires: number | null; created: number; timer?: any;
+  bytes: number; remoteLive: boolean; expires: number | null; created: number;
+  columns: ColumnInfo[]; timer?: ReturnType<typeof setTimeout>;
 };
 
 const DEFAULT_TARGETS: TargetSpec[] = [{
@@ -98,6 +100,18 @@ const dataClient = new dp.DataClient({
 const targets = new Map<string, Target>();
 const locals = new Map<string, LocalEntry>();
 let counter = 0;
+let totalBytes = 0;
+
+// Arrow type ids that can never yield a number/bigint cell: arrow_stats takes
+// their null count from the cached validity bitmap and skips the value scan.
+// Anything not listed falls back to the full scan (preserves numeric behavior
+// for Int/Float/Timestamp/Date/etc.).
+const NON_NUMERIC_IDS = new Set([
+  arrow.Type.Utf8, arrow.Type.LargeUtf8, arrow.Type.Utf8View, arrow.Type.Bool,
+  arrow.Type.Binary, arrow.Type.LargeBinary, arrow.Type.FixedSizeBinary,
+  arrow.Type.Struct, arrow.Type.List, arrow.Type.LargeList, arrow.Type.FixedSizeList,
+  arrow.Type.Map, arrow.Type.Null, arrow.Type.Dictionary,
+].filter(v => v !== undefined));
 
 const errResult = (text: string) => ({ content: [{ type: 'text', text }], isError: true });
 const okJson = (value: unknown) => ({
@@ -133,6 +147,7 @@ function scheduleExtend(entry: LocalEntry) {
     try {
       const exp = await dataClient.extendLease(t.client, entry.original, 300);
       entry.expires = Date.parse(exp);
+      entry.remoteLive = true;
       scheduleExtend(entry);
     } catch {
       entry.remoteLive = false;
@@ -146,6 +161,7 @@ async function releaseLocal(id: string): Promise<boolean> {
   const e = locals.get(id);
   if (!e) return false;
   locals.delete(id);
+  totalBytes -= e.bytes;
   if (e.timer) clearTimeout(e.timer);
   if (e.remoteLive && e.original) {
     const t = targets.get(e.target);
@@ -154,13 +170,15 @@ async function releaseLocal(id: string): Promise<boolean> {
   return true;
 }
 
-function evictIfNeeded() {
-  let total = [...locals.values()].reduce((n, e) => n + e.bytes, 0);
-  const byAge = [...locals.values()].sort((a, b) => a.created - b.created);
-  for (const e of byAge) {
-    if (locals.size <= LOCAL_MAX_ENTRIES && total <= LOCAL_MAX_BYTES) break;
+function evictIfNeeded(keepId?: string) {
+  if (locals.size <= LOCAL_MAX_ENTRIES && totalBytes <= LOCAL_MAX_BYTES) return;
+  // Map insertion order is already oldest-first (created is set at insertion);
+  // no sort needed. Never evict the just-stored entry — forward would hand the
+  // model a dead handle.
+  for (const e of [...locals.values()]) {
+    if (locals.size <= LOCAL_MAX_ENTRIES && totalBytes <= LOCAL_MAX_BYTES) break;
+    if (e.id === keepId) continue;
     log(`evicting ${e.id} (${e.bytes} bytes) to stay under the bridge caps`);
-    total -= e.bytes;
     void releaseLocal(e.id);
   }
 }
@@ -173,10 +191,12 @@ function storeLocal(targetName: string, found: any, table: any): LocalEntry {
     remoteLive: Boolean(found.handle),
     expires: found.envelope ? Date.parse(found.envelope.lease.expiresAt) : null,
     created: Date.now(),
+    columns: schemaOf(table),
   };
   locals.set(id, entry);
+  totalBytes += entry.bytes;
   if (entry.remoteLive) scheduleExtend(entry);
-  evictIfNeeded();
+  evictIfNeeded(id);
   return entry;
 }
 
@@ -200,7 +220,7 @@ function schemaOf(table: any) {
 }
 
 function summarize(entry: LocalEntry, clean: any) {
-  const fields = schemaOf(entry.table).map((f: any) => `${f.name}: ${f.arrowType}`).join(', ');
+  const fields = entry.columns.map(f => `${f.name}: ${f.arrowType}`).join(', ');
   let preview = '';
   try {
     preview = JSON.stringify(codec.rowsFromTable(entry.table.slice(0, 3)), (_k: string, v: any) =>
@@ -218,12 +238,12 @@ function summarize(entry: LocalEntry, clean: any) {
       ? `Pass ${entry.id} to arrow_* tools, or to any ${entry.target} tool that accepts a handle (it is rewritten to ${entry.original} automatically).`
       : `Local-only handle (the server sent rows inline). Use arrow_* tools or arrow_export; server tools cannot consume it.`,
   ].filter(Boolean).join('\n');
-  // Never forward row payloads: keep only small metadata terms from the
-  // server's structuredContent (the inline rows key, whatever it is named,
-  // is large and is dropped here along with any other bulky value).
+  // Never forward row payloads: drop the default 'rows' key and any bulky
+  // value (>2048 B serialized). Assumes the DataPlane default result key
+  // 'rows'; a small payload under a custom key would pass through.
   const kept: Record<string, unknown> = {};
   for (const [k, v] of Object.entries((clean?.structuredContent ?? {}) as Record<string, unknown>)) {
-    if (k === 'columns' || k === 'rows') continue;
+    if (k === 'rows') continue;
     try { if (JSON.stringify(v).length <= 2048) kept[k] = v; } catch { /* unserializable: drop */ }
   }
   return {
@@ -236,7 +256,7 @@ function summarize(entry: LocalEntry, clean: any) {
       remoteLive: entry.remoteLive,
       rowCount: entry.table.numRows,
       byteSize: entry.bytes,
-      columns: schemaOf(entry.table),
+      columns: entry.columns,
       expiresAt: entry.expires ? new Date(entry.expires).toISOString() : undefined,
     },
   };
@@ -262,9 +282,11 @@ async function forward(targetName: string, toolName: string, args: any) {
   let fetchError: any = null;
   try { table = await found.table(); } catch (e) { fetchError = e; log(`out-of-band fetch failed for ${toolName}:`, e); }
   // A server handle the bridge could not fetch must not dangle in the result:
-  // arrow_* tools cannot service a raw hdl_ id, so surface the failure plainly.
+  // arrow_* tools cannot service a raw hdl_ id. Release it and surface plainly.
   if (found.handle && !table) {
-    return errResult(`${targetName}__${toolName}: the server returned a handle but the out-of-band fetch failed (${fetchError?.message ?? fetchError}). No rows are available; retry or check the target's transport.`);
+    try { await dataClient.release(t.client, found.handle); } catch { /* best effort */ }
+    const why = fetchError ? `the out-of-band fetch failed (${fetchError?.message ?? fetchError})` : 'the server returned no rows';
+    return errResult(`${targetName}__${toolName}: the server returned a handle but ${why}. No rows are available; retry or check the target's transport.`);
   }
   const clean: any = { ...result };
   if (clean._meta) {
@@ -279,7 +301,7 @@ async function forward(targetName: string, toolName: string, args: any) {
   return clean;
 }
 
-function entryOrError(handle: string): LocalEntry | any {
+function entryOrError(handle: string): LocalEntry | ReturnType<typeof errResult> {
   const e = locals.get(handle);
   if (!e) return errResult(`unknown local handle: ${handle} (see arrow_tables; server hdl_ ids are not bridge handles)`);
   return e;
@@ -330,7 +352,7 @@ server.registerTool('arrow_tables', {
   inputSchema: z.object({}).shape,
 }, async () => okJson([...locals.values()].map(e => ({
   localHandle: e.id, target: e.target, rowCount: e.table.numRows, byteSize: e.bytes,
-  columns: schemaOf(e.table), remoteHandle: e.original, remoteLive: e.remoteLive,
+  columns: e.columns, remoteHandle: e.original, remoteLive: e.remoteLive,
   expiresAt: e.expires ? new Date(e.expires).toISOString() : null,
 }))));
 
@@ -367,7 +389,7 @@ server.registerTool('arrow_schema', {
   inputSchema: z.object({ handle: z.string() }).shape,
 }, async ({ handle }: any) => {
   const e = entryOrError(handle); if (e.isError) return e;
-  return okJson({ localHandle: e.id, rowCount: e.table.numRows, columns: schemaOf(e.table) });
+  return okJson({ localHandle: e.id, rowCount: e.table.numRows, columns: e.columns });
 });
 
 server.registerTool('arrow_stats', {
@@ -380,10 +402,16 @@ server.registerTool('arrow_stats', {
   for (const name of names) {
     const col = e.table.getChild(name);
     if (!col) return errResult(`unknown column: ${name}`);
-    let nulls = 0, numeric = 0, min = Infinity, max = -Infinity, sum = 0;
+    // nullCount is a cached, offset-aware popcount of the validity bitmap.
+    const nulls = col.nullCount;
+    if (NON_NUMERIC_IDS.has(col.typeId)) {
+      out.push({ column: name, count: col.length, nulls, numeric: 0 });
+      continue;
+    }
+    let numeric = 0, min = Infinity, max = -Infinity, sum = 0;
     for (let i = 0; i < col.length; i++) {
       const v = col.get(i);
-      if (v === null || v === undefined) { nulls++; continue; }
+      if (v === null || v === undefined) continue;
       const num = typeof v === 'bigint' ? Number(v) : typeof v === 'number' ? v : NaN;
       if (Number.isFinite(num)) { numeric++; if (num < min) min = num; if (num > max) max = num; sum += num; }
     }
@@ -412,13 +440,13 @@ server.registerTool('arrow_export', {
     let text: string;
     if (fmt === 'json') text = JSON.stringify(rows);
     else {
-      const cols = e.table.schema.fields.map((f: any) => f.name);
       const cell = (v: any) => {
         if (v === null || v === undefined) return '';
         const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
         return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
       };
-      text = [cols.join(','), ...rows.map((r: any) => cols.map((c: string) => cell(r[c])).join(','))].join('\n') + '\n';
+      const cols = e.table.schema.fields.map((f: any) => f.name);
+      text = [cols.map(cell).join(','), ...rows.map((r: any) => cols.map((c: string) => cell(r[c])).join(','))].join('\n') + '\n';
     }
     writeFileSync(path, text);
     bytes = Buffer.byteLength(text);
@@ -450,6 +478,7 @@ server.registerTool('arrow_extend', {
     return okJson({ localHandle: e.id, handleId: e.original, expiresAt: exp });
   } catch (err: any) {
     e.remoteLive = false;
+    if (e.timer) clearTimeout(e.timer);
     return errResult(`extend failed (handle expired server-side?): ${err?.message ?? err}`);
   }
 });
