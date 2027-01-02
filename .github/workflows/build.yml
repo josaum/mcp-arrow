@@ -74,6 +74,10 @@ jobs:
       - run: python -m pytest python/tests --cov=mcp_arrow --cov-fail-under=80
         env: { ARROW_MCP_TESTS_NO_SKIPS: "1" }
       - run: npm run build
+      # The examples that README.md tells a reader to run, to their end. Those that serve until they are stopped are
+      # not among them. The second reads what the first wrote.
+      - name: The examples of the README run
+        run: npm run example:stdio && python examples/read_capture.py && python python/examples/data_client.py
 
   cpp-server:
     name: ${{ matrix.name }}
