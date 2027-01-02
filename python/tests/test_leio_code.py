@@ -28,7 +28,9 @@ import json, sys, time
 args = sys.argv[1:]
 assert args[-3:-1] == ["--repo", {repo!r}] and args[-1] == "--json", args
 asked = args[:-3]
-if asked[:2] == ["graph", "callers-of"] and asked[2] == "slow":
+if asked in (["status"], ["knowledge", "compile"]):
+    print("{{}}")
+elif asked[:2] == ["graph", "callers-of"] and asked[2] == "slow":
     time.sleep(3)
     print(json.dumps({{"summary": "slow", "entities": [], "evidence": []}}))
 elif asked[:2] == ["graph", "callers-of"]:
@@ -111,9 +113,9 @@ async def rows_of(arrow, client, tool, arguments):
 async def test_what_is_on_disk_is_served(indexed):
     arrow = DataClient()
     async with Client(indexed(), extensions=[arrow]) as client:
-        assert sorted(tool.name for tool in (await client.list_tools()).tools) == ["articles", "explain", "graph", "sparql", "symbols", "triples"]
+        assert sorted(tool.name for tool in (await client.list_tools()).tools) == ["articles", "explain", "graph", "sparql", "sql", "symbols", "triples"]
         rows, result = await rows_of(arrow, client, "symbols", {"name": "lower", "language": "rust"})
-        assert [row["name"] for row in rows] == ["lower_option", "Lower_Other"] and text_of(result) == "2 symbols match; showing 2"
+        assert [row["name"] for row in rows] == ["lower_option", "Lower_Other"] and text_of(result) == "2 symbols match."
         rows, _ = await rows_of(arrow, client, "articles", {"text": "tokens"})
         assert [row["title"] for row in rows] == ["The parser"]
 
@@ -133,10 +135,15 @@ async def test_every_statement_of_the_formal_graph_is_read_or_counted(indexed):
             {"s": "<http://w/r>", "p": "<http://w/reifies>", "o": '<<( <http://w/a> <http://w/title> "two words" )>>', "graph": ""},
             {"s": "<http://w/c>", "p": "<http://w/title>", "o": '"say \\"hi\\" now"', "graph": "_:g1"},
         ]
+        # A count in SQL over what could be read says so as well.
+        counted = await arrow.call_tool(client, "sql", {"query": "select count(*) as n from triples"})
+        assert (await counted.table())["n"].to_pylist() == [8] and "1 line of formal.nq" in text_of(counted.result) and counted.result.structured_content["unread_lines"] == 1
+        other = await client.call_tool("sql", {"query": "select count(*) as n from symbols"})
+        assert "formal.nq" not in text_of(other)
         # What is no statement is not left out without a word.
-        assert text_of(result) == "8 triples. 1 line of formal.nq is no statement that this reads, and is left out."
+        assert text_of(result) == "8 triples match. 1 line of formal.nq is no statement that this reads, and is left out."
         rows, result = await rows_of(arrow, client, "triples", {"predicate": "CITES", "limit": 1})
-        assert len(rows) == 1 and text_of(result) == "1 triples, which is the limit that was asked for: there may be more."
+        assert len(rows) == 1 and text_of(result).startswith("2 triples match. `limit` keeps the first 1.")
 
 
 async def test_an_answer_of_the_command_keeps_all_that_it_has(indexed):
@@ -148,6 +155,9 @@ async def test_an_answer_of_the_command_keeps_all_that_it_has(indexed):
         assert [row["evidence"] for row in rows] == [None, None, "a.rs:10 calls lower_option", '{"file": "b.rs", "why": "imports it"}']
         assert json.loads(rows[0]["entity_json"])["tags"] == ["x", "y"] and text_of(result) == "2 callers of lower_option"
         assert result.structured_content["warnings"] == ["the index is 3 days old"]
+        # SQL over that answer says what the command warned of.
+        counted = await arrow.call_tool(client, "sql", {"query": "select count(*) as n from graph", "graph_kind": "callers-of", "graph_needle": "lower_option"})
+        assert counted.result.structured_content["warnings"] == ["the index is 3 days old"] and "the index is 3 days old" in text_of(counted.result)
         # A variable that the first binding does not have.
         rows, result = await rows_of(arrow, client, "sparql", {"query": "select * where { ?s ?p ?o }"})
         assert rows == [{"s": "a", "label": None}, {"s": "b", "label": "B"}] and result.structured_content["grounded"] is True
@@ -165,6 +175,10 @@ async def test_what_goes_wrong_with_the_command_is_said(indexed, tmp_path):
     async with Client(indexed(LEIO_BIN=str(tmp_path / "not-there"))) as client:
         missing = await client.call_tool("explain", {"needle": "x"})
         assert missing.is_error and "not-there" in text_of(missing) and "LEIO_BIN" in text_of(missing)
+        # What is on disk is served all the same, and the answer says that it may be old.
+        old = await client.call_tool("symbols", {"name": "parse"})
+        assert not old.is_error and [row["name"] for row in old.structured_content["rows"]] == ["parse"]
+        assert "could not be brought up to date" in text_of(old) and "not-there" in text_of(old) and old.structured_content["refreshed"] is False
 
 
 async def test_an_explanation_is_not_longer_than_a_context_can_take(indexed):

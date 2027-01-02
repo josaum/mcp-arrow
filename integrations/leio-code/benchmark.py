@@ -5,11 +5,13 @@
 It copies the repository, indexes the copy with the real leio-code, and asks the same questions in each of these ways:
 
 - command: `leio-code ... --json`, whose output is what a model reads that runs the command itself
-- rows:    integrations/leio-code, asked by a client without the data plane, so that the rows are in the message
+- rows:    integrations/leio-code, asked by a client without the data plane, with the limit on its answers taken away, so
+           that all rows are in the message. With the limit, 65536 bytes of rows are the most
 - handle:  the same server, asked by a client with the data plane. The time is until the table is in its memory
 - bridge:  the same server behind integrations/qwen-code. The time is until the bridge has the table
 
-"Context" is the length of what the model reads, as JSON: content and structuredContent. Every way has to give the same
+"Context" is the length of what the model reads, as JSON: the summary and structuredContent. The rows that such a client
+gets a second time as text are not counted twice. Every way has to give the same
 number of rows, or the run fails. A time is the median of --runs, after one that is not counted. With --sql, a question
 about the symbols is answered by SQL over their handle.
 
@@ -39,6 +41,7 @@ SERVER = Path(__file__).with_name("server.py")
 
 def size(result) -> int:
     answer = result.model_dump(mode="json", by_alias=True, exclude_none=True, include={"content", "structured_content"})
+    answer["content"] = answer["content"][:1]
     return len(json.dumps(answer, ensure_ascii=False, separators=(",", ":")).encode())
 
 
@@ -100,7 +103,8 @@ async def measure(options, root: Path) -> dict:
             (data, context, _), took = await timed(options.runs, ask)
             note(question, "command", context, took, question["rows"](data))
 
-    async with Client(server) as client:
+    whole = StdioServerParameters(command=server.command, args=server.args, env={**env, "LEIO_ANSWER_MAX_BYTES": str(2**40)})
+    async with Client(whole) as client:
         for question in asked:
             answer, took = await timed(options.runs, lambda q=question: client.call_tool(q["tool"], q["args"]))
             note(question, "rows", size(answer), took, len(answer.structured_content["rows"]))

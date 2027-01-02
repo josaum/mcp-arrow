@@ -1,58 +1,91 @@
-# leio-code data plane
+# leio-code with SQL, for any MCP client
 
-Serve a [leio-code](https://github.com/josaum/leio-code)-indexed repository's
-code graph and knowledge wiki over the mcp-arrow data plane: **large
-code-intelligence answers leave the model context as a summary + handle**, the
-rows stay out of band.
+Ask questions about a whole repository without filling the chat: how many, which
+ones, what belongs together. This server takes what
+[leio-code](https://github.com/josaum/leio-code) knows of a repository, its
+symbols, its call graph and its documentation, and answers in SQL.
 
-This is a real workload for the data plane, not a demo: an indexed repo carries
-hundreds of thousands of symbols and tens of thousands of wiki sections. A
-`Symbols` query that matches 5,000 rows would flood a chat context inline; here
-it returns a handle and the client fetches the Arrow table out of band (Arrow
-Flight on macOS, Flight or shm-posix on Linux) and reads bounded slices.
+> Which dead code does our documentation still mention?
 
-## What it serves
-
-| Tool | Source | Notes |
-|---|---|---|
-| `symbols` | `.leio-code/search.arrow` | name/kind/language/path filters; memory-mapped, loaded once |
-| `articles` | `.leio-code/exports/knowledge-v1/articles.arrow` | compiled wiki sections; topic/text filters |
-| `triples` | `.leio-code/exports/knowledge-v1/formal.nq` | formal wiki graph (subject/predicate/object/graph, the graph empty for the default graph); says how many lines it could not read |
-| `graph` | `leio-code graph … --json` | callers/callees/importers/symbols-in/dead-code; entities and evidence in one table, each with its own fields |
-| `sparql` | `leio-code knowledge sparql … --json` | bindings over the formal graph |
-| `explain` | `leio-code knowledge explain … --json` | SPARQL-grounded answer with the FCA lattice trail (functors, coherence, reasoning); refuses when unbound. Read whole, with no handle, so it has at most 32,000 characters: the first 50 of each list and 2,000 characters of each text, or fewer items where that is still too long. `left_out` and `shortened_texts` say what is missing |
-
-Everything is a real on-disk export or a live CLI query — no sample or curated
-data. The code-graph N-Quads export (`graph.nq`) can be GB-scale, so `graph`
-goes through the leio-code CLI (which has a query cache) and tabulates only the
-answer; the raw graph is never loaded into the server process.
-
-The CLI runs beside the server: other calls are answered while one waits for it,
-and a call that is cancelled ends its command. A CLI that exits with an error, or
-does not answer within 180 seconds, is an error of the tool with what it said. A
-needle or a query that begins with a dash is refused, since the CLI would read it
-as an option.
-
-## Requirements
-
-- A repo indexed by leio-code: `leio-code status` (or `leio-code index`) and
-  `leio-code knowledge compile` must have produced `.leio-code/search.arrow`
-  and `.leio-code/exports/knowledge-v1/{articles.arrow,formal.nq}`.
-- The `leio-code` binary (`LEIO_BIN`, default `~/.cargo/bin/leio-code`; some
-  installs use `~/.local/bin/leio-code`).
-- Python 3.11–3.14 with the `mcp_arrow` package (from this repo's `python/`,
-  `pip install ./python`), the MCP Python SDK (`mcp.server.mcpserver`,
-  `mcp_types`), and `pyarrow`.
-
-## Run
-
-```bash
-LEIO_REPO=/path/to/indexed/repo TRANSPORTS=flight-uds \
-  python integrations/leio-code/server.py
+```sql
+-- the tool `sql`, with graph_kind "dead-code"
+select distinct g.symbol_name, g.file, a.source_path
+from graph g join articles a on contains(a.body, '`' || g.symbol_name || '`')
 ```
 
-Stdio JSON MCP with the `io.github.josaum/arrow` data-plane extension. Env:
-`LEIO_REPO` (default cwd), `LEIO_BIN`, `TRANSPORTS`.
+On leio-code's own repository that is 46 rows in 5 kB, after 0.2 seconds.
+
+For "who calls this function?" and for finding your way, use leio-code's own MCP
+server beside this one: it chooses a small context for a task, and this one
+answers about all of the code.
+
+## Set up
+
+It needs Python 3.11 to 3.14 and the `leio-code` command.
+
+```bash
+git clone https://github.com/josaum/mcp-arrow && cd mcp-arrow
+python3 -m venv .venv && .venv/bin/pip install ./python duckdb
+LEIO=$(.venv/bin/python integrations/leio-code/fetch_leio_code.py ~/.cache/leio-code)   # or your own leio-code
+```
+
+Claude Code, in the repository that you want to ask about:
+
+```bash
+claude mcp add leio-sql -e LEIO_BIN="$LEIO" -- "$OLDPWD/.venv/bin/python" "$OLDPWD/integrations/leio-code/server.py"
+```
+
+Any other client, with the whole paths in place of `/path/to`:
+
+```json
+{
+  "mcpServers": {
+    "leio-sql": {
+      "command": "/path/to/mcp-arrow/.venv/bin/python",
+      "args": ["/path/to/mcp-arrow/integrations/leio-code/server.py"],
+      "env": { "LEIO_REPO": "/path/to/your/repository", "LEIO_BIN": "/path/to/leio-code" }
+    }
+  }
+}
+```
+
+Nothing has to be indexed first. Before each answer the server has leio-code bring
+its files in `.leio-code/` up to date, which takes about 0.1 seconds when little
+has changed. If that fails, the answer is from the files as they are and says how
+old they are.
+
+| Variable | Default | |
+|---|---|---|
+| `LEIO_REPO` | the directory it starts in | the repository |
+| `LEIO_BIN` | on `PATH`, in `~/.cargo/bin` or `~/.local/bin` | the `leio-code` command |
+| `LEIO_ANSWER_MAX_BYTES` | 65536 | the rows of one answer, for a client without the data plane |
+| `LEIO_SQL_SECONDS` | 30 | how long one `sql` may take |
+| `TRANSPORTS` | all of this system | data-plane transports, as `flight-uds` |
+
+## Tools
+
+| Tool | Answers |
+|---|---|
+| `sql` | SQL of DuckDB over `symbols`, `articles` (the sections of the documentation) and `triples`. With `graph_kind`, what `graph` answers is a table too |
+| `symbols` | functions, types and other symbols, by part of the name, kind, language, part of the path |
+| `articles` | sections of the documentation, by topic or part of the text |
+| `graph` | `leio-code graph`: callers-of, callees-of, callsites-of, symbols-in, imports-in, importers-of, dead-code. Entities and evidence in one table, each with its own fields |
+| `sparql` | `leio-code knowledge sparql`: bindings over the formal graph of the wiki |
+| `explain` | `leio-code knowledge explain`: an answer grounded in SPARQL, or a refusal. It has at most 32,000 characters: the first 50 of each list and 2,000 characters of each text, or fewer. `left_out` and `shortened_texts` say what is missing |
+| `triples` | that formal graph itself, as subject, predicate, object and graph. It says how many lines it could not read |
+
+- **An answer does not flood the chat.** A client without the data plane gets as
+  many rows as fit in 65536 bytes, how many there are, and the advice to ask in
+  SQL. It gets the rows as text too, because some hosts show a model only that.
+- **With the data plane** (`io.github.josaum/arrow`), a large answer is a summary
+  and a handle, and the client fetches the Arrow table out of band.
+- `sql` runs in an engine of its own for each call, in memory. It reads those
+  tables and nothing else: no file, no network, no extension. A result of more
+  than 64 MB is cut, and says so.
+- `graph`, `sparql` and `explain` start the command anew. One that ends with an
+  error, or takes more than 180 seconds, is an error of the tool with what it
+  said. A needle or a query that begins with a dash is refused there, because the
+  command would read it as an option.
 
 ## Wire into a bridge
 
@@ -104,38 +137,57 @@ What the model reads, and how long the answer takes, for the same question asked
 in each of four ways. `command` is the output of `leio-code … --json`, where it
 has that question. `rows` is this server with a client that has no data plane,
 `handle` with one that has it, until the table is in its memory, and `bridge` is
-behind `integrations/qwen-code`.
+behind `integrations/qwen-code`. In `rows` the limit on an answer was taken away:
+with it, 65536 bytes of rows are the most. Every time has the refresh in it.
 
 | Question | Rows | command | rows | handle | bridge |
 |---|---:|---:|---:|---:|---:|
-| mcp-arrow: every symbol | 3,885 |  | 903,071 B, 35 ms | 846 B, 5 ms | 1,998 B, 5 ms |
-| mcp-arrow: functions with "test" in the name | 446 |  | 153,126 B, 5 ms | 843 B, 4 ms | 2,237 B, 6 ms |
-| mcp-arrow: every section of the wiki | 174 |  | 264,135 B, 3 ms | 671 B, 4 ms | 1,840 B, 3 ms |
-| mcp-arrow: dead code | 637 | 120,382 B, 41 ms | 360,423 B, 52 ms | 1,316 B, 47 ms | 2,866 B, 44 ms |
-| mcp-arrow: callers of text_of | 4 | 910 B, 35 ms | 1,579 B, 36 ms | 1,579 B, 36 ms | 1,579 B, 36 ms |
-| leio-code: every symbol | 11,790 |  | 2,930,632 B, 123 ms | 850 B, 6 ms | 2,217 B, 6 ms |
-| leio-code: functions with "test" in the name | 33 |  | 10,681 B, 2 ms | 10,681 B, 3 ms | 2,288 B, 6 ms |
-| leio-code: every section of the wiki | 701 |  | 924,924 B, 13 ms | 671 B, 6 ms | 1,912 B, 5 ms |
-| leio-code: dead code | 435 | 86,590 B, 83 ms | 254,133 B, 95 ms | 1,316 B, 89 ms | 2,860 B, 88 ms |
-| leio-code: callers of canonical_repo | 5 | 1,018 B, 77 ms | 2,216 B, 80 ms | 2,216 B, 78 ms | 2,216 B, 78 ms |
+| mcp-arrow: every symbol | 3,885 |  | 903,075 B, 67 ms | 850 B, 15 ms | 2,002 B, 15 ms |
+| mcp-arrow: functions with "test" in the name | 446 |  | 153,131 B, 18 ms | 848 B, 14 ms | 2,242 B, 15 ms |
+| mcp-arrow: every section of the wiki | 174 |  | 264,140 B, 46 ms | 676 B, 43 ms | 1,845 B, 40 ms |
+| mcp-arrow: dead code | 637 | 120,382 B, 45 ms | 360,423 B, 64 ms | 1,316 B, 56 ms | 2,866 B, 54 ms |
+| mcp-arrow: callers of text_of | 4 | 910 B, 42 ms | 1,579 B, 42 ms | 1,579 B, 44 ms | 1,579 B, 43 ms |
+| leio-code: every symbol | 11,790 |  | 2,930,635 B, 192 ms | 853 B, 23 ms | 2,220 B, 23 ms |
+| leio-code: functions with "test" in the name | 33 |  | 10,687 B, 20 ms | 10,687 B, 20 ms | 2,294 B, 22 ms |
+| leio-code: every section of the wiki | 701 |  | 924,929 B, 89 ms | 676 B, 69 ms | 1,917 B, 65 ms |
+| leio-code: dead code | 435 | 86,590 B, 94 ms | 254,133 B, 105 ms | 1,316 B, 98 ms | 2,860 B, 93 ms |
+| leio-code: callers of canonical_repo | 5 | 1,018 B, 83 ms | 2,216 B, 82 ms | 2,216 B, 85 ms | 2,216 B, 82 ms |
 
 On Intel(R) Xeon(R) Processor @ 2.30GHz, 4 CPUs, Linux, in a container, on 2027-01-02, with leio-code 2.8.0: the median of 5
-runs, for this repository at `94e9e26` and leio-code at `2ef1e3e`. Indexing took
-1.2 s and 2.9 s, and the wiki 30 ms and 52 ms.
+runs of this server as it is since answers are refreshed, for this repository at
+`94e9e26` and leio-code at `2ef1e3e`. Indexing took
+1.6 s and 3.1 s, and the wiki 34 ms and 58 ms.
 
 - **A large answer costs the model about the same whatever its size:** a handle
   is less than 1,400 bytes for 174 rows and for 11,790.
 - **A small answer gains nothing.** Below 32 kB the rows are in the message, and
   the callers of one symbol are longer here than from the command.
-- **Without the data plane this server is the dearer way.** Dead code is three
+- **Without the data plane `graph` is the dearer way.** Dead code is three
   times as long as the output of the command, because each row has its fields
   and the whole entity as JSON beside them.
 - **Most of the time of a graph question is the command's own.** Each one starts
   it anew.
 - A question about all symbols in SQL, over their handle in `arrow_mcp_server`,
-  was 2,387 bytes and 35 ms for leio-code.
+  was 2,387 bytes and 37 ms for leio-code.
 
-leio-code's own MCP server is not in the table. It chooses and ranks a small
+### With a model
+
+Claude Code was asked three questions about leio-code at
+`2ef1e3e`, twice each, on 2027-01-02: with this server alone, and with Bash, Grep,
+Read and the `leio-code` command.
+
+| Question | This server | Its own tools and `leio-code` |
+|---|---|---|
+| Which dead code do the documents mention in backticks? 11 names | 11 and 11, 14 s, $0.06 | 15 and 12, 31 s, $0.16 |
+| Which 5 files under `src/` define the most functions? | right twice, 8 s, $0.05 | right twice, 19 s, $0.12 |
+| Who calls `canonical_repo`? | right twice, 4 s, $0.04 | right twice and with both lines, 11 s, $0.06 |
+
+Times and costs are means of the two runs. Twelve runs of one model, on questions
+that suit SQL, say that it can be used well, and not how often it is the better way.
+The tool's description names the values of `language` and `kind` since then, which
+the model had to look up for the second question: it took 4 s in two more runs.
+
+leio-code's own MCP server is in neither table. It chooses and ranks a small
 context, which is another question than these.
 
 ```bash
