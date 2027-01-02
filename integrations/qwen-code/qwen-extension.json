@@ -1,0 +1,21 @@
+{
+  "name": "mcp-arrow-dataplane",
+  "displayName": {
+    "en": "mcp-arrow data plane",
+    "zh": "mcp-arrow 数据平面"
+  },
+  "description": {
+    "en": "Bridge MCP server that speaks the io.github.josaum/arrow data plane: large tables stay out of the model context as handles, fetched out of band (Flight/shm) and served back in bounded slices.",
+    "zh": "桥接 MCP 服务器，支持 io.github.josaum/arrow 数据平面：大表以句柄形式保留在模型上下文之外，通过带外方式（Flight/shm）获取，并以有界切片返回。"
+  },
+  "version": "0.1.0",
+  "mcpServers": {
+    "arrow-bridge": {
+      "command": "npx",
+      "args": ["tsx", "${extensionPath}${/}src${/}server.ts"],
+      "cwd": "${extensionPath}",
+      "timeout": 120000,
+      "discoveryTimeoutMs": 60000
+    }
+  }
+}

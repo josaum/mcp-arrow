@@ -21,6 +21,7 @@ The envelope of the data plane has a version of its own, 1.0.0 ([docs/data-plane
 - site: a landing page, badges in the README, and deployment to GitHub Pages (`41e0b77`, which was pushed to `main` without a pull request)
 - all: the project is licensed under Apache 2.0 ([#12])
 - integrations: `integrations/leio-code`, a stdio MCP server with the data-plane extension that serves a leio-code-indexed repo's real exports — symbols (`search.arrow`), the compiled knowledge wiki (`articles.arrow`), the formal wiki graph (`formal.nq`), and live `graph`/`sparql`/`explain` queries (the FCA lattice trail). Large answers leave the model context as a summary + handle, fetched out of band; the GB-scale code-graph N-Quads export is queried through the leio-code CLI, never loaded into the process. Pairs with a Qwen Code bridge ([#40])
+- integrations: a Qwen Code extension, `integrations/qwen-code`, that gives Qwen the data plane. Its bridge MCP server is the extension-capable client: a large result stays in the bridge as a local handle, and the model gets a summary, bounded slices, schema, stats and export to Arrow IPC, JSON or CSV. A local handle in a tool argument becomes the server's own id again, and a call to another server carries the source envelope. Flight tickets are followed to this machine only, unless `ARROW_FLIGHT_HOSTS` names more (branch `josaum/fix-qwen-dataplane-bridge`)
 
 ### Changed
 

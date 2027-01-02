@@ -1,0 +1,13 @@
+{
+  "name": "mcp-arrow-dataplane",
+  "version": "0.1.0",
+  "description": "Qwen Code extension: data-plane-capable bridge for mcp-arrow servers (handles in context, rows out of band)",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "tsx src/server.ts"
+  },
+  "dependencies": {
+    "tsx": "^4.20.0"
+  }
+}
