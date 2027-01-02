@@ -14,8 +14,9 @@
  * checkout's module instances. Logs go to stderr only; stdout is MCP.
  */
 import { homedir } from 'node:os';
-import { join, dirname, resolve, sep } from 'node:path';
-import { readFileSync, writeFileSync, mkdirSync, existsSync, openSync, writeSync, closeSync, realpathSync, lstatSync, constants } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { basename, join, dirname, resolve, sep } from 'node:path';
+import { readFileSync, mkdirSync, existsSync, openSync, writeSync, closeSync, realpathSync, lstatSync, linkSync, renameSync, unlinkSync, copyFileSync, constants } from 'node:fs';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
 /** The mcp-arrow checkout: env override, the repo this file lives in, then the default clone path. */
@@ -56,15 +57,25 @@ const arrow = await import(pkgUrl('apache-arrow'));
 const z = await import(pkgUrl('zod'));
 
 const EXT: string = dp.EXT;
-const LOCAL_MAX_ENTRIES = Number(process.env.ARROW_LOCAL_MAX_ENTRIES ?? 64);
-const LOCAL_MAX_BYTES = Number(process.env.ARROW_LOCAL_MAX_BYTES ?? 1 << 30);
-const INLINE_HANDLE_ROWS = Number(process.env.ARROW_INLINE_HANDLE_ROWS ?? 50);
+/** A limit from the environment. One that is no number would compare as false everywhere, and so be no limit or none left. */
+function limit(name: string, otherwise: number): number {
+  const given = process.env[name];
+  if (given === undefined || given === '') return otherwise;
+  if (Number.isFinite(Number(given)) && Number(given) >= 0) return Number(given);
+  log(`${name}=${given} is no number, so it is ${otherwise}`);
+  return otherwise;
+}
+const LOCAL_MAX_ENTRIES = limit('ARROW_LOCAL_MAX_ENTRIES', 64);
+const LOCAL_MAX_BYTES = limit('ARROW_LOCAL_MAX_BYTES', 1 << 30);
+const INLINE_HANDLE_ROWS = limit('ARROW_INLINE_HANDLE_ROWS', 50);
 const INLINE_HANDLE_BYTES = 8192;
+// What one value beside the rows may weigh before it gets a handle of its own.
+const VALUE_MAX_BYTES = 2048;
 const HEAD_CAP = 100;
 const SLICE_CAP = 500;
 // What one answer of arrow_head or arrow_slice may weigh, as the line that goes to the client. Rows are counted by
 // their bytes and not only by their number: 10 rows of 1024 floats are 450 kB.
-const ANSWER_MAX_BYTES = Math.max(1, Number(process.env.ARROW_ANSWER_MAX_BYTES ?? 65536) || 65536);
+const ANSWER_MAX_BYTES = limit('ARROW_ANSWER_MAX_BYTES', 65536);
 // The one directory that arrow_export writes in. The model names the path and the data decides the content, so
 // without it a steered model could put chosen text into any file of the person.
 const EXPORT_DIR = resolve(process.env.ARROW_EXPORT_DIR || join(homedir(), 'mcp-arrow-exports'));
@@ -76,6 +87,7 @@ type LocalEntry = {
   id: string; target: string; original: string | null; found: any; table: any;
   bytes: number; remoteLive: boolean; expires: number | null; created: number;
   columns: ColumnInfo[]; timer?: ReturnType<typeof setTimeout>;
+  asJson: string[]; renamed: string[];
   isError?: undefined; // never set: it tells an entry from a refusal where a tool gets one or the other
 };
 
@@ -94,6 +106,7 @@ if (process.env.ARROW_TARGETS) {
 }
 for (const s of specs) {
   if (!/^[A-Za-z0-9_-]{1,32}$/.test(s.name ?? '')) throw new Error(`target name must be [A-Za-z0-9_-]{1,32}: ${s.name}`);
+  if (specs.filter(other => other.name === s.name).length > 1) throw new Error(`two targets have the name ${s.name}`);
 }
 
 const dataClient = new dp.DataClient({
@@ -105,6 +118,7 @@ const dataClient = new dp.DataClient({
 });
 
 const targets = new Map<string, Target>();
+const transports: any[] = []; // of every target that was started, also of one that never answered
 const locals = new Map<string, LocalEntry>();
 let counter = 0;
 let totalBytes = 0;
@@ -145,23 +159,29 @@ function tableBytes(table: any): number {
   }
 }
 
+// A lease is made longer when less than this is left of it, or 60% of a shorter one has gone.
+const LEASE_SECONDS = 600;
+const LONGEST_TIMER = 12 * 3600_000; // setTimeout takes no more than 2^31 ms, and fires at once when it is given more
+
 function scheduleExtend(entry: LocalEntry) {
+  if (entry.timer) clearTimeout(entry.timer);
   if (!entry.expires) return;
-  const ttl = entry.expires - Date.now();
-  if (ttl <= 0) { entry.remoteLive = false; return; }
+  const left = entry.expires - Date.now();
+  if (left <= 0) { entry.remoteLive = false; return; }
+  const wait = left > 2 * LEASE_SECONDS * 1000 ? left - LEASE_SECONDS * 1000 : left * 0.6;
   entry.timer = setTimeout(async () => {
+    if (!locals.has(entry.id) || !entry.remoteLive) return;
+    if (entry.expires! - Date.now() > LEASE_SECONDS * 1000) { scheduleExtend(entry); return; }
     const t = targets.get(entry.target);
     if (!t || !entry.original) { entry.remoteLive = false; return; }
     try {
-      const exp = await dataClient.extendLease(t.client, entry.original, 300);
-      entry.expires = Date.parse(exp);
-      entry.remoteLive = true;
-      scheduleExtend(entry);
+      entry.expires = Date.parse(await dataClient.extendLease(t.client, entry.original, LEASE_SECONDS));
+      if (locals.has(entry.id)) scheduleExtend(entry);
     } catch {
       entry.remoteLive = false;
       log(`lease for ${entry.original} (${entry.id}) could not be extended; local copy stays usable`);
     }
-  }, Math.max(1000, Math.floor(ttl * 0.7)));
+  }, Math.min(wait, LONGEST_TIMER));
   entry.timer.unref?.();
 }
 
@@ -178,33 +198,52 @@ async function releaseLocal(id: string): Promise<boolean> {
   return true;
 }
 
-function evictIfNeeded(keepId?: string) {
-  if (locals.size <= LOCAL_MAX_ENTRIES && totalBytes <= LOCAL_MAX_BYTES) return;
-  // Map insertion order is already oldest-first (created is set at insertion);
-  // no sort needed. Never evict the just-stored entry — forward would hand the
-  // model a dead handle.
+function evictIfNeeded(keep: Set<string>) {
+  // Map insertion order is already oldest-first. What the answer being made names is never evicted: it would hand
+  // the model a dead handle.
   for (const e of [...locals.values()]) {
     if (locals.size <= LOCAL_MAX_ENTRIES && totalBytes <= LOCAL_MAX_BYTES) break;
-    if (e.id === keepId) continue;
+    if (keep.has(e.id)) continue;
     log(`evicting ${e.id} (${e.bytes} bytes) to stay under the bridge caps`);
     void releaseLocal(e.id);
   }
 }
 
-function storeLocal(targetName: string, found: any, table: any): LocalEntry {
+/** The table with a name of its own for every column: rows, statistics and CSV name a column by its name alone. */
+function withOwnNames(table: any): { table: any; renamed: string[] } {
+  const fields = table.schema.fields;
+  const used = new Set<string>(fields.map((f: any) => f.name));
+  if (used.size === fields.length) return { table, renamed: [] };
+  const seen = new Set<string>(), renamed: string[] = [];
+  const own = fields.map((f: any) => {
+    if (!seen.has(f.name)) { seen.add(f.name); return f; }
+    let n = 2;
+    while (used.has(`${f.name}_${n}`)) n++;
+    const name = `${f.name}_${n}`;
+    used.add(name);
+    renamed.push(name);
+    return new arrow.Field(name, f.type, f.nullable, f.metadata);
+  });
+  const schema = new arrow.Schema(own, table.schema.metadata, table.schema.dictionaries);
+  return { table: new arrow.Table(schema, table.batches.map((b: any) => new arrow.RecordBatch(schema, b.data))), renamed };
+}
+
+/** `found` is there when the table came with a handle of the server. `keep` has what the same answer names already. */
+function storeLocal(targetName: string, found: any, given: any, keep: Set<string>, asJson: string[] = []): LocalEntry {
   const id = `ah_${++counter}`;
+  const { table, renamed } = withOwnNames(given);
   const entry: LocalEntry = {
-    id, target: targetName, original: found.handle ?? null, found, table,
-    bytes: found.envelope?.stats?.totalBytes ?? tableBytes(table),
-    remoteLive: Boolean(found.handle),
-    expires: found.envelope ? Date.parse(found.envelope.lease.expiresAt) : null,
+    id, target: targetName, original: found?.handle ?? null, found, table,
+    bytes: found?.envelope?.stats?.totalBytes ?? tableBytes(table),
+    remoteLive: Boolean(found?.handle),
+    expires: found?.envelope ? Date.parse(found.envelope.lease.expiresAt) : null,
     created: Date.now(),
-    columns: schemaOf(table),
+    columns: schemaOf(table), asJson, renamed,
   };
   locals.set(id, entry);
   totalBytes += entry.bytes;
   if (entry.remoteLive) scheduleExtend(entry);
-  evictIfNeeded(id);
+  evictIfNeeded(keep.add(id));
   return entry;
 }
 
@@ -227,12 +266,53 @@ function schemaOf(table: any) {
   return table.schema.fields.map((f: any) => ({ name: f.name, arrowType: String(f.type), nullable: f.nullable }));
 }
 
+const jsonBytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v) ?? '');
+const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+/**
+ * A table of JSON values from which each of them can be read again. A column is of a plain type when all its values
+ * are, and JSON text otherwise: Arrow's own guess at such a column makes null of what does not fit it. A field that a
+ * row does not have is null.
+ */
+function tableOfValues(values: unknown[]): { table: any; asJson: string[] } {
+  const rows: Record<string, unknown>[] = values.every(isRecord) ? values : values.map(value => ({ value }));
+  const names = new Map<string, string | null>(); // the one type of its values, or null for more than one
+  for (const row of rows) {
+    for (const [name, v] of Object.entries(row)) {
+      const type = typeof v;
+      if (v === null) { if (!names.has(name)) names.set(name, ''); continue; }
+      const known = names.get(name);
+      names.set(name, type !== 'object' && (known === undefined || known === '' || known === type) ? type : null);
+    }
+  }
+  const asJson = [...names].filter(([, type]) => type === null).map(([name]) => name);
+  const inJson = new Set(asJson);
+  try {
+    return { asJson, table: codec.tableFromRows(rows.map(row => Object.fromEntries([...names.keys()].map(name => {
+      const v = Object.hasOwn(row, name) ? row[name] : null;
+      return [name, v === null ? null : inJson.has(name) ? JSON.stringify(v) : v];
+    })))) };
+  } catch { // rows without a field, or text that is no Unicode
+    return { asJson: ['json'], table: codec.tableFromRows(values.map(v => ({ json: JSON.stringify(v) }))) };
+  }
+}
+
+/** The columns of a table for an answer: as many as fit in `most` bytes, and how many there are. */
+function columnsShown(entry: LocalEntry, most: number) {
+  let used = 0, n = 0;
+  while (n < entry.columns.length && (used += jsonBytes(entry.columns[n]) + 1) <= most) n++;
+  return { columnCount: entry.columns.length, columns: entry.columns.slice(0, n), ...(n < entry.columns.length && { columnsLeftOut: entry.columns.length - n }) };
+}
+
 // How much of a target's own text goes on beside the bridge's summary. A target says there what its result does
 // not show: that a source was cut, that a type was guessed.
 const SAID_MAX_CHARS = 2000;
+// What a server writes of the table that its handle is for, which the bridge writes too.
+const OF_THE_HANDLE = new Set(['rows', 'handleId', 'rowCount', 'byteSize', 'columns', 'expiresAt']);
+const short = (s: string, most: number) => (s.length > most ? s.slice(0, most - 3) + '...' : s);
 
-function summarize(entry: LocalEntry, clean: any, rowsKey = 'rows') {
-  const fields = entry.columns.map(f => `${f.name}: ${f.arrowType}`).join(', ');
+/** What the model is told of one table. */
+function describe(entry: LocalEntry): string {
   let preview = '';
   try {
     preview = JSON.stringify(codec.rowsFromTable(entry.table.slice(0, 3)), (_k: string, v: any) =>
@@ -240,124 +320,217 @@ function summarize(entry: LocalEntry, clean: any, rowsKey = 'rows') {
         : typeof v === 'string' && v.length > 40 ? `${v.slice(0, 37)}...` : v,
     ).slice(0, 800);
   } catch { preview = '(preview unavailable)'; }
-  const all = (clean?.content ?? []).map((c: any) => (typeof c?.text === 'string' ? c.text : '')).filter(Boolean).join('\n');
-  const said = all.length <= SAID_MAX_CHARS ? all
-    : `${all.slice(0, SAID_MAX_CHARS)}\n[The target's text went on: ${all.length} characters, of which the first ${SAID_MAX_CHARS} are above.]`;
-  const text = [
-    said,
+  return [
     `${entry.table.numRows} rows x ${entry.table.numCols} columns (~${(entry.bytes / 1e6).toFixed(2)} MB) held by the bridge as ${entry.id}. The rows are not in this message, also where the target's text above points to them: ask arrow_head or arrow_slice.`,
-    `Schema: [${fields.length > 600 ? fields.slice(0, 597) + '...' : fields}]`,
+    `Schema: [${short(entry.columns.map(f => `${f.name}: ${f.arrowType}`).join(', '), 600)}]`,
+    entry.asJson.length && `JSON text, cell by cell, because their values are not of one plain type: ${short(entry.asJson.join(', '), 600)}`,
+    entry.renamed.length && `Renamed, because another column has the same name: ${short(entry.renamed.join(', '), 600)}`,
     `First rows: ${preview}`,
     entry.remoteLive
       ? `Pass ${entry.id} to arrow_* tools, or to any ${entry.target} tool that accepts a handle (it is rewritten to ${entry.original} automatically).`
       : `Local-only handle (the server sent rows inline). Use arrow_* tools or arrow_export; server tools cannot consume it.`,
   ].filter(Boolean).join('\n');
-  // Never forward row payloads: drop the default 'rows' key and any bulky
-  // value (>2048 B serialized). Assumes the DataPlane default result key
-  // 'rows'; a small payload under a custom key would pass through.
-  const kept: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries((clean?.structuredContent ?? {}) as Record<string, unknown>)) {
-    if (k === 'rows' || k === rowsKey) continue;
-    try { if (JSON.stringify(v).length <= 2048) kept[k] = v; } catch { /* unserializable: drop */ }
-  }
-  return {
-    content: [{ type: 'text', text }],
-    structuredContent: {
-      ...kept,
-      localHandle: entry.id,
-      target: entry.target,
-      handleId: entry.original ?? undefined,
-      remoteLive: entry.remoteLive,
-      rowCount: entry.table.numRows,
-      byteSize: entry.bytes,
-      columns: entry.columns,
-      expiresAt: entry.expires ? new Date(entry.expires).toISOString() : undefined,
-    },
-  };
-}
-
-function bigInline(result: any, table: any): boolean {
-  if (table.numRows > INLINE_HANDLE_ROWS) return true;
-  try {
-    if (JSON.stringify(result?.structuredContent ?? {}).length > INLINE_HANDLE_BYTES) return true;
-    // A target may put data in content text rather than structuredContent.
-    const textLen = (result?.content ?? []).reduce((a: number, c: any) => a + (typeof c?.text === 'string' ? c.text.length : 0), 0);
-    return textLen > INLINE_HANDLE_BYTES;
-  } catch { return true; }
-}
-
-async function forward(targetName: string, toolName: string, args: any) {
-  const t = targets.get(targetName);
-  if (!t) return errResult(`unknown target: ${targetName}`);
-  if (t.error) return errResult(`target ${targetName} is unavailable: ${t.error}`);
-  const found = await dataClient.callTool(t.client, { name: toolName, arguments: rewriteArgs(args ?? {}) });
-  const result = found.result ?? {};
-  let table: any = null;
-  let fetchError: any = null;
-  try { table = await found.table(); } catch (e) { fetchError = e; log(`out-of-band fetch failed for ${toolName}:`, e); }
-  // A server handle the bridge could not fetch must not dangle in the result:
-  // arrow_* tools cannot service a raw hdl_ id. Release it and surface plainly.
-  if (found.handle && !table) {
-    try { await dataClient.release(t.client, found.handle); } catch { /* best effort */ }
-    const why = fetchError ? `the out-of-band fetch failed (${fetchError?.message ?? fetchError})` : 'the server returned no rows';
-    return errResult(`${targetName}__${toolName}: the server returned a handle but ${why}. No rows are available; retry or check the target's transport.`);
-  }
-  // Rows that the target sent in the message under a key of its own are rows all the same: the widest list of
-  // objects in the result is taken for them.
-  let rowsKey = 'rows';
-  if (!table && !found.handle) {
-    let most = 0;
-    for (const [k, v] of Object.entries((result.structuredContent ?? {}) as Record<string, unknown>)) {
-      if (Array.isArray(v) && v.length > most && v.every(r => r !== null && typeof r === 'object' && !Array.isArray(r))) { rowsKey = k; most = v.length; }
-    }
-    if (most) { try { table = await dataClient.table(result, rowsKey); } catch (e) { log(`the rows under ${rowsKey} of ${toolName} are no table:`, e); } }
-  }
-  const clean: any = { ...result };
-  if (clean._meta) {
-    const m = { ...clean._meta };
-    delete m[EXT];
-    delete m[dp.INPUTS_META];
-    clean._meta = Object.keys(m).length ? m : undefined;
-  }
-  // A table that came with a handle is kept whatever its size, also an empty one: the model could not use the
-  // server's own id with arrow_* tools, and nothing would release it.
-  if (table && (found.handle || (table.numRows > 0 && bigInline(result, table)))) {
-    return summarize(storeLocal(targetName, found, table), clean, rowsKey);
-  }
-  return clean;
 }
 
 /**
- * Rows `from` to `to` of a table as an answer of at most ANSWER_MAX_BYTES, as many of them as fit. The rows stand in
- * the answer twice, as text and as structured content, and both are counted, with what JSON adds to a text inside
- * a text. Rows are made in growing steps, so that 500 wide rows are not made to send one.
+ * The answer for a result of a target. Nothing of the result is lost: a table that came with a handle, and each value
+ * that is too large for the context, is held under a local handle that the answer names, and the rest stays in it.
+ * A result with nothing large goes on as it is.
  */
-function rowsAnswer(e: LocalEntry, table: any, from: number, to: number, rest: Record<string, unknown>) {
-  const jsonBytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v));
-  const build = (rows: unknown[], more: Record<string, unknown>) => {
-    const value = { localHandle: e.id, ...rest, returned: rows.length, ...more, rows };
+function answer(targetName: string, found: any, fetched: any, result: any) {
+  const texts: string[] = (result.content ?? []).filter((c: any) => typeof c?.text === 'string').map((c: any) => c.text);
+  let said = texts.join('\n');
+  let given: unknown = result.structuredContent;
+  // Some servers send their rows as JSON in the text, and nothing beside it.
+  let fromText: unknown;
+  if (said.length > INLINE_HANDLE_BYTES && texts.length === 1) { try { fromText = JSON.parse(said); } catch { /* a text */ } }
+  if (given === undefined && fromText !== undefined && typeof fromText === 'object') {
+    given = Array.isArray(fromText) ? { rows: fromText } : fromText;
+    said = '';
+  }
+  const values = Object.entries(isRecord(given) ? given : {}).filter(([k]) => !fetched || !OF_THE_HANDLE.has(k));
+  const manyRows = (v: unknown) => Array.isArray(v) && v.length > INLINE_HANDLE_ROWS && v.every(isRecord);
+  if (!fetched && !values.some(([, v]) => manyRows(v)) && jsonBytes(given ?? {}) <= INLINE_HANDLE_BYTES) return result;
+
+  const keep = new Set<string>();
+  const held: { key: string; entry: LocalEntry }[] = [];
+  const hold = (key: string, v: unknown) => {
+    const { table, asJson } = tableOfValues(Array.isArray(v) ? v : [v]);
+    held.push({ key, entry: storeLocal(targetName, null, table, keep, asJson) });
+  };
+  if (fetched) held.push({ key: 'rows', entry: storeLocal(targetName, found, fetched, keep) });
+  const kept: Record<string, unknown> = {}, others: Record<string, unknown> = {};
+  let used = 0;
+  for (const [k, v] of values) {
+    const size = jsonBytes(v);
+    if ((manyRows(v) || size > VALUE_MAX_BYTES) && held.length < 16) hold(k, v);
+    else if (!manyRows(v) && (used += size + k.length) <= INLINE_HANDLE_BYTES) kept[k] = v;
+    else others[k] = v;
+  }
+  if (Object.keys(others).length) hold('otherValues', others);
+  if (said.length > SAID_MAX_CHARS) {
+    if (fromText === undefined) hold('text', said); // as JSON it is the structured content once more
+    said = `${said.slice(0, SAID_MAX_CHARS)}\n[The target's text went on: ${said.length} characters, of which the first ${SAID_MAX_CHARS} are above.]`;
+  }
+  if (!held.length) return result;
+
+  // The one that the answer is about: what came with a handle, or what has the most rows.
+  const first = fetched ? held[0] : held.reduce((a, b) => (b.entry.table.numRows > a.entry.table.numRows ? b : a));
+  const beside = held.filter(h => h !== first);
+  const { entry } = first;
+  const own: Record<string, unknown> = {
+    localHandle: entry.id, target: entry.target, handleId: entry.original ?? undefined, remoteLive: entry.remoteLive,
+    rowCount: entry.table.numRows, byteSize: entry.bytes, ...columnsShown(entry, 4096),
+    ...(entry.asJson.length && { asJson: entry.asJson.slice(0, 50) }),
+    expiresAt: entry.expires ? new Date(entry.expires).toISOString() : undefined,
+    ...(beside.length && { alsoHeld: Object.fromEntries(beside.map(h => [h.key, { localHandle: h.entry.id, rowCount: h.entry.table.numRows, byteSize: h.entry.bytes }])) }),
+  };
+  const both = Object.entries(kept).filter(([k]) => k in own);
+  for (const [k] of both) delete kept[k];
+  const text = [
+    said, describe(entry),
+    ...beside.map(h => `"${h.key}" of the result is held too, as ${h.entry.id}: ${h.entry.table.numRows} row${h.entry.table.numRows === 1 ? '' : 's'}, [${short(h.entry.columns.map(f => `${f.name}: ${f.arrowType}`).join(', '), 200)}]`),
+  ].filter(Boolean).join('\n');
+  return {
+    content: [{ type: 'text', text }, ...(result.content ?? []).filter((c: any) => c?.type !== 'text')],
+    structuredContent: { ...kept, ...own, ...(both.length && { fromTarget: Object.fromEntries(both) }) },
+    ...(result.isError && { isError: true }),
+  };
+}
+
+// A key that no result has: the bridge makes its tables itself, from `structuredContent` as it came.
+const NO_KEY = '\0arrow-bridge';
+
+async function forward(targetName: string, toolName: string, args: any, signal?: AbortSignal) {
+  const t = targets.get(targetName);
+  if (!t) return errResult(`unknown target: ${targetName}`);
+  if (t.error) return errResult(`target ${targetName} is unavailable: ${t.error}`);
+  const found = await dataClient.callTool(t.client, { name: toolName, arguments: rewriteArgs(args ?? {}) }, { key: NO_KEY }, { signal });
+  const result: any = { ...found.result };
+  if (result._meta) {
+    const m = { ...result._meta };
+    delete m[EXT];
+    delete m[dp.INPUTS_META];
+    result._meta = Object.keys(m).length ? m : undefined;
+  }
+  let table: any = null;
+  if (found.handle) {
+    try { table = await found.table(); } catch (e) { log(`out-of-band fetch failed for ${targetName}__${toolName}:`, e); }
+    // A server handle the bridge could not fetch must not dangle in the result: arrow_* tools cannot service a raw
+    // hdl_ id. Why it failed can name a socket or a region, so that is in the log and not in the answer.
+    if (!table) {
+      try { await dataClient.release(t.client, found.handle); } catch { /* best effort */ }
+      // Small results can have their rows in the message as well.
+      if (!Array.isArray(result.structuredContent?.rows)) {
+        return errResult(`${targetName}__${toolName}: the server returned a handle, and the bridge could not fetch its table. The tool has run. No rows are available; the log of the bridge says why.`);
+      }
+    }
+  }
+  return answer(targetName, found, table, result);
+}
+
+/**
+ * Items `from` to `to` of a list as an answer of at most ANSWER_MAX_BYTES, as many of them as fit. They stand in the
+ * answer twice, as text and as structured content, and both are counted, with what JSON adds to a text inside a text.
+ * `make` gives the items from a place on. They are made in growing steps, so that 500 are not made to send one.
+ */
+function bounded(rest: Record<string, unknown>, key: string, from: number, to: number, make: (at: number, count: number) => unknown[], tooLarge: string) {
+  const build = (items: unknown[], more: Record<string, unknown>) => {
+    const value = { ...rest, returned: items.length, ...more, [key]: items };
     return { content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value };
   };
-  const asked = Math.max(0, Math.min(to, table.numRows) - from);
+  const asked = Math.max(0, to - from);
   // The frame of the message, and the longest that the notes about a cut can be.
-  const fixed = jsonBytes({ jsonrpc: '2.0', id: Number.MAX_SAFE_INTEGER, result: build([], { truncated: true, nextOffset: Number.MAX_SAFE_INTEGER, returned: SLICE_CAP }) }) + 64;
-  const rows: unknown[] = [];
+  const fixed = jsonBytes({ jsonrpc: '2.0', id: Number.MAX_SAFE_INTEGER, result: build([], { truncated: true, nextOffset: Number.MAX_SAFE_INTEGER, returned: Number.MAX_SAFE_INTEGER }) }) + 64;
+  const items: unknown[] = [];
   let used = fixed, full = false, first = 0;
-  for (let step = 8; rows.length < asked && !full; step *= 2) {
-    const at = from + rows.length;
-    for (const row of codec.rowsFromTable(table.slice(at, Math.min(at + step, from + asked)))) {
-      const compact = JSON.stringify(row);
-      const cost = Buffer.byteLength(compact) + Buffer.byteLength(JSON.stringify(compact)) - 2 + 2;
-      if (!rows.length) first = cost;
+  for (let step = 8; items.length < asked && !full; step *= 2) {
+    for (const item of make(from + items.length, Math.min(step, asked - items.length))) {
+      const compact = JSON.stringify(item);
+      const cost = Buffer.byteLength(compact) + jsonBytes(compact);
+      if (!items.length) first = cost;
       if (used + cost > ANSWER_MAX_BYTES) { full = true; break; }
-      rows.push(row);
+      items.push(item);
       used += cost;
     }
   }
-  if (!rows.length && asked > 0) {
-    return errResult(`one row of ${table.numCols === e.table.numCols ? 'this table' : 'these columns'} makes an answer of ${fixed + first} bytes, more than the ${ANSWER_MAX_BYTES} bytes that one answer may have (ARROW_ANSWER_MAX_BYTES). Ask arrow_slice for fewer columns, or write the table to a file with arrow_export.`);
+  if (!items.length && asked > 0) {
+    return errResult(`${tooLarge.replace('{}', String(fixed + first))}, more than the ${ANSWER_MAX_BYTES} bytes that one answer may have (ARROW_ANSWER_MAX_BYTES). Ask arrow_slice for fewer columns, or write the table to a file with arrow_export.`);
   }
-  return build(rows, rows.length < asked ? { truncated: true, nextOffset: from + rows.length } : {});
+  return build(items, items.length < asked ? { truncated: true, nextOffset: from + items.length } : {});
+}
+
+const rowsAnswer = (e: LocalEntry, table: any, from: number, to: number, rest: Record<string, unknown>) =>
+  bounded({ localHandle: e.id, ...rest }, 'rows', from, Math.min(to, table.numRows),
+    (at, count) => codec.rowsFromTable(table.slice(at, at + count)),
+    `one row of ${table.numCols === e.table.numCols ? 'this table' : 'these columns'} makes an answer of {} bytes`);
+
+/** The statistics of one column. What they leave out is in them: nulls, NaN, the unit of a time. */
+function columnStats(table: any, at: number) {
+  const field = table.schema.fields[at], col = table.getChildAt(at);
+  const { DataType } = arrow;
+  // A dictionary has the type of its values: numbers behind one are numbers. Its values can be null as well.
+  const type = DataType.isDictionary(field.type) ? field.type.dictionary : field.type;
+  let nulls = col.nullCount; // a cached, offset-aware popcount of the validity bitmap
+  if (col.data.some((d: any) => d.dictionary?.nullCount > 0)) {
+    nulls = 0;
+    for (let i = 0; i < col.length; i++) if (col.get(i) === null) nulls++;
+  }
+  const head = { column: field.name, count: col.length, nulls };
+  if (NON_NUMERIC_IDS.has(type.typeId)) return { ...head, numeric: 0 };
+  // What a double holds exactly is a number in the answer, and the rest is text, as arrow_head writes it.
+  const plain = (v: number | bigint) => (typeof v === 'number' ? (Number.isFinite(v) ? v : String(v))
+    : v >= BigInt(Number.MIN_SAFE_INTEGER) && v <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(v) : v.toString());
+
+  if (DataType.isTimestamp(type) || DataType.isDate(type) || DataType.isDecimal(type)) {
+    // These are read as arrow_head reads them: whole milliseconds, and the text of a decimal, here without its point.
+    const scale = DataType.isDecimal(type) ? Math.max(0, type.scale) : 0;
+    const one = table.selectAt([at]);
+    let n = 0, least = 0n, most = 0n, total = 0n;
+    for (let from = 0; from < col.length; from += 5000) {
+      for (const row of codec.rowsFromTable(one.slice(from, from + 5000))) {
+        const cell = row[field.name];
+        if (cell === null) continue;
+        const v = BigInt(String(cell).replace('.', ''));
+        if (!n || v < least) least = v;
+        if (!n || v > most) most = v;
+        total += v;
+        n++;
+      }
+    }
+    if (!DataType.isDecimal(type)) return { ...head, numeric: n, unit: 'milliseconds since 1970-01-01', ...(n && { min: plain(least), max: plain(most) }) };
+    const text = (v: bigint) => {
+      const digits = (v < 0n ? -v : v).toString().padStart(scale + 1, '0');
+      return (v < 0n ? '-' : '') + (scale ? `${digits.slice(0, -scale)}.${digits.slice(-scale)}` : digits);
+    };
+    return { ...head, numeric: n, ...(n && { min: text(least), max: text(most), sum: text(total), mean: Number(text(total)) / n }) };
+  }
+
+  // Whole numbers of 64 bits are added up as they are: as a double, 9007199254740993 would be 9007199254740992. A
+  // union can have both kinds, and JavaScript compares the two exactly.
+  let n = 0, nan = 0, doubles = 0, sum = 0, total = 0n;
+  let least: number | bigint = 0, most: number | bigint = 0;
+  for (let i = 0; i < col.length; i++) {
+    const v = col.get(i);
+    if (typeof v === 'number') {
+      if (Number.isNaN(v)) { nan++; continue; }
+      sum += v;
+      doubles++;
+    } else if (typeof v === 'bigint') {
+      total += v;
+    } else {
+      continue;
+    }
+    if (!n || v < least) least = v;
+    if (!n || v > most) most = v;
+    n++;
+  }
+  const all = doubles ? sum + Number(total) : total;
+  return {
+    ...head, numeric: n, ...(nan && { nan }),
+    ...((DataType.isTime(type) || DataType.isDuration(type)) && { unit: String(type) }),
+    ...(n && { min: plain(least), max: plain(most), sum: plain(all), mean: plain(Number(all) / n) }),
+  };
 }
 
 /** Where arrow_export may write `path`: inside EXPORT_DIR, also after every link on the way is followed. */
@@ -376,6 +549,48 @@ function exportTarget(path: string): string {
   return target;
 }
 
+/** Writes all of it. One write may take only a part, and says so only by the number that it returns. */
+function writeAll(fd: number, data: string | Uint8Array): number {
+  const bytes = typeof data === 'string' ? Buffer.from(data, 'utf8') : data;
+  for (let at = 0; at < bytes.length;) {
+    const written = writeSync(fd, bytes, at, bytes.length - at);
+    if (!written) throw new Error('the file takes no more');
+    at += written;
+  }
+  return bytes.length;
+}
+
+/**
+ * Makes a file whole or not at all. It is written beside its place under a name of its own, and takes its place when
+ * it is done: an export that fails leaves the file that was there, and no part of a new one.
+ */
+function writeWhole(path: string, overwrite: boolean, write: (fd: number) => number): number {
+  const there = () => { try { return lstatSync(path); } catch { return null; } };
+  const taken = () => new Error('it is there already. It is kept: give another path, or overwrite: true to replace it');
+  const before = there();
+  if (before && !overwrite) throw taken();
+  if (before && !before.isFile()) throw new Error('it is there already and is no plain file, and none is written through a link');
+  const part = join(dirname(path), `.${basename(path).slice(0, 100)}.${randomBytes(6).toString('hex')}.part`);
+  const fd = openSync(part, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o644);
+  try {
+    let bytes: number;
+    try { bytes = write(fd); } finally { closeSync(fd); }
+    if (overwrite) { renameSync(part, path); return bytes; }
+    // A link is made only where nothing is, also when something came there meanwhile. Some file systems have none.
+    try { linkSync(part, path); } catch (e: any) {
+      if (e?.code === 'EEXIST') throw taken();
+      try { copyFileSync(part, path, constants.COPYFILE_EXCL); } catch (c: any) {
+        if (c?.code === 'EEXIST') throw taken();
+        try { unlinkSync(path); } catch { /* it was not made */ }
+        throw c;
+      }
+    }
+    return bytes;
+  } finally {
+    try { unlinkSync(part); } catch { /* it has its place */ }
+  }
+}
+
 function entryOrError(handle: string): LocalEntry | ReturnType<typeof errResult> {
   const e = locals.get(handle);
   if (!e) return errResult(`unknown local handle: ${handle} (see arrow_tables; server hdl_ ids are not bridge handles)`);
@@ -390,6 +605,7 @@ async function connectTarget(spec: TargetSpec) {
     ...(spec.env ? { env: { ...getDefaultEnvironment(), ...spec.env } } : {}),
     stderr: 'pipe',
   });
+  transports.push(transport);
   // What the target writes there is read, or the pipe fills and a target that waits to write its log answers no
   // more. It goes on to the bridge's own error output, a line at a time, under the target's name.
   let rest = '';
@@ -400,10 +616,22 @@ async function connectTarget(spec: TargetSpec) {
     for (const line of lines) if (line.trim()) log(`${spec.name}: ${line.length > 2000 ? line.slice(0, 2000) + ' ...' : line}`);
   });
   const client = new Client({ name: 'qwen-arrow-bridge', version: '0.1.0' }, { extensions: [dataClient] });
-  await client.connect(transport);
-  const listed = await client.listTools();
+  let listed: any;
+  try {
+    await client.connect(transport);
+    listed = await client.listTools();
+  } catch (e) { // it may have started all the same
+    await client.close().catch(() => {});
+    throw e;
+  }
   const t: Target = { spec, client, tools: listed.tools ?? [] };
   targets.set(spec.name, t);
+  client.onclose = () => {
+    if (shuttingDown) return;
+    t.error = 'its connection was closed, so it has ended or was stopped';
+    for (const e of locals.values()) if (e.target === spec.name) { e.remoteLive = false; if (e.timer) clearTimeout(e.timer); }
+    log(`target ${spec.name}: ${t.error}`);
+  };
   for (const tool of t.tools) {
     server.registerTool(
       `${spec.name}__${tool.name}`,
@@ -411,8 +639,8 @@ async function connectTarget(spec: TargetSpec) {
         description: `[${spec.name}] ${tool.description ?? ''} (data-plane bridge: large results become local handles)`.trim(),
         inputSchema: fromJsonSchema(tool.inputSchema ?? { type: 'object' }),
       },
-      async (args: any) => {
-        try { return await forward(spec.name, tool.name, args); }
+      async (args: any, ctx: any) => {
+        try { return await forward(spec.name, tool.name, args, ctx?.mcpReq?.signal); }
         catch (e: any) { return errResult(`${spec.name}__${tool.name} failed: ${e?.message ?? e}`); }
       },
     );
@@ -426,19 +654,23 @@ server.registerTool('arrow_targets', {
   description: 'List the mcp-arrow servers this bridge connects to, their status and mirrored tool names.',
   inputSchema: z.object({}).shape,
 }, async () => okJson({ targets: [...targets.values()].map(t => ({
-  name: t.spec.name, command: t.spec.command, args: t.spec.args ?? [], cwd: t.spec.cwd ?? HOME,
+  // Not how it is started: a command line can have a password in it.
+  name: t.spec.name,
   status: t.error ? `error: ${t.error}` : 'connected',
   tools: t.tools.map((x: any) => `${t.spec.name}__${x.name}`),
 })) }));
 
 server.registerTool('arrow_tables', {
-  description: 'List the tables the bridge holds: local handle, target, rows, bytes, schema, lease state.',
-  inputSchema: z.object({}).shape,
-}, async () => okJson({ tables: [...locals.values()].map(e => ({
-  localHandle: e.id, target: e.target, rowCount: e.table.numRows, byteSize: e.bytes,
-  columns: e.columns, remoteHandle: e.original, remoteLive: e.remoteLive,
-  expiresAt: e.expires ? new Date(e.expires).toISOString() : null,
-})) }));
+  description: 'List the tables the bridge holds: local handle, target, rows, bytes, schema, lease state. Go on from nextOffset when truncated is set.',
+  inputSchema: z.object({ offset: z.number().int().min(0).optional() }).shape,
+}, async ({ offset }: any) => {
+  const all = [...locals.values()];
+  return bounded({}, 'tables', offset ?? 0, all.length, (at, count) => all.slice(at, at + count).map(e => ({
+    localHandle: e.id, target: e.target, rowCount: e.table.numRows, byteSize: e.bytes,
+    ...columnsShown(e, 1024), remoteHandle: e.original, remoteLive: e.remoteLive,
+    expiresAt: e.expires ? new Date(e.expires).toISOString() : null,
+  })), 'one table makes an answer of {} bytes');
+});
 
 server.registerTool('arrow_head', {
   description: `First rows of a held table (default 10, max 100, and as many as fit in ${ANSWER_MAX_BYTES} bytes: truncated and nextOffset say when rows were left out).`,
@@ -469,56 +701,23 @@ server.registerTool('arrow_slice', {
 });
 
 server.registerTool('arrow_schema', {
-  description: 'Schema of a held table: column names, Arrow types, nullability.',
-  inputSchema: z.object({ handle: z.string() }).shape,
-}, async ({ handle }: any) => {
+  description: 'Schema of a held table: column names, Arrow types, nullability. Go on from nextOffset when truncated is set.',
+  inputSchema: z.object({ handle: z.string(), offset: z.number().int().min(0).optional() }).shape,
+}, async ({ handle, offset }: any) => {
   const e = entryOrError(handle); if (e.isError) return e;
-  return okJson({ localHandle: e.id, rowCount: e.table.numRows, columns: e.columns });
+  return bounded({ localHandle: e.id, rowCount: e.table.numRows, columnCount: e.columns.length }, 'columns', offset ?? 0, e.columns.length,
+    (at, count) => e.columns.slice(at, at + count), 'one column makes an answer of {} bytes');
 });
 
 server.registerTool('arrow_stats', {
-  description: 'Per-column stats of a held table: nulls, and for numeric columns min/max/mean/sum.',
-  inputSchema: z.object({ handle: z.string(), column: z.string().optional() }).shape,
-}, async ({ handle, column }: any) => {
+  description: 'Per-column stats of a held table: nulls, and for numeric columns min/max/mean/sum, for times min/max. Infinity counts, and NaN is counted apart. Go on from nextOffset, a column, when truncated is set.',
+  inputSchema: z.object({ handle: z.string(), column: z.string().optional(), offset: z.number().int().min(0).optional() }).shape,
+}, async ({ handle, column, offset }: any) => {
   const e = entryOrError(handle); if (e.isError) return e;
-  const names = column ? [column] : e.table.schema.fields.map((f: any) => f.name);
-  const out: any[] = [];
-  for (const name of names) {
-    const col = e.table.getChild(name);
-    if (!col) return errResult(`unknown column: ${name}`);
-    // nullCount is a cached, offset-aware popcount of the validity bitmap.
-    const nulls = col.nullCount;
-    // A dictionary has the type of its values: numbers behind one are numbers.
-    const typeId = col.type?.typeId === arrow.Type.Dictionary ? col.type.dictionary?.typeId : col.type?.typeId;
-    if (NON_NUMERIC_IDS.has(typeId)) {
-      out.push({ column: name, count: col.length, nulls, numeric: 0 });
-      continue;
-    }
-    // 64-bit integers are added up as they are. As a double, 9007199254740993 would be 9007199254740992.
-    let numeric = 0, min = Infinity, max = -Infinity, sum = 0;
-    let whole = 0, least = 0n, most = 0n, total = 0n;
-    for (let i = 0; i < col.length; i++) {
-      const v = col.get(i);
-      if (v === null || v === undefined) continue;
-      if (typeof v === 'bigint') {
-        if (!whole || v < least) least = v;
-        if (!whole || v > most) most = v;
-        total += v;
-        whole++;
-        continue;
-      }
-      const num = typeof v === 'number' ? v : NaN;
-      if (Number.isFinite(num)) { numeric++; if (num < min) min = num; if (num > max) max = num; sum += num; }
-    }
-    if (whole) {
-      // What a double holds exactly is a number in the answer, and the rest is text, as arrow_head writes it.
-      const exact = (v: bigint) => (v >= BigInt(Number.MIN_SAFE_INTEGER) && v <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(v) : v.toString());
-      out.push({ column: name, count: col.length, nulls, numeric: whole, min: exact(least), max: exact(most), sum: exact(total), mean: Number(total) / whole });
-      continue;
-    }
-    out.push({ column: name, count: col.length, nulls, numeric, ...(numeric ? { min, max, sum, mean: sum / numeric } : {}) });
-  }
-  return okJson({ localHandle: e.id, stats: out });
+  const from = column === undefined ? offset ?? 0 : e.columns.findIndex(c => c.name === column);
+  if (from < 0) return errResult(`unknown column: ${column}`);
+  return bounded({ localHandle: e.id }, 'stats', from, column === undefined ? e.columns.length : from + 1,
+    (at, count) => Array.from({ length: count }, (_, i) => columnStats(e.table, at + i)), 'one column makes an answer of {} bytes');
 });
 
 server.registerTool('arrow_export', {
@@ -529,63 +728,40 @@ server.registerTool('arrow_export', {
 }, async ({ handle, path: asked, format, overwrite }: any) => {
   const e = entryOrError(handle); if (e.isError) return e;
   const fmt = format ?? 'ipc';
-  let path: string, fd: number;
   try {
-    path = exportTarget(asked);
-    if (overwrite && existsSync(path) && !lstatSync(path).isFile()) throw new Error(`${asked} is there already and is no plain file`);
-    // O_EXCL makes the file or fails, and follows no link. With overwrite, O_NOFOLLOW where the system has it.
-    fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | (overwrite ? constants.O_TRUNC : constants.O_EXCL) | (constants.O_NOFOLLOW ?? 0), 0o644);
-  } catch (err: any) {
-    if (err?.code === 'EEXIST') return errResult(`${asked} is there already. It is kept: give another path, or overwrite: true to replace it.`);
-    if (err?.code === 'ELOOP') return errResult(`${asked} is a link, and arrow_export writes through none (ARROW_EXPORT_DIR is ${EXPORT_DIR}).`);
-    return errResult(`arrow_export: ${err?.message ?? err}`);
-  }
-  let bytes: number;
-  if (fmt === 'ipc') {
-    try {
-      const buf = arrow.RecordBatchFileWriter.writeAll(e.table).toUint8Array(true);
-      writeFileSync(fd, buf);
-      bytes = buf.length;
-    } finally {
-      closeSync(fd);
-    }
-  } else {
-    // Windowed: materialize one bounded slice of rows at a time so peak memory
-    // stays flat and rowsFromTable's whole-table size guards (50M cells / 256MB
-    // text) never trip on a large held table.
-    const cell = (v: any) => {
-      if (v === null || v === undefined) return '';
-      const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
-      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-    };
-    const cols = e.table.schema.fields.map((f: any) => f.name);
-    const n = e.table.numRows;
-    const WINDOW = 5000;
-    bytes = 0;
-    try {
-      if (fmt === 'csv') {
-        bytes += writeSync(fd, cols.map(cell).join(',') + '\n');
-        for (let s = 0; s < n; s += WINDOW) {
-          const rows = codec.rowsFromTable(e.table.slice(s, Math.min(s + WINDOW, n)));
-          if (!rows.length) continue;
-          bytes += writeSync(fd, rows.map((r: any) => cols.map((c: string) => cell(r[c])).join(',')).join('\n') + '\n');
+    const path = exportTarget(asked);
+    const bytes = writeWhole(path, overwrite === true, (fd) => {
+      if (fmt === 'ipc') {
+        try { return writeAll(fd, arrow.RecordBatchFileWriter.writeAll(e.table).toUint8Array(true)); } catch (err: any) {
+          if (err?.code) throw err;
+          throw new Error(`this table cannot be an Arrow file (${err?.message ?? err}). format json or csv can hold it`);
         }
-      } else {
-        bytes += writeSync(fd, '[');
-        let first = true;
-        for (let s = 0; s < n; s += WINDOW) {
-          const rows = codec.rowsFromTable(e.table.slice(s, Math.min(s + WINDOW, n)));
-          if (!rows.length) continue;
-          bytes += writeSync(fd, (first ? '' : ',') + rows.map((r: any) => JSON.stringify(r)).join(','));
-          first = false;
-        }
-        bytes += writeSync(fd, ']');
       }
-    } finally {
-      closeSync(fd);
-    }
+      // Windowed: materialize one bounded slice of rows at a time so peak memory
+      // stays flat and rowsFromTable's whole-table size guards (50M cells / 256MB
+      // text) never trip on a large held table.
+      const cell = (v: any) => {
+        if (v === null || v === undefined) return '';
+        const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
+        return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+      };
+      const cols = e.columns.map(c => c.name);
+      const n = e.table.numRows;
+      const WINDOW = 5000;
+      let written = writeAll(fd, fmt === 'csv' ? cols.map(cell).join(',') + '\n' : '[');
+      for (let s = 0; s < n; s += WINDOW) {
+        const rows = codec.rowsFromTable(e.table.slice(s, Math.min(s + WINDOW, n)));
+        if (!rows.length) continue;
+        written += writeAll(fd, fmt === 'csv'
+          ? rows.map((r: any) => cols.map((c: string) => cell(r[c])).join(',')).join('\n') + '\n'
+          : (s ? ',' : '') + rows.map((r: any) => JSON.stringify(r)).join(','));
+      }
+      return fmt === 'csv' ? written : written + writeAll(fd, ']');
+    });
+    return okJson({ localHandle: e.id, path, format: fmt, rowCount: e.table.numRows, bytesWritten: bytes });
+  } catch (err: any) {
+    return errResult(`arrow_export wrote nothing to ${asked}: ${err?.message ?? err} (ARROW_EXPORT_DIR is ${EXPORT_DIR}).`);
   }
-  return okJson({ localHandle: e.id, path, format: fmt, rowCount: e.table.numRows, bytesWritten: bytes });
 });
 
 server.registerTool('arrow_release', {
@@ -604,6 +780,9 @@ server.registerTool('arrow_extend', {
   if (!e.remoteLive || !e.original) return errResult(`${handle} has no live server handle (local-only or expired)`);
   const t = targets.get(e.target);
   if (!t) return errResult(`${handle} came from the target ${e.target}, which is not connected`);
+  // The server sets the time anew, so a shorter one would end a lease that still has longer.
+  const has = e.expires !== null && e.expires >= Date.now() + (seconds ?? 300) * 1000;
+  if (has) return okJson({ localHandle: e.id, handleId: e.original, expiresAt: new Date(e.expires!).toISOString(), note: 'The lease is longer than that already, and is left as it is.' });
   try {
     const exp = await dataClient.extendLease(t.client, e.original, seconds ?? 300);
     e.expires = Date.parse(exp);
@@ -640,12 +819,17 @@ async function shutdown(signal: string) {
   shuttingDown = true;
   const ids = [...locals.keys()];
   log(`${signal}: releasing ${ids.length} held table(s)`);
-  await Promise.race([
-    // The leases first, over connections that are still open, and then the targets themselves.
-    Promise.allSettled(ids.map(id => releaseLocal(id)))
-      .then(() => Promise.allSettled([...targets.values()].map(t => t.client?.close()))),
-    new Promise(r => setTimeout(r, 3000)),
-  ]);
+  const within = (ms: number, work: Promise<unknown>) => Promise.race([work, new Promise(r => setTimeout(r, ms))]);
+  // The leases first, over connections that are still open, and then the targets themselves: asked by the end of
+  // their input, and then told. One that no longer listens does not outlive the bridge.
+  await within(1500, Promise.allSettled(ids.map(id => releaseLocal(id))));
+  const pids: number[] = transports.map(t => t.pid).filter(Boolean);
+  await within(1000, Promise.allSettled(transports.map(t => t.close())));
+  const alive = () => pids.filter(pid => { try { process.kill(pid, 0); return true; } catch { return false; } });
+  for (const end of ['SIGTERM', 'SIGKILL'] as const) {
+    for (const pid of alive()) { try { process.kill(pid, end); } catch { /* it has ended */ } }
+    for (let n = 0; n < 15 && alive().length; n++) await new Promise(r => setTimeout(r, 20));
+  }
   process.exit(0);
 }
 process.on('SIGTERM', () => { void shutdown('SIGTERM'); });

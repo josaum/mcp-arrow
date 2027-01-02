@@ -16,11 +16,22 @@ Qwen Code ── standard JSON MCP ── arrow-bridge ── data-plane MCP ─
 - Mirrored target tools `<target>__<tool>`: large results come back as a
   summary + local handle `ah_N`; the rows stay in the bridge.
   The summary keeps what the target said beside its rows, up to 2000
-  characters, so a remark such as "this table was cut" is not lost. Rows that
-  a target sends in the message under a key of its own are kept out in the
-  same way, and a table that came with a handle is held even when it is empty.
-- `arrow_stats` adds 64-bit integers up exactly, and writes a result that a
-  double cannot hold as text. Numbers behind a dictionary are counted.
+  characters, so a remark such as "this table was cut" is not lost. A table
+  that came with a handle is held even when it is empty.
+- Nothing of a large result is lost. Each list of more than 50 rows, and each
+  value of more than 2048 bytes, gets a local handle of its own: the answer is
+  about the one with the most rows and names the others under `alsoHeld`. The
+  rest of the result stays in the answer, with `isError` and pictures. Where
+  the target and the bridge use one name, the target's value is in
+  `fromTarget`. Rows that are JSON in the text and nowhere else are held too.
+- Rows that came as JSON read back as they were sent. A column whose values
+  are not of one plain type is held as JSON text, cell by cell, and named
+  under `asJson`. A field that a row does not have is null.
+- Of two columns with one name the second is renamed, `id_2`, and the answer
+  says so.
+- `arrow_stats` adds 64-bit integers and decimals up exactly, and writes what
+  a double cannot hold as text. It counts NaN apart, and gives times their
+  unit.
 - What a target writes to its error output goes to the bridge's own, under
   the target's name.
 - `arrow_tables / arrow_head / arrow_slice / arrow_schema / arrow_stats /
@@ -33,8 +44,11 @@ Qwen Code ── standard JSON MCP ── arrow-bridge ── data-plane MCP ─
 - `arrow_export` writes only inside `ARROW_EXPORT_DIR` (default
   `~/mcp-arrow-exports`), and keeps a file that is there unless the call says
   `overwrite: true`. See [Security posture](#security-posture).
+- An export is written beside its place and moved there when it is whole. One
+  that fails leaves the old file, and no part of a new one.
 - The bridge ends when its input ends or on SIGTERM/SIGINT, releases the
-  leases it holds and closes its targets.
+  leases it holds and ends its targets, also one that no longer listens. A
+  call that the client cancels is cancelled at the target.
 - Local handles in tool arguments are rewritten to the server's `hdl_…` ids;
   cross-server handle passing attaches the source envelope automatically
   (`DataClient`), so servers move bytes between themselves.
@@ -123,13 +137,26 @@ benchmark suite:
   an existing file is replaced only with `overwrite: true`. Point the variable
   at a directory whose files may be replaced by a model.
 
+- The model is told the name, the state and the tools of a target, and not its
+  command line, which can have a password in it. Why a fetch failed is in the
+  log of the bridge only.
+
+## Limits
+
+- A long text that is not JSON goes on to the model as it came: the bridge
+  cannot tell rows in it from prose.
+- CSV and JSON have times in whole milliseconds, as `arrow_head` has. Arrow IPC
+  keeps them exact.
+- A target that has ended is not started again. Its tables stay readable.
+
 ## Tested
 
 `test/qwen-bridge.test.ts` starts the bridge with the orders demo as its target
 and drives it over stdio as Qwen Code does: handles, the two bounds, where
 export may write, and the end of input. A second target, `test/qwen-target.ts`,
 gives the answers that the demo does not: rows under another key, a remark
-after the rows, integers beyond a double. CI runs it with the TypeScript tests,
+after the rows, integers beyond a double, lists that are no flat table, a
+target that dies or hangs. CI runs it with the TypeScript tests,
 and `tsc` checks `src/server.ts`. Qwen Code itself is not part of the test, and
 an empty table that comes with a handle was tried by hand against
 `arrow_mcp_server` only: the two servers in this test send such a table

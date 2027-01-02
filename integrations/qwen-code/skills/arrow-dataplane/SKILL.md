@@ -19,6 +19,8 @@ band (Arrow Flight on macOS, Flight or shm-posix on Linux).
 2. Inspect with bounded tools — never ask for the whole table:
    - `arrow_tables` — what the bridge holds (handle, rows, bytes, lease).
    - `arrow_schema {handle}` — columns and Arrow types.
+   - A result with more than one large part has a handle for each: see
+     `alsoHeld`. A column named under `asJson` has JSON text in its cells.
    - `arrow_head {handle, n<=100}` / `arrow_slice {handle, offset, limit<=500, columns?}`.
      An answer also has a byte limit: when it says `truncated`, go on from
      `nextOffset`, or name fewer `columns`.
@@ -56,6 +58,7 @@ band (Arrow Flight on macOS, Flight or shm-posix on Linux).
 
 ## Limits and safety
 
+- A long text that is not JSON is not held: it reaches the context as it came.
 - Slices are capped by rows (head 100, slice 500) and by bytes to protect
   the context; export is the path for full data.
 - `arrow_export` refuses a path outside its directory, and a path that leaves
