@@ -6778,7 +6778,10 @@ int main(int argc, char** argv) {
   // Blocks from 4 MB on are mapped one by one and go back when they are freed. glibc begins with 128 KB and raises that as
   // it goes, and until then the buffers of a scan, which are about a megabyte, are mapped and cleared for every batch.
   ::mallopt(M_MMAP_THRESHOLD, 4 << 20);
-  ::mallopt(M_TRIM_THRESHOLD, 32 << 20);  // what may stay free at the end of the heap; fixed as well by the line above
+  // What may stay free at the end of a heap. malloc_trim gives back the free pages inside a heap and not its end, other
+  // than the first heap's, so after everything is released each heap keeps up to this much: with 32 MiB, 11 to 139 MB
+  // stayed from one time to the next. As much as the largest block that comes from a heap costs no time that was measured.
+  ::mallopt(M_TRIM_THRESHOLD, 4 << 20);
   // glibc makes up to eight heaps for each core, and keeps in each what was freed there. Ten scans at once then took 700 to
   // 830 MB from one time to the next, and with eight heaps in all always 710, as fast as before.
   if (std::getenv("MALLOC_ARENA_MAX") == nullptr) ::mallopt(M_ARENA_MAX, 8);
