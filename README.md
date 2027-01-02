@@ -4,7 +4,7 @@
 [![Deploy to GitHub Pages](https://github.com/josaum/mcp-arrow/actions/workflows/pages.yml/badge.svg)](https://github.com/josaum/mcp-arrow/actions/workflows/pages.yml)
 [![Live Demo](https://img.shields.io/badge/demo-live%20on%20GitHub%20Pages-0b4f8a?logo=githubpages&logoColor=white)](https://josaum.github.io/mcp-arrow/)
 [![MCP](https://img.shields.io/badge/MCP-2026--07--28%20%7C%202025-10131a)](https://modelcontextprotocol.io/)
-[![Apache Arrow](https://img.shields.io/badge/Apache%20Arrow-27%20%7C%20JS%2021.2-c1121f?logo=apache&logoColor=white)](https://arrow.apache.org/)
+[![Apache Arrow](https://img.shields.io/badge/Apache%20Arrow-27%20%7C%20JS%2021-c1121f?logo=apache&logoColor=white)](https://arrow.apache.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-Node%2022.12%2B%20%7C%20Browser-3178c6?logo=typescript&logoColor=white)](#use-the-transport)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776ab?logo=python&logoColor=white)](python/README.md)
 [![C++23](https://img.shields.io/badge/C%2B%2B-23%20ADBC%20Server-00599c?logo=cplusplus&logoColor=white)](cpp/README.md)
@@ -20,7 +20,7 @@ Two ways to use it:
 
 Plus an interactive web app hosted on [GitHub Pages](https://josaum.github.io/mcp-arrow/) that runs a real MCP client and server in your browser, lets you dissect every Arrow IPC byte, and benchmarks Arrow vs JSON on your own device.
 
-Uses MCP **2026-07-28** (and the **2025** handshake for older peers), the official TypeScript SDK **2.6**, Apache Arrow JS **21.2**, and Apache Arrow C++ **27**.
+Uses MCP **2026-07-28** (and the **2025** handshake for older peers), the official TypeScript SDK **2**, Apache Arrow JS **21**, and Apache Arrow C++ **27**.
 
 > **Note:** MCP specifies JSON-RPC text on the wire. Out-of-band handles keep standard JSON MCP; carrying MCP messages themselves as Arrow IPC is an experiment, so both ends must use this transport.
 

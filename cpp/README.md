@@ -22,7 +22,7 @@ sudo apt install -y cmake ninja-build g++ libssl-dev libsimdjson-dev libadbc-dri
 
 cmake -S cpp -B cpp/build -G Ninja
 cmake --build cpp/build
-ctest --test-dir cpp/build                 # three unit tests. The others are under "Tested" below
+ctest --test-dir cpp/build                 # 3 unit tests. The others are under "Tested" below
 ```
 
 GCC 13 and Clang 18 both build it without warnings. C++26 is used where CMake lists it for the compiler, which takes a CMake newer than 3.28 and Clang 17 or GCC 14 at least; `-DCMAKE_CXX_STANDARD=23` keeps it off. `-DARROW_MCP_SANITIZE=ON` builds with AddressSanitizer and UBSan.
