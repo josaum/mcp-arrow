@@ -513,8 +513,9 @@ describe('R1: the page asks no other site for anything', () => {
     // A host that gives the page its own origin, which no host should. The page's own policy still holds.
     const shown = await show({}, { sandbox: 'allow-scripts allow-same-origin allow-forms allow-popups' });
     // First, that this test would see a request: a frame beside the page, which has no policy, asks for something.
-    await shown.page.evaluate(() => window.host.stranger('await fetch("http://other.test/from-a-stranger").catch(() => {})'));
-    expect(shown.requests).toEqual([HOST, 'http://other.test/from-a-stranger']);
+    // The addresses are of https, as in a host: there a page is of https, and what it asked of http would be refused without any policy.
+    await shown.page.evaluate(() => window.host.stranger('await fetch("https://other.test/from-a-stranger").catch(() => {})'));
+    expect(shown.requests).toEqual([HOST, 'https://other.test/from-a-stranger']);
 
     const tried = await shown.view.evaluate(async () => {
       const blocked: string[] = [];
@@ -529,28 +530,28 @@ describe('R1: the page asks no other site for anything', () => {
       };
       const socket = () =>
         new Promise((resolve, reject) => {
-          const opened = new WebSocket('ws://other.test/socket');
+          const opened = new WebSocket('wss://other.test/socket');
           opened.onopen = resolve;
           opened.onerror = () => reject(new TypeError('the socket did not open'));
         });
-      const results = [await outcome(() => fetch('http://other.test/fetch')), await outcome(socket)];
-      navigator.sendBeacon('http://other.test/beacon');
+      const results = [await outcome(() => fetch('https://other.test/fetch')), await outcome(socket)];
+      navigator.sendBeacon('https://other.test/beacon');
       const image = document.createElement('img');
-      image.src = 'http://other.test/image.png';
+      image.src = 'https://other.test/image.png';
       const sheet = document.createElement('link');
       sheet.rel = 'stylesheet';
-      sheet.href = 'http://other.test/style.css';
+      sheet.href = 'https://other.test/style.css';
       const frame = document.createElement('iframe');
-      frame.src = 'http://other.test/frame';
+      frame.src = 'https://other.test/frame';
       const script = document.createElement('script');
-      results.push(await outcome(() => (script.src = 'http://other.test/script.js'))); // not even the address: text is no address of a script here
+      results.push(await outcome(() => (script.src = 'https://other.test/script.js'))); // not even the address: text is no address of a script here
       document.body.append(image, sheet, frame, script);
       await new Promise((resolve) => setTimeout(resolve, 300));
       return { results, blocked: [...new Set(blocked)].sort() };
     });
     expect(tried.results).toEqual(['TypeError', 'TypeError', 'TypeError']);
     expect(tried.blocked).toEqual(['connect-src', 'frame-src', 'img-src', 'require-trusted-types-for', 'style-src-elem']);
-    expect(shown.requests).toEqual([HOST, 'http://other.test/from-a-stranger']);
+    expect(shown.requests).toEqual([HOST, 'https://other.test/from-a-stranger']);
   });
 
   it('is the only thing that the tools name, and no tool can be called from it', () => {
