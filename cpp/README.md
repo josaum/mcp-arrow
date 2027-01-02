@@ -2,6 +2,8 @@
 
 One C++ program that is an MCP server on stdin and stdout. It runs SQL through Arrow ADBC, reads Parquet, Arrow IPC and CSV from S3, Azure and local disk, and writes either into a database table. Tools answer with a summary and a handle. The rows stay in the server, in sealed shared memory and behind Arrow Flight, and move from tool to tool without passing through the model.
 
+Before a model uses it, read [Before you give it to a model](#before-you-give-it-to-a-model): the server runs whatever SQL it is given.
+
 It speaks MCP 2026-07-28, and the 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05 handshake for older clients. JSON-RPC batches are accepted after a handshake on 2025-03-26, the one version that has them. A batch may have at most 4,096 items, including notifications and invalid items. A larger batch is rejected as one error with a null id before any item runs. Handles follow this repository's data plane ([docs/data-plane.md](../docs/data-plane.md)), so the Python `DataClient` and `DataPlane` work with it in both directions.
 
 Built against Apache Arrow C++ 27.0.0 and the ADBC 25 driver manager (1.13.0), as C++23. Linux only for now.
@@ -87,6 +89,8 @@ The model then only ever writes `profile://warehouse`. The driver manager puts t
 ```
 
 `arrow` is the host's name for the server. The server tells its clients that it is `arrow-mcp-hyperplane`, with the version that `--version` prints.
+
+To see it answer without a host: the verify skill has a call that can be pasted into a shell, with a database in memory, and says what to expect of it, under [Start and drive](../.claude/skills/verify/SKILL.md#start-and-drive).
 
 ## Tools
 
