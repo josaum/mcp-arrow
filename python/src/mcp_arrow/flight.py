@@ -186,7 +186,7 @@ class _Caller:
             **(params.get("_meta") or {}),
             "io.modelcontextprotocol/protocolVersion": _VERSION,
             "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {"name": "arrow-flight", "version": "2.3.0"},
+            "io.modelcontextprotocol/clientInfo": {"name": "arrow-flight", "version": "2.4.0"},
         }
         if call:
             self._bridge.outgoing[ref] = call
