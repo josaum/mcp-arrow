@@ -1,0 +1,52 @@
+# Working in this repository
+
+Three packages in one repository, tested against each other. CI (`.github/workflows/build.yml`) tests all of them on every push, and `pages.yml` puts the site online from `main`.
+
+| Where | What it is | Set up | Test |
+|---|---|---|---|
+| `package.json`, `src/`, `test/`, `examples/`, `index.html` | The TypeScript package: the Arrow transport and the Node data plane (`src/arrow/`), and the site (the rest of `src/`) | `npm ci` | `PYTHON=python npx vitest run`, then `npm run build`, which also checks the types |
+| `python/` | The `mcp-arrow` package. Its core, `_core.cpp`, is compiled against the Arrow inside pyarrow | `pip install "./python[dev]"`, and again after any change under `python/src`: the tests of all three packages import the installed copy | `python -m pytest python/tests` |
+| `cpp/` | `arrow_mcp_server`, for Linux | [The verify skill](.claude/skills/verify/SKILL.md): how to build it, start it and drive it | `ctest --test-dir cpp/build`, then `python -m pytest cpp/tests -n 4 --dist loadfile`. `ARROW_MCP_SERVER=<binary>` tests another build |
+| `docs/` | The wire format of handles, and its JSON Schema, which two test suites read | | |
+| everywhere | What the documents say | | `python3 scripts/check_docs.py` |
+
+## Reviewing a pull request
+
+- A change in behaviour whose diff changes no document: name the document that states the old behaviour.
+- A sentence in a document that the code of the same diff contradicts.
+- A fact that the diff adds to a second file.
+- A finding says what was sent and what came back. One about access or limits is marked as the owner's.
+- Before proposing another design, read [Decisions and their costs](cpp/ARCHITECTURE.md#decisions-and-their-costs). A proposal that reverses one says what is new since.
+
+## A change is done when
+
+- its tests pass, and a change in behaviour has a test that was seen to fail without it;
+- for `cpp/`, the server was driven by hand as the verify skill shows, and not only tested;
+- the documents say what the code now does, in the same commit, and `python3 scripts/check_docs.py` passes.
+
+A rule of access (`--allow`, what SQL may reach, who can fetch a handle) and a limit on memory, size or time are for the owner to decide. Say so in the pull request, and leave the thread open for him.
+
+## Which document says what
+
+| When this changes | it is said here |
+|---|---|
+| A tool, an argument, a description | `cpp/README.md`, "Tools". Then write `cpp/TOOLS.md` again: `python3 cpp/tests/tools_reference.py cpp/TOOLS.md` |
+| An option of the server | Its usage text. "Options" in `cpp/README.md` is what `--help` prints: paste it again. `cpp/tests/test_docs.py` compares both with the server |
+| The envelope, a transport, a lease, what a reader checks, a term of a result | `docs/data-plane.md` and `docs/schemas/transport-envelope.schema.json` |
+| What `mcp_arrow` or `src/arrow/` exports | `python/README.md`, `README.md` |
+| A version that is needed (Arrow, pyarrow, Python, Node, MCP) | `README.md`, `cpp/README.md`, `python/README.md` |
+| What CI runs and what it requires | `cpp/README.md`, "Tested". How to read a run is in the verify skill |
+| How the server works inside, a decision and what it costs | `cpp/ARCHITECTURE.md` |
+| What an operator has to know before a model uses the server | `cpp/README.md`, "Before you give it to a model" |
+| Anything that the top of `README.md` says in short | also `src/ui/Landing.tsx`, which is the page at josaum.github.io/mcp-arrow |
+
+## Writing documents
+
+- A fact has one home. Other files link to it.
+- `README.md` and the landing page say less than the documents of the packages, and never more. Where they differ, the document of the package is right.
+- A number that the code or CI decides (a default, a limit, a count, a version) is written in digits, so that the check can read it, or it is left out. Do not count tests.
+- A number that is measured anew says where and when: the machine, and the commit or the date.
+- What a later session needs is in the repository or in an issue. Nothing in the repository cites a file outside it.
+- Do not move or rename `README.md`, `cpp/README.md`, `cpp/ARCHITECTURE.md`, `python/README.md`, `docs/data-plane.md` or `docs/schemas/transport-envelope.schema.json`. The site links to them, and answers of the server name them.
+- Plain words and short sentences, one paragraph to a line, as in the rest. Nothing that a test or a measurement does not back.
+- Keep this file short. A command belongs in the README of its package or in the verify skill, and this file links to it.
