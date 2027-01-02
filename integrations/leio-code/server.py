@@ -253,6 +253,20 @@ def _matches(total: int, shown: pa.Table, what: str) -> str:
     return text + (f" `limit` keeps the first {shown.num_rows}." if shown.num_rows < total else "")
 
 
+def _with_own_names(table: pa.Table) -> pa.Table:
+    """A row has one value under each name, so the second column of a name gets another: line, line_2."""
+    names, taken = [], set(table.column_names)
+    for name in table.column_names:
+        if name in names:
+            n = 2
+            while f"{name}_{n}" in taken:
+                n += 1
+            name = f"{name}_{n}"
+            taken.add(name)
+        names.append(name)
+    return table.rename_columns(names)
+
+
 def _unread(lines: int) -> str:
     if not lines:
         return ""
@@ -343,9 +357,10 @@ async def sql(ctx: Context, query: str, graph_kind: str = "", graph_needle: str 
         return _refusal("`sql` needs DuckDB in the environment of this server: pip install duckdb")
     try:
         now = await _current("symbols", "articles", "triples")
-        tables = dict(now.tables)
+        tables, warnings = dict(now.tables), []
         if graph_kind:
-            tables["graph"] = _with_graph_fields((await _graph(graph_kind, graph_needle))[1])
+            data, answer = await _graph(graph_kind, graph_needle)
+            tables["graph"], warnings = _with_graph_fields(answer), data.get("warnings", [])
     except Refused as why:
         return _refusal(why)
     # An engine for this call alone, in memory. It reaches these tables and nothing else: no file, no network, no
@@ -418,7 +433,10 @@ async def sql(ctx: Context, query: str, graph_kind: str = "", graph_needle: str 
     if now.unread and re.search(r"\btriples\b", query, re.IGNORECASE):
         text += _unread(now.unread)
         rest["unread_lines"] = now.unread
-    return _answer(ctx, table, text + now.note, rest)
+    if warnings:
+        text += " leio-code says of its graph: " + "; ".join(map(str, warnings)) + "."
+        rest["warnings"] = warnings
+    return _answer(ctx, _with_own_names(table), text + now.note, rest)
 
 
 @server.tool()

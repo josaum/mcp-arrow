@@ -155,6 +155,9 @@ async def test_an_answer_of_the_command_keeps_all_that_it_has(indexed):
         assert [row["evidence"] for row in rows] == [None, None, "a.rs:10 calls lower_option", '{"file": "b.rs", "why": "imports it"}']
         assert json.loads(rows[0]["entity_json"])["tags"] == ["x", "y"] and text_of(result) == "2 callers of lower_option"
         assert result.structured_content["warnings"] == ["the index is 3 days old"]
+        # SQL over that answer says what the command warned of.
+        counted = await arrow.call_tool(client, "sql", {"query": "select count(*) as n from graph", "graph_kind": "callers-of", "graph_needle": "lower_option"})
+        assert counted.result.structured_content["warnings"] == ["the index is 3 days old"] and "the index is 3 days old" in text_of(counted.result)
         # A variable that the first binding does not have.
         rows, result = await rows_of(arrow, client, "sparql", {"query": "select * where { ?s ?p ?o }"})
         assert rows == [{"s": "a", "label": None}, {"s": "b", "label": "B"}] and result.structured_content["grounded"] is True

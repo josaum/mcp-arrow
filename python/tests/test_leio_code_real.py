@@ -172,6 +172,10 @@ async def test_sql_answers_what_no_single_tool_does(repo, server):
         # What the graph answers is a table too: which callers of shared_total does the documentation name?
         named = await ask("select distinct g.name from graph g join articles a on contains(a.body, '`' || g.name || '`') order by 1", graph_kind="callers-of", graph_needle="shared_total")
         assert [row["name"] for row in named] == sorted({f"step_{n % FILES}_{n % EACH}" for n in range(SECTIONS) if n % EACH == 0})
+        # Two columns with one name are two columns: symbols and articles both have kind and line.
+        assert await ask("select 1 as x, 2 as x, 3 as x_2, 4 as x") == [{"x": 1, "x_3": 2, "x_2": 3, "x_4": 4}]
+        both = (await ask("select s.name, s.line, a.line from symbols s, articles a where s.name = 'read_orders' and a.title = 'Step 2'"))[0]
+        assert set(both) == {"name", "line", "line_2"} and both["line"] == 4 and both["line_2"] > 4
         # A mistake is said as the engine says it, and names the tables.
         assert "nowhere" in await ask("select * from nowhere") and "symbols" in await ask("select * from nowhere")
         # It reads these tables and nothing else: no file, no network, no variable of the server, and nothing of a call before.
