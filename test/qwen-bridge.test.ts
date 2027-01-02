@@ -1,6 +1,6 @@
 /** integrations/qwen-code: the bridge that keeps tables for a client without the data plane, driven as Qwen Code drives it. */
 import { execSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -35,6 +35,8 @@ function bridge(env: Record<string, string> = {}) {
   const ended = new Promise<number | null>((resolve) => child.once('exit', resolve));
   return {
     child, call, notJson, said, ended,
+    tell: (method: string, params: unknown) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n'),
+    lastId: () => id,
     /** The handshake, and then the tools once the target has been mirrored. */
     async start(tool = 'orders__orders'): Promise<string[]> {
       await ask('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
@@ -54,7 +56,7 @@ const text = (answer: Answer) => answer.content?.[0]?.text ?? '';
 const linux = process.platform === 'linux';
 /** The bridge with test/qwen-target.ts as its one target, named odd. */
 const odd = (env: Record<string, string> = {}) => bridge({
-  ARROW_TARGETS: JSON.stringify([{ name: 'odd', command: process.execPath, args: ['--import', 'tsx', 'test/qwen-target.ts'], cwd: process.cwd() }]),
+  ARROW_TARGETS: JSON.stringify([{ name: 'odd', command: process.execPath, args: ['--import', 'tsx', 'test/qwen-target.ts', '--password=hunter2'], cwd: process.cwd() }]),
   ARROW_EXPORT_DIR: join(scratch, 'odd'), ...env,
 });
 const scratch = mkdtempSync(join(tmpdir(), 'qwen-bridge-'));
@@ -82,7 +84,7 @@ describe('the bridge for Qwen Code', { timeout: 60_000 }, () => {
       expect((await b.call('arrow_tables')).structuredContent).toMatchObject({ tables: [{ localHandle: 'ah_1', target: 'orders', rowCount: 20_000 }] });
       expect((await b.call('arrow_targets')).structuredContent).toMatchObject({ targets: [{ name: 'orders', status: 'connected', tools: ['orders__orders', 'orders__count'] }] });
       expect((await b.call('arrow_release', { handle: 'ah_1' })).structuredContent).toEqual({ handle: 'ah_1', released: true });
-      expect((await b.call('arrow_tables')).structuredContent).toEqual({ tables: [] });
+      expect((await b.call('arrow_tables')).structuredContent).toEqual({ returned: 0, tables: [] });
       expect((await b.call('arrow_head', { handle: 'ah_1' })).isError).toBe(true);
       expect(b.notJson).toEqual([]);
     } finally { await b.stop(); }
@@ -190,6 +192,148 @@ describe('the bridge for Qwen Code', { timeout: 60_000 }, () => {
   });
 
   // A pipe that nobody reads fills up, and a target that waits to write its log answers no more.
+  it('gives back every value of a result as it was sent', async () => {
+    const b = odd();
+    const rowsOf = async (handle: string, args = {}) => (await b.call('arrow_slice', { handle, limit: 500, ...args })).structuredContent.rows;
+    try {
+      await b.start('odd__mixed');
+      // A column that is not of one plain type is held as JSON text, cell by cell, and the answer names it.
+      const mixed = await b.call('odd__mixed');
+      expect(mixed.structuredContent).toMatchObject({ rowCount: 200, asJson: ['v', 'tags'] });
+      expect(text(mixed)).toMatch(/JSON text.*v, tags/s);
+      const rows = await rowsOf(mixed.structuredContent.localHandle);
+      expect([rows[0], rows[1], rows[199]]).toEqual([
+        { id: 0, v: '0', tags: '[]', late: null }, { id: 1, v: '"text"', tags: '["a","b"]', late: null }, { id: 199, v: '"text"', tags: '["a","b"]', late: 'x' }]);
+      const lists = await b.call('odd__lists');
+      expect((await rowsOf(lists.structuredContent.localHandle))[3]).toEqual({ value: '[3,"n3"]' });
+      // Each large value has a handle, and what is small stays, also where the bridge uses the same name.
+      const two = (await b.call('odd__two')).structuredContent;
+      expect(two).toMatchObject({ rowCount: 500, source: 'crm', rows: [{ few: 0 }, { few: 1 }, { few: 2 }], target: 'odd', fromTarget: { target: 'prod-db' }, alsoHeld: { customers: { rowCount: 300 }, report: { rowCount: 1 } } });
+      expect([two.orders, two.customers, two.report]).toEqual([undefined, undefined, undefined]);
+      expect(await rowsOf(two.alsoHeld.customers.localHandle, { offset: 299 })).toEqual([{ id: 299 }]);
+      expect(await rowsOf(two.alsoHeld.report.localHandle)).toEqual([{ value: 'R'.repeat(9000) }]);
+      // Rows that are only in the text, as JSON.
+      const inText = await b.call('odd__text');
+      expect(inText.bytes).toBeLessThan(8000);
+      expect(await rowsOf(inText.structuredContent.localHandle, { offset: 4999 })).toEqual([{ i: 4999, name: 'n4999' }]);
+      // A failure stays one, a small result stays as it was, and a picture comes along.
+      expect(await b.call('odd__failed')).toMatchObject({ isError: true, structuredContent: { rowCount: 100 } });
+      const mail = await b.call('odd__mail');
+      expect([mail.isError, text(mail), mail.structuredContent]).toEqual([undefined, 'this is mail', { rows: [[1, 'a'], [2, 'b']] }]);
+      if (linux) expect((await b.call('odd__pictured')).content).toContainEqual({ type: 'image', data: 'AAAA', mimeType: 'image/png' });
+    } finally { await b.stop(); }
+  });
+
+  it.skipIf(!linux)('tells columns of one name apart, and says what its statistics leave out', async () => {
+    const b = odd({ ARROW_ANSWER_MAX_BYTES: '20000' });
+    try {
+      await b.start('odd__twins');
+      const twins = await b.call('odd__twins');
+      expect(text(twins)).toContain('id_2');
+      const handle = twins.structuredContent.localHandle;
+      expect((await b.call('arrow_head', { handle, n: 1 })).structuredContent.rows).toEqual([{ id: 1, name: 7, id_2: 100 }]);
+      expect((await b.call('arrow_stats', { handle })).structuredContent.stats.map((c: any) => [c.column, c.min, c.max])).toEqual([['id', 1, 3], ['name', 7, 9], ['id_2', 100, 300]]);
+      await b.call('arrow_export', { handle, path: 'twins.csv', format: 'csv' });
+      expect(readFileSync(join(scratch, 'odd/twins.csv'), 'utf8').split('\n').slice(0, 2)).toEqual(['id,name,id_2', '1,7,100']);
+      const floats = (await b.call('odd__floats')).structuredContent.localHandle;
+      expect((await b.call('arrow_stats', { handle: floats })).structuredContent.stats).toEqual([
+        { column: 'f', count: 4, nulls: 1, numeric: 2, nan: 1, min: 1, max: 'Infinity', sum: 'Infinity', mean: 'Infinity' },
+        { column: 'at', count: 4, nulls: 1, numeric: 3, unit: 'milliseconds since 1970-01-01', min: 1_700_000_000_123, max: 1_700_000_000_999 },
+        { column: 'price', count: 4, nulls: 1, numeric: 3, min: '-0.05', max: '2.00', sum: '3.45', mean: expect.closeTo(1.15, 9) },
+        { column: 'either', count: 4, nulls: 0, numeric: 4, min: 1, max: 9, sum: 19, mean: 4.75 },
+      ]);
+      // 3000 columns: no answer about them is longer than it may be, and all of them can be read.
+      const wide = await b.call('odd__wide');
+      expect(wide.bytes).toBeLessThan(16_000);
+      expect(wide.structuredContent.columnCount).toBe(3000);
+      const args = { handle: wide.structuredContent.localHandle };
+      for (const [tool, key] of [['arrow_schema', 'columns'], ['arrow_stats', 'stats']] as const) {
+        let seen = 0;
+        for (let offset: number | undefined = 0; offset !== undefined;) {
+          const part: Answer = await b.call(tool, { ...args, offset });
+          expect(part.bytes).toBeLessThanOrEqual(20_000);
+          seen += part.structuredContent[key].length;
+          offset = part.structuredContent.nextOffset;
+        }
+        expect([tool, seen]).toEqual([tool, 3000]);
+      }
+      expect((await b.call('arrow_tables')).bytes).toBeLessThan(20_000);
+    } finally { await b.stop(); }
+  });
+
+  it.skipIf(!linux)('keeps a lease for as long as it holds the table, and never makes one shorter', async () => {
+    const b = odd();
+    try {
+      await b.start('odd__leased');
+      const short = (await b.call('odd__leased', { seconds: 1 })).structuredContent.localHandle;
+      const long = (await b.call('odd__leased', { seconds: 60 * 86_400 })).structuredContent;
+      const extended = await b.call('arrow_extend', { handle: long.localHandle, seconds: 1 });
+      expect(Date.parse(extended.structuredContent.expiresAt)).toBe(Date.parse(long.expiresAt));
+      await new Promise((r) => setTimeout(r, 2500));
+      expect(text(await b.call('odd__count', { handle: short }))).toBe('120');
+      const tables = (await b.call('arrow_tables')).structuredContent.tables;
+      expect(tables.map((t: any) => t.remoteLive)).toEqual([true, true]);
+      expect(Date.parse(tables[1].expiresAt)).toBe(Date.parse(long.expiresAt));
+    } finally { await b.stop(); }
+  });
+
+  it('passes a cancelled call on, and says when a target is gone', async () => {
+    const b = odd();
+    try {
+      await b.start('odd__waits');
+      // What the model is told of a target is its name and its tools, and not how it was started.
+      const targets = await b.call('arrow_targets');
+      expect(JSON.stringify(targets)).not.toContain('hunter2');
+      void b.call('odd__waits').catch(() => {});
+      const waiting = b.lastId();
+      await new Promise((r) => setTimeout(r, 300));
+      b.tell('notifications/cancelled', { requestId: waiting, reason: 'test' });
+      await new Promise((r) => setTimeout(r, 500));
+      expect(text(await b.call('odd__stopped'))).toBe('1');
+      await b.call('odd__leased', { seconds: 60 });
+      await b.call('odd__dies');
+      await new Promise((r) => setTimeout(r, 500));
+      expect((await b.call('arrow_targets')).structuredContent.targets[0].status).toMatch(/^error: .*closed/);
+      expect((await b.call('arrow_tables')).structuredContent.tables[0].remoteLive).toBe(false);
+      expect(text(await b.call('odd__stopped'))).toContain('unavailable');
+    } finally { await b.stop(); }
+  });
+
+  it.skipIf(!linux)('leaves the old file, and nothing else, when an export fails', async () => {
+    const b = odd();
+    const directory = join(scratch, 'odd/whole');
+    try {
+      await b.start('odd__keyed');
+      await b.call('odd__keyed', { rows: 3000 });
+      expect((await b.call('arrow_export', { handle: 'ah_1', path: 'whole/t.csv', format: 'csv' })).isError).toBeUndefined();
+      const before = readFileSync(join(directory, 't.csv'), 'utf8');
+      // No file of this process may be longer than 20 kB from here on, which is how a full disk answers.
+      execSync(`prlimit --pid ${b.child.pid} --fsize=20480:20480`);
+      for (const format of ['csv', 'json', 'ipc']) {
+        for (const args of [{ path: 'whole/t.csv', overwrite: true }, { path: `whole/new.${format}` }]) {
+          const failed = await b.call('arrow_export', { handle: 'ah_1', format, ...args });
+          expect([format, args.path, failed.isError]).toEqual([format, args.path, true]);
+        }
+      }
+      expect(readFileSync(join(directory, 't.csv'), 'utf8')).toBe(before);
+      expect(readdirSync(directory)).toEqual(['t.csv']);
+    } finally { await b.stop(); }
+  });
+
+  it.skipIf(!linux)('ends a target that no longer listens', async () => {
+    const b = odd();
+    await b.start('odd__hangs');
+    await b.call('odd__leased', { seconds: 60 });
+    const children = execSync(`pgrep -P ${b.child.pid}`).toString().trim().split('\n').map(Number);
+    await b.call('odd__hangs');
+    await new Promise((r) => setTimeout(r, 200));
+    b.child.stdin.end();
+    expect(await b.ended).toBe(0);
+    const alive = children.filter((pid) => { try { process.kill(pid, 0); return true; } catch { return false; } });
+    for (const pid of alive) process.kill(pid, 'SIGKILL');
+    expect(alive).toEqual([]);
+  });
+
   it('reads what a target writes to its error output, and passes it on to its own', async () => {
     const b = odd();
     try {
