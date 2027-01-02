@@ -560,6 +560,64 @@ def test_a_stream_whose_dictionary_grows(start, tmp_path):
         assert fetch(found).to_pylist() == (want if columns is None else want.select(columns)).to_pylist(), columns
 
 
+def test_dictionaries_of_a_stream_that_grow_in_other_ways(start, tmp_path):
+    """Only the batch that follows a delta has a dictionary of its own: Arrow gives the one after it to all later batches, and a copy for each of them took more than the stream. And what Arrow (27.0.0) cannot cut down is left as it is."""
+    def written(name, kind, batches):
+        schema = pa.schema({"i": pa.int64(), "d": kind})
+        with pa.ipc.new_stream(tmp_path / name, schema, options=pa.ipc.IpcWriteOptions(emit_dictionary_deltas=True)) as writer:
+            for n, (known, indices) in enumerate(batches):
+                coded = pa.DictionaryArray.from_arrays(pa.array(indices, kind.index_type), pa.array(known, kind.value_type))
+                writer.write_batch(pa.record_batch({"i": pa.array(range(n * len(indices), (n + 1) * len(indices)), pa.int64()), "d": coded}, schema))
+            assert writer.stats.num_dictionary_deltas > 0
+        return pa.ipc.open_stream(tmp_path / name).read_all()
+
+    server = start("--max-result-bytes", 4_000_000)
+    # One delta after the first batch, and forty batches that use the same dictionary of half a megabyte after it.
+    words = [f"{n:05} " + "w" * 94 for n in range(5000)]
+    batches = [(words[:4999], [n % 4999 for n in range(2000)])] + [(words, [(n * 7 + b) % 5000 for n in range(2000)]) for b in range(40)]
+    want = written("one-delta.arrows", pa.dictionary(pa.int32(), pa.string()), batches)
+    for columns in (None, ["d"]):
+        found = server.ok("scan_object_storage", {"uri": str(tmp_path / "one-delta.arrows"), **({} if columns is None else {"columns": columns}), "previewRows": 0})
+        assert found["structuredContent"]["rowCount"] == 82_000 and found["structuredContent"]["truncated"] is False, (columns, text_of(found)[:300])
+    assert fetch(found).column("d").to_pylist() == want.column("d").to_pylist()
+    # A dictionary with as many values as its indices can count, and values that are views.
+    for name, kind, total in (("full-int8.arrows", pa.dictionary(pa.int8(), pa.string()), 128), ("full-uint8.arrows", pa.dictionary(pa.uint8(), pa.string()), 256),
+                              ("views.arrows", pa.dictionary(pa.int32(), pa.string_view()), 300)):
+        texts = [f"a value that is too long to be in its view: {n:05}" for n in range(total)]
+        want = written(name, kind, [(texts[:upto], [(n * 7) % upto for n in range(40)] + [upto - 1]) for upto in (total // 2, total)])
+        for columns in (None, ["d"]):
+            found = server.ok("scan_object_storage", {"uri": str(tmp_path / name), **({} if columns is None else {"columns": columns})})
+            assert fetch(found).column("d").to_pylist() == want.column("d").to_pylist(), (name, columns)
+
+
+def test_some_columns_of_an_arrow_file_on_a_store(server, s3, monkeypatch):
+    """What says where the columns of each batch are is asked for at once, and not one request after the other: for two thousand batches that was most of a minute before the first row."""
+    from moto.moto_server.werkzeug_app import DomainDispatcherApplication
+
+    table = pa.table({"i": pa.array(range(120_000), pa.int64()), "s": [f"row {n}" for n in range(120_000)]})
+    with s3.files.open_output_stream("lake/batched/many.arrow") as sink, pa.ipc.new_file(sink, table.schema) as writer:
+        writer.write_table(table, max_chunksize=2000)
+    answer, lock, now, most = DomainDispatcherApplication.__call__, threading.Lock(), [0], [0]
+
+    def call(app, environ, start_response):
+        if "/batched/" not in environ["PATH_INFO"] or environ["REQUEST_METHOD"] != "GET":
+            return answer(app, environ, start_response)
+        with lock:
+            now[0] += 1
+            most[0] = max(most[0], now[0])
+        time.sleep(0.02)  # as a store takes its time
+        try:
+            return answer(app, environ, start_response)
+        finally:
+            with lock:
+                now[0] -= 1
+
+    monkeypatch.setattr(DomainDispatcherApplication, "__call__", call)
+    found = server.ok("scan_object_storage", {"uri": s3("batched/many.arrow"), "columns": ["i"], "maxRows": 3, "previewRows": 0})
+    assert found["structuredContent"]["rowCount"] == 3 and most[0] >= 4, most[0]
+    assert fetch(server.ok("scan_object_storage", {"uri": s3("batched/many.arrow"), "columns": ["i"]})).equals(table.select(["i"]))
+
+
 def test_a_batch_of_a_stream_that_does_not_fit(start, tmp_path):
     """Nothing of it can be left out before it is read, so the advice for files would not help: fewer columns, or fewer rows."""
     wide = pa.table({"id": pa.array(range(300_000), pa.int64()), "pad": pa.array([b"x" * 100] * 300_000, pa.binary())})

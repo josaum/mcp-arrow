@@ -199,6 +199,26 @@ def test_the_first_rows_of_a_batch_with_views(start, tmp_path):
             until(lambda: last(trace)["handles"] == 0 and last(trace)["pool"] == 0)
 
 
+def test_the_first_rows_of_a_batch_with_views_beside_what_has_no_builder(start, tmp_path):
+    """Arrow (27.0.0) builds no array of an extension type, so the rows could not be built anew, and every buffer of the column was copied for them: as much as the batch, which did not fit, and no row was kept."""
+    rows = 100_000
+    notes = pa.array(["a note of a hundred bytes, which is too long to be in its view " + "." * 30 + f"{n:06}" for n in range(rows)], pa.string_view())
+    ids = pa.ExtensionArray.from_storage(pa.uuid(), pa.array([n.to_bytes(16, "big") for n in range(rows)], pa.binary(16)))
+    table = pa.table({"i": pa.array(range(rows), pa.int64()), "s": pa.StructArray.from_arrays([ids, notes], ["id", "note"]), "listed": pa.array([[note] for note in notes.to_pylist()], pa.list_(pa.string_view()))})
+    with pa.ipc.new_file(tmp_path / "ext.arrow", table.schema) as writer:
+        writer.write_table(table)
+    trace = tmp_path / "memory.trace"
+    server = start("--max-result-bytes", 12_500_000, "--max-held-bytes", 64_000_000, env={"ARROW_MCP_MEMORY_TRACE": str(trace)})
+    for wanted, least in (({"maxRows": 10}, 10), ({"maxRows": 20_000}, 20_000), ({}, 20_001)):
+        made = server.ok("scan_object_storage", {"uri": str(tmp_path / "ext.arrow"), "columns": ["i", "s"], "previewRows": 0, **wanted})["structuredContent"]
+        until(lambda: last(trace)["handles"] == 1)
+        time.sleep(0.05)
+        assert made["rowCount"] >= least and (made["rowCount"] == least or not wanted) and made["truncated"] is True, (wanted, made["rowCount"])
+        assert last(trace)["pool"] < (200_000 if least == 10 else 13_500_000), (wanted, last(trace)["pool"])
+        server.result(RELEASE, {"handleIds": [made["handleId"]], "reason": "consumed"})
+        until(lambda: last(trace)["handles"] == 0 and last(trace)["pool"] == 0)
+
+
 def test_shared_memory_counts_until_it_is_unmapped(start, tmp_path):
     """The handle of a client that has stopped fetching goes when its memory is needed. A batch that is on its way to that client still keeps all of the shared memory."""
     with pa.ipc.new_file(tmp_path / "held.arrow", pa.schema({"x": pa.binary()})) as writer:

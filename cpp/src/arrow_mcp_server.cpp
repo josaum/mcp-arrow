@@ -2501,20 +2501,25 @@ class StreamInput final : public arrow::io::InputStream {
   bool ran_out_ = false;
 };
 
-/// An Arrow file as its reader sees it. What the reader asks for in the background is read at once, on the thread that
-/// asks, until Background() is called.
+/// An Arrow file as its reader sees it. It knows what the reader has asked for in the background and not been given
+/// yet, so that one can wait until all of that is there and Arrow has done with it what it does: Settle().
 ///
 /// Arrow's generator for some of the columns of a file (27.0.0) asks, as soon as it is made, for what says where the
 /// columns of every batch are, and what then runs on Arrow's threads for each batch goes by a pointer to the reader. A
 /// scan that had enough rows let the reader go, and the program ended there: after a few scans of a file of some hundred
-/// batches. Read at once, all of that has run when the generator is there.
+/// batches. The requests are still made side by side, each of them to a store where the file is on one.
 class ArrowFileInput final : public arrow::io::RandomAccessFile {
  public:
   using Coming = arrow::Future<std::shared_ptr<arrow::Buffer>>;
 
   explicit ArrowFileInput(std::shared_ptr<arrow::io::RandomAccessFile> file) : file_(std::move(file)) {}
 
-  void Background() { at_once_ = false; }
+  /// Waits for what has been asked for so far. What is asked for afterwards is not looked after here.
+  void Settle() {
+    std::unique_lock lock(asked_->mutex);
+    asked_->changed.wait(lock, [this] { return asked_->pending == 0; });
+    asked_->counted = false;
+  }
 
   Status Close() override { return file_->Close(); }
   bool closed() const override { return file_->closed(); }
@@ -2528,23 +2533,45 @@ class ArrowFileInput final : public arrow::io::RandomAccessFile {
   Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t position, int64_t size, bool may_be_short) override { return file_->ReadAt(position, size, may_be_short); }
   Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t position, int64_t size) override { return file_->ReadAt(position, size); }
   Coming ReadAsync(const arrow::io::IOContext& context, int64_t position, int64_t size, bool may_be_short) override {
-    return at_once_ ? Coming::MakeFinished(file_->ReadAt(position, size, may_be_short)) : file_->ReadAsync(context, position, size, may_be_short);
+    return Counted(file_->ReadAsync(context, position, size, may_be_short));
   }
-  Coming ReadAsync(const arrow::io::IOContext& context, int64_t position, int64_t size) override {
-    return at_once_ ? Coming::MakeFinished(file_->ReadAt(position, size)) : file_->ReadAsync(context, position, size);
-  }
+  Coming ReadAsync(const arrow::io::IOContext& context, int64_t position, int64_t size) override { return Counted(file_->ReadAsync(context, position, size)); }
   std::vector<Coming> ReadManyAsync(const arrow::io::IOContext& context, const std::vector<arrow::io::ReadRange>& ranges) override {
-    if (!at_once_) return file_->ReadManyAsync(context, ranges);
-    std::vector<Coming> read;
-    for (const auto& range : ranges) read.push_back(Coming::MakeFinished(file_->ReadAt(range.offset, range.length)));
+    auto read = file_->ReadManyAsync(context, ranges);
+    for (auto& one : read) one = Counted(std::move(one));
     return read;
   }
   Status WillNeed(const std::vector<arrow::io::ReadRange>& ranges) override { return file_->WillNeed(ranges); }
   Result<std::shared_ptr<const arrow::KeyValueMetadata>> ReadMetadata() override { return file_->ReadMetadata(); }
 
  private:
+  struct Asked {
+    std::mutex mutex;
+    std::condition_variable changed;
+    int pending = 0;
+    bool counted = true;
+  };
+
+  /// What the reader is given in place of `real`. It is there when `real` is, and counts as given only when all that
+  /// waited for it has run: Arrow runs that where it is marked as finished.
+  Coming Counted(Coming real) {
+    {
+      const std::lock_guard lock(asked_->mutex);
+      if (!asked_->counted) return real;
+      ++asked_->pending;
+    }
+    auto given = Coming::Make();
+    real.AddCallback([given, asked = asked_](const Result<std::shared_ptr<arrow::Buffer>>& read) mutable {
+      given.MarkFinished(read);
+      const std::lock_guard lock(asked->mutex);
+      --asked->pending;
+      asked->changed.notify_all();
+    });
+    return given;
+  }
+
   const std::shared_ptr<arrow::io::RandomAccessFile> file_;
-  std::atomic<bool> at_once_ = true;
+  const std::shared_ptr<Asked> asked_ = std::make_shared<Asked>();
 };
 
 /// An Arrow file, or an Arrow stream, open. A stream has the same batches as a file, one after the other, and no footer
@@ -2676,14 +2703,25 @@ Result<std::shared_ptr<arrow::RecordBatch>> Detached(const arrow::RecordBatch& b
   return arrow::RecordBatch::Make(batch.schema(), batch.num_rows(), std::move(columns));
 }
 
-/// A batch of a stream whose dictionaries have only the values that its rows use. After a delta, Arrow (27.0.0) gives
-/// each batch a new dictionary with all values so far: a hundred batches keep a hundred of them, each longer than the
-/// one before. Columns that are dictionaries themselves are looked at, and not those inside other columns.
-Result<std::shared_ptr<arrow::RecordBatch>> WithShortDictionaries(std::shared_ptr<arrow::RecordBatch> batch, arrow::MemoryPool* pool) {
+/// A batch of a stream whose dictionaries have only the values that its rows use, where they are not the ones of the
+/// batch before it. After a delta, Arrow (27.0.0) gives the next batch a new dictionary with all values so far, and the
+/// same one to every batch until the next delta: a stream that gets a delta with every batch keeps as many dictionaries
+/// as it has batches, each longer than the one before. So the first batch after a change gets a short one of its own,
+/// and the later ones share theirs. `before` has the dictionaries of the last batch, column by column. Columns that
+/// are dictionaries themselves are looked at, and not those inside other columns. What Arrow cannot cut down is left
+/// as it is: values that are views, and a dictionary with as many values as its indices can count.
+Result<std::shared_ptr<arrow::RecordBatch>> WithShortDictionaries(std::shared_ptr<arrow::RecordBatch> batch, std::vector<std::shared_ptr<arrow::ArrayData>>* before,
+                                                                  arrow::MemoryPool* pool) {
+  before->resize(static_cast<size_t>(batch->num_columns()));
   for (int i = 0; i < batch->num_columns(); ++i) {
     if (batch->column(i)->type_id() != arrow::Type::DICTIONARY) continue;
-    ARROW_ASSIGN_OR_RAISE(const auto shorter, static_cast<const arrow::DictionaryArray&>(*batch->column(i)).Compact(pool));
-    ARROW_ASSIGN_OR_RAISE(batch, batch->SetColumn(i, batch->schema()->field(i), shorter));
+    const auto values = batch->column(i)->data()->dictionary;
+    const bool changed = (*before)[static_cast<size_t>(i)] != nullptr && (*before)[static_cast<size_t>(i)] != values;
+    (*before)[static_cast<size_t>(i)] = values;
+    if (!changed) continue;
+    auto shorter = static_cast<const arrow::DictionaryArray&>(*batch->column(i)).Compact(pool);
+    if (shorter.status().IsOutOfMemory()) return shorter.status();
+    if (shorter.ok()) ARROW_ASSIGN_OR_RAISE(batch, batch->SetColumn(i, batch->schema()->field(i), *shorter));
   }
   return batch;
 }
@@ -2865,7 +2903,9 @@ class ArrowRows {
       }
       ARROW_RETURN_NOT_OK(CheckBatch(*batch));
       // Before the columns are copied: a dictionary is none of what is copied then.
-      if (open_.stream->stats().num_dictionary_deltas > 0) ARROW_ASSIGN_OR_RAISE(batch, WithShortDictionaries(std::move(batch), reading_.options->pool));
+      if (open_.stream->stats().num_dictionary_deltas > 0 || !dictionaries_.empty()) {
+        ARROW_ASSIGN_OR_RAISE(batch, WithShortDictionaries(std::move(batch), &dictionaries_, reading_.options->pool));
+      }
       if (partial_) ARROW_ASSIGN_OR_RAISE(batch, Detached(*batch, reading_.options->pool));
     } else {
       for (; unread_ > 0 && coming_.size() <= ahead_; --unread_) coming_.push_back(next_());
@@ -2920,8 +2960,9 @@ class ArrowRows {
       const int64_t batch_bytes = 2 * file_->source().Size() / std::max(unread_, 1) + 1;  // as it is in the file, and decompressed
       ahead_ = static_cast<size_t>(std::clamp<int64_t>(reading_.room / batch_bytes, 0, arrow::dataset::kDefaultBatchReadahead));
     }
-    ARROW_ASSIGN_OR_RAISE(next_, reader->GetRecordBatchGenerator(false, file_->source().filesystem()->io_context()));
-    open_.read->Background();  // see ArrowFileInput: what the generator asked for while it was made has been read
+    auto generator = reader->GetRecordBatchGenerator(false, file_->source().filesystem()->io_context());
+    open_.read->Settle();  // see ArrowFileInput: whatever came of it, what it asked for while it was made is there now
+    ARROW_ASSIGN_OR_RAISE(next_, std::move(generator));
     return Status::OK();
   }
 
@@ -2929,6 +2970,7 @@ class ArrowRows {
   const std::shared_ptr<arrow::dataset::FileFragment> file_;
   arrow::ipc::IpcReadOptions options_;
   std::shared_ptr<arrow::Schema> whole_;  // all columns of the file
+  std::vector<std::shared_ptr<arrow::ArrayData>> dictionaries_;  // of the last batch of a stream, once one of them has grown
   OpenArrow open_;
   arrow::RecordBatchGenerator next_;  // of a file
   std::deque<arrow::Future<std::shared_ptr<arrow::RecordBatch>>> coming_;  // that have been asked for
