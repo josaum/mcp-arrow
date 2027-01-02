@@ -127,9 +127,9 @@ export function Architecture() {
           </p>
           <ul className="card-list">
             <li>Strict <code>--allow</code> source allow-list and TOML credential profiles</li>
-            <li>One budget via <code>--memory-limit</code>: 256 MiB reserved for the process itself, and <code>--max-held-bytes</code> / <code>--max-result-bytes</code> share the rest. Drivers written in Go, such as Flight SQL, are not counted</li>
+            <li>One process-wide budget via <code>--memory-limit</code> across handles, scans, shared memory, and DuckDB (drivers written in Go, such as Flight SQL, are not counted)</li>
             <li><code>query_handles</code> for SQL across sources, <code>ingest_arrow_handle</code>, and JSON-LD 1.1 metadata export</li>
-            <li>MCP Apps interactive table view (<code>io.modelcontextprotocol/ui</code>): paging, sorting, filtering, and user SQL via <code>query_table_view</code> (up to 200 rows / 256 kB per step, extending leases up to 10 leases)</li>
+            <li>MCP Apps interactive table view (<code>io.modelcontextprotocol/ui</code>): keyboard-accessible paging, sorting, filtering, and user SQL over the handle via <code>query_table_view</code></li>
           </ul>
           <div className="card-links">
             <a className="card-link" href={`${REPO}/blob/main/cpp/ARCHITECTURE.md`} target="_blank" rel="noreferrer">Read cpp/ARCHITECTURE.md →</a>
@@ -233,7 +233,7 @@ export function Integrations() {
             <code>&lt;target&gt;__&lt;tool&gt;</code> and holds large results in the bridge as local handles (<code>ah_N</code>).
           </p>
           <ul className="card-list">
-            <li>Bounded inspection (<code>arrow_head</code> up to 100 rows, <code>arrow_slice</code> up to 500 rows, <code>ARROW_ANSWER_MAX_BYTES</code> 65,536 B), schema, exact <code>arrow_stats</code>, and atomic export to Arrow IPC, JSON, or CSV inside <code>ARROW_EXPORT_DIR</code></li>
+            <li>Bounded inspection (<code>arrow_head</code>, <code>arrow_slice</code>, capped by rows and <code>ARROW_ANSWER_MAX_BYTES</code>), schema, exact <code>arrow_stats</code>, and atomic export to Arrow IPC, JSON, or CSV inside <code>ARROW_EXPORT_DIR</code></li>
             <li>Rewrites local handles in tool arguments back to server ids and forwards envelopes across servers so bytes move directly between servers</li>
             <li>Envelopes stay out of model context; Flight tickets follow loopback hosts only unless <code>ARROW_FLIGHT_HOSTS</code> names more</li>
           </ul>
