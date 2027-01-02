@@ -903,6 +903,50 @@ describe('R4: the page reads more rows, sorts and filters', () => {
     }
   }, 60_000);
 
+  it('finds a timestamp of any unit by the whole of what its cell shows', async () => {
+    const shown = await show({}, { tools: true });
+    const value = (kind: string, text: string) => `'${text}'::${kind}`;
+    const columns = { ns: value('timestamp_ns', '2020-01-02 12:00:00.123456789'), whole: value('timestamp_ns', '2020-01-02 12:00:00'), ms: value('timestamp_ms', '2020-01-02 12:00:00'), s: value('timestamp_s', '2020-01-02 12:00:00'), us: value('timestamp', '2020-01-02 12:00:00.5') };
+    await shown.result(await server.call('query_database', { uri: 'duckdb://', sql: `select ${Object.entries(columns).map(([name, is]) => `${is} as "${name}"`).join(', ')}` }));
+    const cells = (await shown.table()).rows[0];
+    for (const [at, name] of Object.keys(columns).entries()) {
+      for (const how of ['contains', '=']) {
+        await filter(shown, name, how, cells[at]);
+        await expect.poll(async () => [name, how, await shown.status()], { timeout: 10_000 }).toEqual([name, how, 'Rows 1\u20131 of 1 row in 5 columns. Filtered.']);
+        await button(shown, 'Clear filter').click();
+        await expect.poll(() => shown.status(), { timeout: 10_000 }).toBe('Rows 1\u20131 of 1 row in 5 columns.');
+      }
+    }
+    await shown.clean();
+  }, 60_000);
+
+  it('offers on each column only what finds a value by the text of its cell', async () => {
+    // What the engine writes of bytes, lists and the like is not what the cell has: such a filter would find nothing.
+    const kinds: Record<string, string> = {
+      whole: '(-5)::tinyint', huge: "12345678901234567890123456::hugeint", exact: '1.10::decimal(11,2)', four: '0.1::float', eight: '1e20::double', low: "'-inf'::double", none: "'nan'::double",
+      yes: 'true', day: "date '2027-01-02'", clock: "time '12:00:00'", text: "'Hello'", bytes: "'ab'::blob", span: "interval '1 day 2 hours'", list: '[1,2]', both: "{'a': 1, 'b': 'x'}",
+    };
+    const all = ['=', '\u2260', '<', '\u2264', '>', '\u2265', 'contains', 'is empty', 'is not empty'];
+    const compared = all.filter((how) => how !== 'contains');
+    const empty = ['is empty', 'is not empty'];
+    const may: Record<string, string[]> = { whole: all, huge: all, exact: all, four: compared, eight: compared, low: compared, none: compared, yes: compared, day: all, clock: compared, text: all, bytes: empty, span: empty, list: empty, both: empty };
+    const shown = await show({}, { tools: true });
+    await shown.result(await server.call('query_database', { uri: 'duckdb://', sql: `select ${Object.entries(kinds).map(([name, is]) => `${is} as "${name}"`).join(', ')}` }));
+    const cells = (await shown.table()).rows[0];
+    const one = `Rows 1\u20131 of 1 row in ${cells.length} columns. Filtered.`;
+    for (const [at, name] of Object.keys(kinds).entries()) {
+      await shown.view.locator('#column').selectOption({ label: name });
+      expect([name, await shown.view.locator('#op option:enabled').allInnerTexts()]).toEqual([name, may[name]]);
+      for (const how of ['=', 'contains'].filter((how) => may[name].includes(how))) {
+        await filter(shown, name, how, cells[at]);
+        await expect.poll(async () => [name, how, await shown.status()], { timeout: 10_000 }).toEqual([name, how, one]);
+        await button(shown, 'Clear filter').click();
+        await expect.poll(() => shown.status(), { timeout: 10_000 }).toBe(`Rows 1\u20131 of 1 row in ${cells.length} columns.`);
+      }
+    }
+    await shown.clean();
+  }, 120_000);
+
   it('finds a timestamp by the way the page writes it', async () => {
     const shown = await show({}, { tools: true });
     await shown.result(await server.call('query_database', { uri: 'duckdb://', sql: "select timestamp '2020-01-02 12:00:00' as at union all select timestamp '2021-05-05 08:30:00'" }));

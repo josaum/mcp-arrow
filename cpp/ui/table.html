@@ -354,6 +354,26 @@
       }),
     );
     if (chosen >= 0 && chosen < columns.length) column.selectedIndex = chosen;
+    allow();
+  }
+
+  // The type of a column without what says how its values are stored.
+  const kindOf = (type) => type.replace(/^dictionary<values=([^,]+),.*$/, "$1");
+
+  // What can be asked of a column: what finds a value by the text of its cell. Of bytes, lists, durations and the like
+  // the engine writes another text than the cell has, so a filter by what is shown would find nothing and not say why.
+  function offered(type) {
+    const kind = kindOf(type);
+    if (/^((large_)?string(_view)?$|u?int\d+$|decimal\d*\(|date\d+|timestamp\[)/.test(kind)) return () => true;
+    // A time and a number with a point are written otherwise too, and read all the same.
+    if (/^(halffloat$|float$|double$|bool$|time\d+\[)/.test(kind)) return (label) => label !== "contains";
+    return (label) => label.startsWith("is ");
+  }
+
+  function allow() {
+    const may = offered(table.columns[column.selectedIndex]?.type ?? "");
+    [...op.options].forEach((option, at) => (option.disabled = !may(COMPARED[at][0])));
+    if (op.options[op.selectedIndex].disabled) op.selectedIndex = [...op.options].findIndex((option) => !option.disabled);
   }
 
   // A number that a person types, and nothing else: it can stand in a statement as it is.
@@ -362,7 +382,7 @@
   function condition(where) {
     const [label, sql] = COMPARED[where.how];
     const { name, type } = table.columns[where.at];
-    const kind = type.replace(/^dictionary<values=([^,]+),.*$/, "$1");
+    const kind = kindOf(type);
     let column = quotedName(name);
     // A moment with a time zone is written as UTC, with a Z, wherever the server is: it is compared as that.
     const zoned = /^timestamp\[(s|ms|us|ns), tz=/.test(kind);
@@ -373,7 +393,10 @@
       const written = (of, form) => has("strftime(" + of + ", '" + form + "')");
       if (zoned) return "(" + ["%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d %H:%M:%S.%fZ"].map((form) => written(utc, form)).join(" OR ") + ")";
       const text = has("CAST(" + column + " AS VARCHAR)");
-      return /^timestamp\[(s|ms|us|ns)\]$/.test(kind) ? "(" + text + " OR " + written(column, "%Y-%m-%dT%H:%M:%S.%f") + ")" : text;
+      // A cell has as many digits of a second as the column counts in.
+      const digits = { s: "", ms: ".%g", us: ".%f", ns: ".%n" };
+      const plain = /^timestamp\[(s|ms|us|ns)\]$/.exec(kind);
+      return plain ? "(" + text + " OR " + written(column, "%Y-%m-%dT%H:%M:%S" + digits[plain[1]]) + ")" : text;
     }
     if (sql.startsWith("IS")) return column + " " + sql;
     // As text, the engine would first make the value the column's kind of number: 1.5 would be 2 for whole numbers.
@@ -463,6 +486,11 @@
   }
 
   const filter = () => load({ where: { at: column.selectedIndex, how: op.selectedIndex, value: value.value } }, 0, []);
+  column.addEventListener("change", () => {
+    if (table === null) return;
+    allow();
+    controls();
+  });
   document.getElementById("apply").addEventListener("click", filter);
   value.addEventListener("keydown", (event) => event.key === "Enter" && filter());
   op.addEventListener("change", () => table !== null && controls());
