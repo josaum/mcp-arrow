@@ -207,7 +207,7 @@ def test_what_is_not_understood_is_said_so(server):
     server.send({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}})
     assert server.read()["error"]["code"] == -32602  # a 2026-07-28 request says what its client can do
 
-    assert server.error("resources/list")["code"] == -32601
+    assert server.error("prompts/list")["code"] == -32601  # resources it has, for the page of a table: test_table_view.py
     assert server.error("tools/call", {"name": "drop_everything", "arguments": {}})["code"] == -32602
     assert server.error("tools/call", {"arguments": {}})["code"] == -32602
     assert server.error("tools/call", {"name": "query_database", "arguments": []})["code"] == -32602

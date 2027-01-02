@@ -1,6 +1,6 @@
 # Spec: a result can be looked at as a table in the chat
 
-**Status:** Accepted · **Component:** `cpp/` · **Opened:** 2027-01-02 · **Pull requests:** none
+**Status:** Accepted · **Component:** `cpp/` · **Opened:** 2027-01-02 · **Pull requests:** #33
 
 ## Outcome
 
@@ -39,20 +39,21 @@ P0 unless marked. Every box says how it is shown: a test, a step of CI or a comm
 
 **R1. The server offers the page as a resource.**
 
-- [ ] Given `resources/list`, then the answer has one resource whose address begins with `ui://` and whose type is `text/html;profile=mcp-app`. Given `resources/read` of that address, then the answer is one HTML document of that type. *Shown by:* `cpp/tests/test_table_view.py`.
-- [ ] The document names no other origin: no address in `src`, `href`, `url(...)`, `fetch`, `XMLHttpRequest`, `WebSocket` or `import`, and the resource asks the host for no domain and no permission. *Shown by:* the same test, which reads the document, and a test in a browser that fails on any request that the page makes.
-- [ ] The document is no larger than the size that the owner sets below. *Shown by:* the same test.
+- [x] Given `resources/list`, then the answer has one resource whose address begins with `ui://` and whose type is `text/html;profile=mcp-app`. Given `resources/read` of that address, then the answer is one HTML document of that type. *Shown by:* `cpp/tests/test_table_view.py`.
+- [x] The document names no other origin: no address in `src`, `href`, `url(...)`, `fetch`, `XMLHttpRequest`, `WebSocket` or `import`, and the resource asks the host for no domain and no permission. *Shown by:* the same test, which reads the document, and a test in a browser that fails on any request that the page makes (`cpp/tests/view/table_view.browser.ts`).
+- [x] The document is no larger than the size that the owner sets below. *Shown by:* the same test.
 
 **R2. The tools say that they have a page, to clients that can show one.**
 
-- [ ] Given a client whose capabilities have `extensions["io.modelcontextprotocol/ui"]` with that type among its `mimeTypes`, then `query_database`, `scan_object_storage` and `query_handles` have `_meta.ui.resourceUri` in `tools/list`. This holds for the capabilities of `initialize` and for those that come with each request in the protocol of 2026-07-28. *Shown by:* `cpp/tests/test_table_view.py`.
-- [ ] Given any other client, then `tools/list`, `server/discover` and the answer of every tool are byte for byte what they are today. *Shown by:* the same test, against answers that were recorded before this work.
+- [x] Given a client whose capabilities have `extensions["io.modelcontextprotocol/ui"]` with that type among its `mimeTypes`, then `query_database`, `scan_object_storage` and `query_handles` have `_meta.ui.resourceUri` in `tools/list`. This holds for the capabilities of `initialize` and for those that come with each request in the protocol of 2026-07-28. *Shown by:* `cpp/tests/test_table_view.py`.
+- [x] Given any other client, then `tools/list`, `server/discover` and the answer of every tool are byte for byte what they are today. *Shown by:* the same test, against a server that was started with `--table-view none`. That such a server answers as the one before this work did was compared once, by hand, with the server of `3f1416b`: #33 says how.
+- [x] `--table-view none` leaves the page out for every client, as the fourth decision asks: the server then has no resources, and says nothing of a page. *Shown by:* the same test.
 
 **R3. The page shows the result that it was opened for.**
 
-- [ ] Given the result of a tool call (`ui/notifications/tool-result`), then the page shows the columns with their types, the rows of the answer, how many rows the handle has, and whether the result was cut. *Shown by:* a test in a browser, with a stand-in for the host.
-- [ ] Given a cell whose text is HTML or script, then the page shows those characters, and runs nothing. *Shown by:* the same test, with `<img src=x onerror=...>` and `<script>` as values and as column names.
-- [ ] Given a result without a handle, or an error, then the page says so and shows no table.
+- [x] Given the result of a tool call (`ui/notifications/tool-result`), then the page shows the columns with their types, the rows of the answer, how many rows the handle has, and whether the result was cut. *Shown by:* a test in a browser, `cpp/tests/view/table_view.browser.ts`. Its host is the host's end of MCP Apps as the SDK of that repository has it, and the results are answers of the server.
+- [x] Given a cell whose text is HTML or script, then the page shows those characters, and runs nothing. *Shown by:* the same test, with `<img src=x onerror=...>` and `<script>` as values and as column names.
+- [x] Given a result without a handle, or an error, then the page says so and shows no table. *Shown by:* the same test.
 
 **R4. The page reads more rows through one tool that only a page can call.**
 
@@ -64,12 +65,12 @@ P0 unless marked. Every box says how it is shown: a test, a step of CI or a comm
 
 **R5. A page can call nothing else.**
 
-- [ ] Every other tool has `_meta.ui.visibility` of `["model"]` for clients of R2, which a host has to refuse when a page calls it. That includes `query_handles`: the page has its own tool, which makes no handle. *Shown by:* `cpp/tests/test_table_view.py`.
+- [x] Every other tool has `_meta.ui.visibility` of `["model"]` for clients of R2, which a host has to refuse when a page calls it. That includes `query_handles`: the page has its own tool, which makes no handle. *Shown by:* `cpp/tests/test_table_view.py`.
 - [ ] `SECURITY.md` says what a page can reach, and what the server relies on the host for: that a script in the page can run SQL over every handle whose id it has, that R3 is what keeps a value from becoming such a script, and that the host is what keeps a page from the other tools. *Shown by:* `scripts/check_docs.py` for its links, and the review.
 
 **R6. The page fits the host (P1).**
 
-- [ ] It takes its colours and fonts from what the host gives (`hostContext.styles`), in the light and in the dark theme, and tells the host its size. *Shown by:* the test in a browser, in both themes.
+- [x] It takes its colours and fonts from what the host gives (`hostContext.styles`), in the light and in the dark theme, and tells the host its size. *Shown by:* the test in a browser, in both themes.
 - [ ] Every action can be done from the keyboard, and the table is read out as a table. *Shown by:* the test in a browser.
 
 **R7. Looking does not lose the table (P1).**
@@ -112,13 +113,23 @@ Questions that only the owner can answer, each with its options and what each co
 6. **Which results get the page?** Proposed: the three tools that answer with a table. Not a load, and not an export.
 
    Decided by the owner: `query_database`, `scan_object_storage` and `query_handles` (2027-01-02).
+7. **What of a host that shows pages and does not say so?** This question came up in #33. R2 goes by what a client says of itself. The reference host of MCP Apps says nothing: its `initialize` has no capabilities ([docs/upstream](../upstream/README.md), row 8), so by R2 it is shown no page. Of the products that show such pages, VS Code says it in `initialize` (its source on 2027-01-02). For Claude and ChatGPT nothing was found either way.
+   - *An option that tells every client (proposed).* R2 stays what the server does unless it is asked. An operator whose host says nothing starts the server with it, and every client of that server is then told of the page and gets the rows of an answer a second time.
+   - *Tell every client, always.* The page shows wherever it can be shown. Goal 3 is given up: every client gets a list of tools and answers with more in them.
+   - *Nothing.* A host that does not say it shows no page.
+
+   Not decided. #33 has the first as `--table-view all`, so that the page could be tried in the reference host at all. It is the owner's to keep or to strike.
 
 ## Open questions
 
 Questions of engineering. When one is answered, say so under it, and where.
 
 - **How is the page tested?** It is script in a browser. The repository's tests are pytest and vitest, and neither runs a page. Playwright would be a new thing that CI installs. The repository of MCP Apps has a host for tests, which has to be tried.
+
+  Answered in #33: with Playwright, which CI installs in the job that tests the server. `cpp/tests/view` starts the server and shows its page in Chromium. The host there is not a stand-in of this repository's own: it is `AppBridge`, the host's end of MCP Apps in the SDK of that repository, which checks every message of the page against its schemas. The page is loaded once the way the reference host loads one. That host itself is an application with a build of its own and is not part of CI: it was run by hand, and [cpp/README.md](../../cpp/README.md#tested) says with what.
 - **How are rows sorted and filtered?** Answered by the first decision: with SQL that the page writes, in the DuckDB of `query_handles`. What a sort of 10 million rows takes under the budget has to be measured, and what the page shows when it is refused.
 - **Where does a page's call show up?** A call that a page makes is one more call of the server. It should count against the same limits as the model's calls, and the provenance of a result should say nothing of it, since it makes no result.
 - **What does the page say to the model?** MCP Apps lets a page tell the model what the person is looking at (`ui/update-model-context`). Sending the filter that the person set would let the next question be about those rows. It would also put words into the conversation that the person did not type.
 - **In which pull requests?** One for the resource, the tools' `_meta` and a page that shows the rows of the answer (R1 to R3, R5). One for the tool and for paging, sorting and filtering (R4). One for P1: the host's look, the lease and the person's own statement (R6 to R8).
+
+  #33 is the first. It has the first box of R6 as well, because a page that told its host no size would not be seen. The second box of R5 waits for R4: what `SECURITY.md` says of a page and SQL can only be written when a page can send some.

@@ -19,6 +19,7 @@ This project has one maintainer, and no time for an answer is promised. Fixes ar
 | Files, other MCP servers, Flight streams, rows of a database | No | They are data, and are validated before they are used |
 | ADBC drivers and the Arrow libraries | Yes | They are code in the server's process: a driver that is hostile, or that crashes, is the server |
 | Other users of the same machine | No | See "Handles" below |
+| The host, where it shows the server's page (MCP Apps) | Yes | It keeps the page in a sandbox, and decides what a page may ask of it. See "What a host lets a page do" below |
 
 ## What the server is meant to withstand
 
@@ -31,6 +32,7 @@ A way around one of these is a vulnerability. So is a file, a handle or a messag
 5. **Nothing that is read is believed.** Files, rows of drivers, handles of other servers and Flight streams are validated in full. Shared memory is checked for its seals, its size and its digest. Another server's Flight endpoint is used only on this machine, unless its host was given with `--allow-flight-host`.
 6. **An export makes no reader fetch anything.** A JSON-LD context that refers to another one by address is refused unless that address was given with `--allow-context`. A name in the data that looks like a keyword is escaped.
 7. **Input does not end the process.** Memory, the size of the messages that wait or run, and the number of items in a JSON-RPC batch are limited, and what does not fit is refused.
+8. **A value does not become script in the page.** The page that a host of MCP Apps shows beside a result writes every name and every value as text, and its content policy has the browser refuse to make markup or script out of text. It asks no site for anything, and the same policy forbids it to. A table that makes the page run script, or ask another site for something, is a vulnerability.
 
 ## What it does not protect against
 
@@ -43,6 +45,7 @@ These are how the server is meant to be used, and are for the operator to decide
 - **Handles.** A handle id is a bearer reference with 80 random bits. Whoever knows one can fetch its rows from Flight, which listens on loopback without TLS. On a shared machine, `--flight-uri grpc+unix:///path` keeps other users out, and `--private-tickets` stops an id from being a ticket.
 - **stderr.** Drivers quote addresses and pieces of passwords in their errors, and those go to stderr. Keep the server's log as you keep a secret.
 - **A password in a URI.** It is taken out of the answers, but it has been in the conversation. Use profiles.
+- **What a host lets a page do.** The server tells a host that only the model may call its tools, and the page calls none. To hold a page to that is the host's part, as is the sandbox that the page runs in. A script in the page could ask its host for what a host gives any page: to put words into the conversation, to open a link, to tell the model something. Item 8 above is what keeps a value from being such a script, and whether a host grants those is up to the host.
 - **Memory outside the budget**, which `cpp/README.md` lists: drivers written in Go, one batch for each call while a driver has it, and a DuckDB whose profile sets a limit of its own, among others.
 
 ## The Python and TypeScript packages

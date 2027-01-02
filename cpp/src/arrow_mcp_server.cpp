@@ -147,6 +147,8 @@ constexpr std::string_view kReleaseMethod = "io.github.josaum/arrow/release";
 constexpr std::string_view kExtendLeaseMethod = "io.github.josaum/arrow/extendLease";
 /// Where a host puts the envelopes of handles that another server issued, by handle id.
 constexpr std::string_view kInputsMeta = "io.github.josaum/arrow-inputs";
+/// Where the answer of a tool has its first rows as data, for the page that shows them. See Server::Answer.
+constexpr std::string_view kPreviewMeta = "io.github.josaum/arrow-preview";
 constexpr std::string_view kEnvelopeVersion = "1.0.0";
 /// The longest JSON-LD document export_handle_jsonld returns. An export is for reading; the table is behind the handle.
 constexpr size_t kExportBytes = 256'000;
@@ -171,6 +173,16 @@ constexpr std::string_view kProtocolVersionKey = "io.modelcontextprotocol/protoc
 constexpr std::string_view kClientCapabilitiesKey = "io.modelcontextprotocol/clientCapabilities";
 constexpr std::string_view kServerInfoKey = "io.modelcontextprotocol/serverInfo";
 constexpr int kParseError = -32700, kInvalidRequest = -32600, kMethodNotFound = -32601, kInvalidParams = -32602;
+/// What the versions of MCP before 2026-07-28 answer for a resource that is not there. From then on it is kInvalidParams.
+constexpr int kResourceNotFound = -32002;
+// MCP Apps (io.modelcontextprotocol/ui, its specification of 2026-01-26): a client says with this extension that it
+// shows pages, and of which type. The one page of this server is ui/table.html, which the build compiles in as it is.
+constexpr std::string_view kUiExt = "io.modelcontextprotocol/ui";
+constexpr std::string_view kPageType = "text/html;profile=mcp-app";
+constexpr char kTablePageBytes[] = {
+#include "table_page.inc"
+};
+constexpr std::string_view kTablePage(kTablePageBytes, sizeof(kTablePageBytes));
 constexpr int kUnsupportedProtocolVersion = -32022;
 
 /// The JSON-LD context of a result's structuredContent. Its plain terms are defined in docs/data-plane.md, under
@@ -200,11 +212,19 @@ constexpr int64_t kDefaultBudgetBytes = int64_t{8} << 30;
 constexpr int64_t kDefaultResultBytes = (kDefaultBudgetBytes - kProvisionalFixedOverheadBytes) / (kHeldParts + kResultParts) * kResultParts;
 constexpr int64_t kDefaultHeldBytes = kDefaultBudgetBytes - kProvisionalFixedOverheadBytes - kDefaultResultBytes;
 
+/// Who is offered the page that shows a result as a table (MCP Apps): --table-view.
+enum class TableView {
+  kDeclared,  ///< the clients that say that they show such pages
+  kAll,       ///< every client: a host can show such pages and not say so
+  kNone,      ///< nobody, and the server has no resources
+};
+
 struct Config {
   std::string flight_uri = "grpc+tcp://127.0.0.1:0";
   std::string flight_advertise;
   /// Whether a handle id is itself a Flight ticket, and results say where to redeem it.
   bool handle_tickets = true;
+  TableView table_view = TableView::kDeclared;
   int64_t lease_seconds = 180;
   /// How long running calls and clients fetching rows may go on after the input has ended.
   int64_t drain_seconds = 30;
@@ -3761,6 +3781,7 @@ struct Call {
   AnswerRoom* room = nullptr;   // what counts the answer. Every call of a tool has one
   bool modern = false;  // 2026-07-28: every request carries its own protocol envelope
   Offer offer;
+  bool pages = false;  // the client shows pages of MCP Apps, and this server has one: see ShowsPages
   /// Envelopes of handles that other servers issued, by handle id. They live as long as the message does.
   dom::element inputs;
   bool has_inputs = false;
@@ -3891,6 +3912,18 @@ Offer OfferIn(simdjson::simdjson_result<dom::element> value) {
   return offer;
 }
 
+/// Whether a client shows the page of this server: the extension of MCP Apps is among its capabilities, and names the type
+/// of the page among the types that it shows.
+bool ShowsPages(simdjson::simdjson_result<dom::element> capabilities) {
+  dom::array types;
+  if (capabilities.at_key("extensions").at_key(kUiExt).at_key("mimeTypes").get_array().get(types) != simdjson::SUCCESS) return false;
+  for (const dom::element type : types) {
+    std::string_view name;
+    if (type.get_string().get(name) == simdjson::SUCCESS && name == kPageType) return true;
+  }
+  return false;
+}
+
 std::string Minified(std::string_view json) {
   std::string out(json.size(), '\0');
   size_t length = out.size();
@@ -3901,6 +3934,9 @@ std::string Minified(std::string_view json) {
   out.resize(length);
   return out;
 }
+
+/// The tools that answer with a table, and so with the page that shows one.
+constexpr std::array<std::string_view, 3> kToolsWithPage = {"query_database", "scan_object_storage", "query_handles"};
 
 // The tools, as tools/list returns them. Written to be read; sent on one line.
 constexpr std::string_view kTools = R"json([
@@ -4033,6 +4069,54 @@ ArgumentNames ArgumentsOf(std::string_view tools) {
   return names;
 }
 
+/// The address of the page. It has a hash of the page in it (FNV-1a, 64 bits): a host may keep a page by its address, and
+/// would go on showing the page of one version of this server beside the answers of another.
+std::string PageUri(std::string_view page) {
+  uint64_t hash = 0xCBF29CE484222325ULL;
+  for (const char byte : page) hash = (hash ^ static_cast<unsigned char>(byte)) * 0x100000001B3ULL;
+  return std::format("ui://mcp-arrow/table-{:016x}.html", hash);
+}
+
+/// The tools as a client is told of them that shows pages. Each gets the `_meta.ui` of MCP Apps: those of `with_page` name
+/// the page, under both keys that hosts read, and none may be called by a page, which a host has to see to.
+/// `tools` is the minified list, whose text stays as it is.
+std::string ToolsForPages(std::string_view tools, std::string_view uri, std::span<const std::string_view> with_page) {
+  std::vector<std::string_view> names;
+  simdjson::dom::parser parser;
+  dom::array listed;
+  if (parser.parse(tools.data(), tools.size()).get_array().get(listed) == simdjson::SUCCESS) {
+    for (const dom::element tool : listed) {
+      std::string_view name;
+      if (tool.at_key("name").get_string().get(name) == simdjson::SUCCESS) names.push_back(name);
+    }
+  }
+  FastJsonWriter link;
+  link.WriteJsonString(uri);
+  const std::string quoted = link.Finish();
+  std::string out;
+  out.reserve(tools.size() + names.size() * (2 * quoted.size() + 96));
+  size_t tool = 0;
+  int depth = 0;
+  for (size_t i = 0; i < tools.size(); ++i) {
+    const char c = tools[i];
+    if (c == '"') {  // a string goes over as it is: a brace in a description closes nothing
+      const size_t start = i;
+      for (++i; i < tools.size() && tools[i] != '"'; ++i) i += tools[i] == '\\' ? 1 : 0;
+      out.append(tools, start, i - start + 1);
+      continue;
+    }
+    if (c == '{' || c == '[') ++depth;
+    if (c == '}' || c == ']') --depth;
+    if (c == '}' && depth == 1 && tool < names.size()) {  // the end of one tool
+      const bool has_page = std::find(with_page.begin(), with_page.end(), names[tool++]) != with_page.end();
+      out += has_page ? std::format(",\"_meta\":{{\"ui\":{{\"resourceUri\":{0},\"visibility\":[\"model\"]}},\"ui/resourceUri\":{0}}}", quoted)
+                      : std::string(",\"_meta\":{\"ui\":{\"visibility\":[\"model\"]}}");
+    }
+    out += c;
+  }
+  return out;
+}
+
 class Server {
  public:
   Server(Config config, std::shared_ptr<HandleStore> store, std::shared_ptr<const TicketSigner> signer, std::string tcp_location,
@@ -4045,6 +4129,8 @@ class Server {
         claim_path_(std::move(claim_path)),
         host_id_(HostId()),
         tools_(Minified(kTools)),
+        page_uri_(PageUri(kTablePage)),
+        tools_for_pages_(ToolsForPages(tools_, page_uri_, kToolsWithPage)),
         arguments_(ArgumentsOf(tools_)) {}
 
   /// Whether answering this message can take long. Those run on a worker; the rest are answered in turn.
@@ -4170,14 +4256,16 @@ class Server {
       }
       call.modern = true;
       call.offer = OfferIn(capabilities.at_key("extensions").at_key(kExt));
+      call.pages = Offered(ShowsPages(meta.at_key(kClientCapabilitiesKey)));
     }
     if (has_meta) {
       if (Offer offer = OfferIn(meta.at_key(kExt)); offer.present) call.offer = std::move(offer);
       call.has_inputs = Has(meta.at_key(kInputsMeta), &call.inputs) && call.inputs.is_object();
     }
-    if (!call.offer.present && !call.modern) {
-      const std::lock_guard lock(mutex_);
-      call.offer = handshake_offer_;  // a 2025 client says what it can do once, in `initialize`
+    if (!call.modern) {
+      const std::lock_guard lock(mutex_);  // a 2025 client says what it can do once, in `initialize`
+      if (!call.offer.present) call.offer = handshake_offer_;
+      call.pages = Offered(handshake_pages_);
     }
 
     if (method == "server/discover") return Discover(call);
@@ -4185,6 +4273,13 @@ class Server {
     if (method == "initialize") return Initialize(call, has_params ? &params : nullptr);
     if (method == "ping") return End(Begin(call), call);
     if (method == "tools/list") return ToolsList(call);
+    if (const bool page = config_.table_view != TableView::kNone; page && method == "resources/list") {
+      return ResourcesList(call);
+    } else if (page && method == "resources/templates/list") {
+      return ResourceTemplatesList(call);
+    } else if (page && method == "resources/read") {
+      return ResourcesRead(call, has_params ? &params : nullptr);
+    }
     if (method == "tools/call") return has_params ? ToolsCall(call, params) : Error(call.id, kInvalidParams, "tools/call needs params");
     if (method == kReleaseMethod) return has_params ? Release(call, params) : Error(call.id, kInvalidParams, "handleIds is required");
     if (method == kExtendLeaseMethod) return has_params ? ExtendLease(call, params) : Error(call.id, kInvalidParams, "handleId is required");
@@ -4256,8 +4351,11 @@ class Server {
 
   // ------------------------------------------------------------------------------------------ lifecycle
 
-  void WriteCapabilities(FastJsonWriter& w) const {
-    w.WriteRaw("{\"tools\":{\"listChanged\":false},\"extensions\":{");
+  /// `pages`: the client shows pages, and is told that this server has resources, which is where its page is.
+  void WriteCapabilities(FastJsonWriter& w, bool pages) const {
+    w.WriteRaw("{\"tools\":{\"listChanged\":false},");
+    if (pages) w.WriteRaw("\"resources\":{\"listChanged\":false},");
+    w.WriteRaw("\"extensions\":{");
     w.WriteKey(kExt);
     w.WriteRaw("{\"version\":");
     w.WriteJsonString(kEnvelopeVersion);
@@ -4293,7 +4391,7 @@ class Server {
     w.WriteRaw(",\"supportedVersions\":[");
     w.WriteJsonString(kModernVersion);
     w.WriteRaw("],\"capabilities\":");
-    WriteCapabilities(w);
+    WriteCapabilities(w, call.pages);
     w.WriteRaw(",\"instructions\":");
     w.WriteJsonString(kInstructions);
     w.WriteRaw(",\"ttlMs\":300000,\"cacheScope\":\"public\"");
@@ -4308,10 +4406,16 @@ class Server {
       version = requested;  // otherwise the client is told the newest handshake version, and decides
     }
     batches_ = version == kBatchVersion;
-    if (params != nullptr) {
-      Offer offer = OfferIn(params->at_key("capabilities").at_key("extensions").at_key(kExt));
+    bool pages = false;
+    {
+      Offer offer = params != nullptr ? OfferIn(params->at_key("capabilities").at_key("extensions").at_key(kExt)) : Offer{};
+      const bool shows = params != nullptr && ShowsPages(params->at_key("capabilities"));
       const std::lock_guard lock(mutex_);
-      handshake_offer_ = std::move(offer);
+      if (params != nullptr) {
+        handshake_offer_ = std::move(offer);
+        handshake_pages_ = shows;
+      }
+      pages = Offered(handshake_pages_);  // what the requests that follow are answered by
     }
     Call legacy = call;
     legacy.modern = false;
@@ -4319,7 +4423,7 @@ class Server {
     w.WriteRaw(",\"protocolVersion\":");
     w.WriteJsonString(version);
     w.WriteRaw(",\"capabilities\":");
-    WriteCapabilities(w);
+    WriteCapabilities(w, pages);
     w.WriteRaw(",\"serverInfo\":{\"name\":");
     w.WriteJsonString(kServerName);
     w.WriteRaw(",\"version\":");
@@ -4329,10 +4433,68 @@ class Server {
     return End(std::move(w), legacy);
   }
 
+  /// Whether a client is given what is there for a page: --table-view decides, and `shows` is whether the client says
+  /// that it shows such pages.
+  bool Offered(bool shows) const {
+    return config_.table_view == TableView::kAll || (config_.table_view == TableView::kDeclared && shows);
+  }
+
   std::string ToolsList(const Call& call) const {
-    FastJsonWriter w = Begin(call, tools_.size() + 256);
+    const std::string& tools = call.pages ? tools_for_pages_ : tools_;
+    FastJsonWriter w = Begin(call, tools.size() + 256);
     w.WriteRaw(",\"tools\":");
-    w.WriteRaw(tools_);
+    w.WriteRaw(tools);
+    if (call.modern) w.WriteRaw(",\"ttlMs\":300000,\"cacheScope\":\"public\"");
+    return End(std::move(w), call);
+  }
+
+  // ------------------------------------------------------------------------------------------ the page
+
+  // The three requests for resources answer every client, and not only one that said that it shows pages: a host of
+  // 2026-07-28 says with each request what matters for that request, and may say nothing of pages when it asks for one.
+
+  /// resources/list: the page, which is the one resource that this server has.
+  std::string ResourcesList(const Call& call) const {
+    FastJsonWriter w = Begin(call, 1024);
+    w.WriteRaw(",\"resources\":[{\"uri\":");
+    w.WriteJsonString(page_uri_);
+    w.WriteRaw(",\"name\":\"table\",\"title\":\"A result as a table\",\"description\":");
+    w.WriteJsonString(
+        "The page that a host of MCP Apps shows beside a result of query_database, scan_object_storage or query_handles: the rows of the "
+        "answer as a table. It is no data, and it says nothing to a model.");
+    w.WriteRaw(",\"mimeType\":");
+    w.WriteJsonString(kPageType);
+    w.WriteRaw(",\"annotations\":{\"audience\":[\"user\"]}}]");
+    if (call.modern) w.WriteRaw(",\"ttlMs\":300000,\"cacheScope\":\"public\"");
+    return End(std::move(w), call);
+  }
+
+  /// resources/templates/list: there is none. A client that was told of resources may ask.
+  static std::string ResourceTemplatesList(const Call& call) {
+    FastJsonWriter w = Begin(call);
+    w.WriteRaw(",\"resourceTemplates\":[]");
+    if (call.modern) w.WriteRaw(",\"ttlMs\":300000,\"cacheScope\":\"public\"");
+    return End(std::move(w), call);
+  }
+
+  /// resources/read: the page as it is in the repository, with nothing that asks the host for a domain or a permission.
+  std::string ResourcesRead(const Call& call, const dom::element* params) const {
+    std::string_view uri;
+    if (params == nullptr || params->at_key("uri").get_string().get(uri) != simdjson::SUCCESS) {
+      return Error(call.id, kInvalidParams, "uri must be the address of a resource, as resources/list gives it");
+    }
+    if (uri != page_uri_) {
+      const std::string named = uri.size() > 200 ? std::string(detail::StartOf(uri, 197)) + "..." : std::string(uri);
+      return Error(call.id, call.modern ? kInvalidParams : kResourceNotFound, std::format("There is no resource {}. resources/list has the one that there is.", named));
+    }
+    FastJsonWriter w = Begin(call, kTablePage.size() + kTablePage.size() / 8 + 512);
+    w.WriteRaw(",\"contents\":[{\"uri\":");
+    w.WriteJsonString(page_uri_);
+    w.WriteRaw(",\"mimeType\":");
+    w.WriteJsonString(kPageType);
+    w.WriteRaw(",\"text\":");
+    w.WriteJsonString(kTablePage);
+    w.WriteRaw("}]");
     if (call.modern) w.WriteRaw(",\"ttlMs\":300000,\"cacheScope\":\"public\"");
     return End(std::move(w), call);
   }
@@ -5641,6 +5803,7 @@ class Server {
 
     // ---- content: what the model reads in place of the data
     std::string text;
+    std::string page_rows;  // the rows that the text shows, as a JSON list of lists. Empty where there is no table, or no page
     if (held->schema->num_fields() == 0) {
       text = fetched.rows_affected >= 0 ? std::format("The statement ran and changed {} rows.", Grouped(fetched.rows_affected)) : std::string("The statement ran.");
       text += fetched.lost.empty() ? " It returned no table." : std::format(" What it changed stays changed, but the rows it returned cannot be shown: {}", fetched.lost);
@@ -5668,7 +5831,8 @@ class Server {
       text += "\nSchema: [" + fields + "]";
 
       // The first rows, one JSON object a line. Long values are cut: this is to look at, not to compute with.
-      FastJsonWriter preview;
+      // A client that shows pages gets the same rows as data too, each as the list of its values: see `_meta` below.
+      FastJsonWriter preview, cells;
       int64_t shown = 0;
       JsonValueOptions brief{200, 16, 4};
       brief.max_bytes = 64 * 1024;
@@ -5680,6 +5844,15 @@ class Server {
           const Status written = WriteJsonRow(*batch, row, names, preview, brief);
           if (!written.ok() && !written.IsCapacityError()) return ToolError(call, written.message());
           if (written.ok()) {
+            if (call.pages) {
+              cells.WriteByte(shown == 0 ? '[' : ',');
+              for (int column = 0; column < batch->num_columns(); ++column) {
+                cells.WriteByte(column == 0 ? '[' : ',');
+                const Status cell = WriteJsonValue(*batch->column(column), row, cells, brief);  // shorter than the row of the text, which had room
+                if (!cell.ok()) return ToolError(call, cell.message());
+              }
+              cells.WriteByte(']');
+            }
             ++shown;
           } else {
             preview.Truncate(before);
@@ -5687,6 +5860,7 @@ class Server {
           full = !written.ok() || preview.size() >= 16 * 1024;
         }
       }
+      if (call.pages) page_rows = shown == 0 ? std::string("[]") : cells.Finish() + "]";
       if (shown > 0) {
         text += shown == held->rows ? (shown == 1 ? std::string("\nThe row:") : std::format("\nAll {} rows:", shown)) : std::format("\nFirst {} rows:", shown);
         text += preview.Finish();
@@ -5770,12 +5944,22 @@ class Server {
     }
     w.WriteRaw("},\"isError\":false");
 
-    // ---- _meta: where the bytes are. This server's own sockets, tokens and signed tickets appear only here.
-    if (route == Route::kSummary || route == Route::kInline) return End(std::move(w), call);
-    FastJsonWriter envelope(1024);
-    envelope.WriteKey(kExt);
-    WriteEnvelope(envelope, *held, lease, route);
-    return End(std::move(w), call, envelope.Finish());
+    // ---- _meta: what a host reads and a model does not. The rows of the text for the page of a client that shows pages:
+    // a page that read them out of the text could be told by the name of a column where the rows begin. And where the
+    // bytes are: this server's own sockets, tokens and signed tickets appear only here.
+    FastJsonWriter meta(page_rows.size() + 1024);
+    if (!page_rows.empty()) {
+      meta.WriteKey(kPreviewMeta);
+      meta.WriteRaw("{\"rows\":");
+      meta.WriteRaw(page_rows);
+      meta.WriteByte('}');
+    }
+    if (route != Route::kSummary && route != Route::kInline) {
+      if (!page_rows.empty()) meta.WriteByte(',');
+      meta.WriteKey(kExt);
+      WriteEnvelope(meta, *held, lease, route);
+    }
+    return End(std::move(w), call, meta.Finish());
   }
 
   void WriteEnvelope(FastJsonWriter& w, const Handle& handle, HandleStore::Lease lease, Route route) const {
@@ -5831,9 +6015,12 @@ class Server {
   const std::string tcp_location_, uds_location_, claim_path_;
   const std::string host_id_;
   const std::string tools_;
+  const std::string page_uri_;
+  const std::string tools_for_pages_;
   const ArgumentNames arguments_;
   std::mutex mutex_;
   Offer handshake_offer_;
+  bool handshake_pages_ = false;  // whether that client said that it shows pages. Under mutex_, as the offer
   std::atomic<bool> batches_{false};  // whether the client may send them: decided in `initialize`
 };
 
@@ -6192,6 +6379,11 @@ the rows are served from sealed shared memory and over Arrow Flight.
                            options stand alone.
   --input-timeout-seconds N
                            Give up on a handle of another server that sends nothing for so long. Default 60.
+  --table-view WHO         Who is offered the page that shows a result as a table in a host of MCP Apps.
+                           declared: the clients that say that they show such pages. This is the default.
+                           all: every client. Some hosts show such pages and do not say so.
+                           none: nobody. The server then has no resources, and nothing for a page with the
+                           tools or in their answers.
   --version, --help
 )";
 
@@ -6321,6 +6513,16 @@ Result<Config> ParseArguments(int argc, char** argv) {
         config.allow.push_back(std::move(whole));
       } else {
         config.allow.emplace_back(value);
+      }
+    } else if (name == "--table-view") {
+      if (const std::string_view who = value; who == "declared") {
+        config.table_view = TableView::kDeclared;
+      } else if (who == "all") {
+        config.table_view = TableView::kAll;
+      } else if (who == "none") {
+        config.table_view = TableView::kNone;
+      } else {
+        return Status::Invalid("--table-view is one of declared, all and none, and not '", who, "'");
       }
     } else if (name == "--allow-flight-host") {
       config.flight_hosts.emplace_back(value);

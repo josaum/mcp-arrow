@@ -166,6 +166,17 @@ jobs:
       - name: The memory of the process stays below its limit
         if: ${{ matrix.name == 'cpp-server' }}
         run: python cpp/tests/memory_profile.py --allocator system --ceiling 798435456
+      # The page that a host of MCP Apps shows beside a result is script in a browser, which none of the tests above runs.
+      # This one starts the server, reads the page from it and shows it in Chromium, with the host's end of MCP Apps as the
+      # SDK of that extension has it. Both come from package-lock.json, and the browser is the one that this Playwright asks
+      # for. A skip is a failure here too: vitest writes what it counted, and jq reads it.
+      - name: The page of the table, in a browser
+        if: ${{ matrix.name == 'cpp-server' }}
+        run: |
+          npm ci
+          npx playwright install --with-deps --only-shell chromium
+          npx vitest run --config cpp/tests/view/vitest.config.ts --reporter=default --reporter=github-actions --reporter=json --outputFile.json="$RUNNER_TEMP/view.json"
+          jq -e '.numPendingTests == 0 and .numTodoTests == 0 and .numPassedTests > 0' "$RUNNER_TEMP/view.json"
       # This driver begins no transaction on a connection that has answered a question, and does not say so. What a load that
       # fails leaves behind shows whether the server has asked one there.
       - name: A load that fails, with an older driver

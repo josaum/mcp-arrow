@@ -43,6 +43,12 @@ Flows worth driving:
   Arrow or CSV file, then `export_handle_jsonld` or `ingest_arrow_handle` with the `handleId` of the answer.
 - Wrong input: an unknown option (`exit 2` and a line on stderr), a tool argument of the wrong type
   (`isError` with a sentence that names it).
+- As a client that shows pages (MCP Apps): write
+  `{"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}}` in place of the `{}`
+  of `clientCapabilities` in `META`. `tools/list` then names the page in the `_meta` of the three tools that answer
+  with a table, `resources/read` with that `uri` returns it, and an answer with a table has its rows under
+  `io.github.josaum/arrow-preview` in `_meta`. With `{}` none of that is there, unless the server was started with
+  `--table-view all`. What the page does with an answer is seen in a browser: `cpp/README.md`, "Tested".
 - Ways out: end of input and SIGTERM (normally `exit 0`), and a call that is still running when the input ends.
   SIGTERM exits with 1 if a running call does not stop within three seconds; input ending also exits with 1
   if a call exceeds `--drain-seconds`.

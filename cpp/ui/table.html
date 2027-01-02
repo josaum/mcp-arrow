@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Table</title>
+<!--
+  The page that a host of MCP Apps shows beside an answer of arrow_mcp_server: the rows of the answer, as a table.
+
+  It is one file and brings all that it needs. The policy above lets it load nothing and reach nothing, whatever its host
+  allows, and has the browser refuse to make markup or script out of text. Everything that comes from a table is written
+  as text. The server compiles the file in as it is and serves it as a resource: cpp/README.md says how, and cpp/tests/view
+  tries it in a browser.
+-->
+<style>
+  :root { color-scheme: light dark; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font: 13px/1.45 var(--font-sans, system-ui, sans-serif);
+    color: var(--color-text-primary, CanvasText);
+    background: var(--color-background-primary, Canvas);
+  }
+  #status {
+    margin: 0;
+    padding: 8px 10px;
+    color: var(--color-text-secondary, GrayText);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  #status.failed { color: var(--color-text-danger, CanvasText); }
+  #frame {
+    overflow: auto;
+    max-height: min(420px, var(--room, 420px));
+    border-top: 1px solid var(--color-border-primary, GrayText);
+  }
+  #frame:focus-visible { outline: 2px solid var(--color-ring-primary, Highlight); outline-offset: -2px; }
+  table { border-collapse: separate; border-spacing: 0; min-width: 100%; font-variant-numeric: tabular-nums; }
+  th, td {
+    padding: 4px 10px;
+    text-align: left;
+    vertical-align: top;
+    white-space: pre;
+    max-width: 40ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    border-bottom: 1px solid var(--color-border-tertiary, color-mix(in srgb, GrayText 35%, transparent));
+  }
+  th {
+    position: sticky;
+    top: 0;
+    font-weight: 600;
+    background: var(--color-background-secondary, Canvas);
+    border-bottom-color: var(--color-border-primary, GrayText);
+  }
+  th .type, td { font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 12px; }
+  th .type { display: block; font-weight: 400; color: var(--color-text-tertiary, GrayText); }
+  .number { text-align: right; }
+  td.null { color: var(--color-text-tertiary, GrayText); font-style: italic; }
+</style>
+</head>
+<body>
+<p id="status" role="status">Waiting for the result.</p>
+<div id="frame" role="region" aria-labelledby="status" tabindex="0" hidden>
+<table><thead></thead><tbody></tbody></table>
+</div>
+<script>
+"use strict";
+(() => {
+  // Where the server puts the rows that the text of its answer shows to the model, for this page: cpp/README.md.
+  const PREVIEW = "io.github.josaum/arrow-preview";
+  const host = window.parent;
+  const root = document.documentElement;
+  const status = document.getElementById("status");
+  const frame = document.getElementById("frame");
+  const head = document.querySelector("thead");
+  const body = document.querySelector("tbody");
+  let locale;
+
+  // ---- MCP Apps, the side of the page: JSON-RPC 2.0 with the host, which is the window that holds this one.
+  let asked = 0;
+  const waiting = new Map();
+  const send = (message) => host.postMessage({ jsonrpc: "2.0", ...message }, "*");
+  const notify = (method, params) => send({ method, params });
+  const request = (method, params) =>
+    new Promise((resolve, reject) => {
+      waiting.set(++asked, { resolve, reject });
+      send({ id: asked, method, params });
+    });
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== host) return; // nobody else has anything to say to this page
+    const message = event.data;
+    if (message === null || typeof message !== "object" || message.jsonrpc !== "2.0") return;
+    if (typeof message.method === "string") {
+      if (message.id === undefined) told(message.method, message.params);
+      else answer(message.id, message.method);
+    } else if (waiting.has(message.id)) {
+      const { resolve, reject } = waiting.get(message.id);
+      waiting.delete(message.id);
+      if (message.error === undefined) resolve(message.result);
+      else reject(message.error);
+    }
+  });
+
+  function answer(id, method) {
+    // The host asks before it takes the page away, and it may ask whether the page is there.
+    if (method === "ui/resource-teardown" || method === "ping") send({ id, result: {} });
+    else send({ id, error: { code: -32601, message: "Method not found: " + method } });
+  }
+
+  function told(method, params) {
+    if (method === "ui/notifications/tool-result") show(params);
+    else if (method === "ui/notifications/tool-cancelled") cancelled(params);
+    else if (method === "ui/notifications/host-context-changed") fit(params);
+    // The arguments of the call come too (tool-input). The page shows what the call answered.
+  }
+
+  // ---- what the host looks like
+  function fit(context) {
+    if (context === null || typeof context !== "object") return;
+    if (context.theme === "light" || context.theme === "dark") root.style.colorScheme = context.theme;
+    const variables = context.styles && context.styles.variables;
+    if (variables !== null && typeof variables === "object") {
+      for (const [name, value] of Object.entries(variables)) {
+        if (name.startsWith("--") && typeof value === "string") root.style.setProperty(name, value);
+      }
+    }
+    if (typeof context.locale === "string") {
+      try {
+        (0).toLocaleString(context.locale);
+        locale = context.locale;
+      } catch {
+        // not a language that this browser knows: the numbers stay as they were
+      }
+    }
+    const room = context.containerDimensions && (context.containerDimensions.height || context.containerDimensions.maxHeight);
+    if (Number.isFinite(room) && room > 0) root.style.setProperty("--room", Math.max(120, room - status.offsetHeight - 2) + "px");
+  }
+
+  // The size of the page, for a host that gives it as much room as it takes. Measured as the SDK of MCP Apps measures it.
+  let width = 0;
+  let height = 0;
+  let measuring = false;
+  function measure() {
+    if (measuring) return;
+    measuring = true;
+    requestAnimationFrame(() => {
+      measuring = false;
+      const kept = root.style.height;
+      root.style.height = "max-content";
+      const tall = Math.ceil(root.getBoundingClientRect().height);
+      root.style.height = kept;
+      const wide = Math.ceil(window.innerWidth);
+      if (wide === width && tall === height) return;
+      width = wide;
+      height = tall;
+      notify("ui/notifications/size-changed", { width, height });
+    });
+  }
+
+  // ---- the table
+  const counted = (number, what) => number.toLocaleString(locale) + " " + what + (number === 1 ? "" : "s");
+  const numeric = (type) => /^(u?int\d+$|halffloat$|float$|double$|decimal\d*\()/.test(type);
+
+  function say(text, failed) {
+    status.textContent = text;
+    status.classList.toggle("failed", failed === true);
+  }
+
+  function empty() {
+    head.replaceChildren();
+    body.replaceChildren();
+    frame.hidden = true;
+  }
+
+  /** One cell. Whatever the value is, it becomes text: a value that reads like markup is shown as what it reads like. */
+  function cell(tag, text) {
+    const made = document.createElement(tag);
+    const line = text.replace(/\r\n?|\n/g, "\u21b5").replace(/\t/g, "\u21e5");
+    made.textContent = line;
+    if (line !== text || text.length > 24) made.title = text; // the whole of it, where the cell shows less
+    return made;
+  }
+
+  function written(value) {
+    if (typeof value === "string") return value;
+    if (value === undefined) return "";
+    return JSON.stringify(value);
+  }
+
+  function cancelled(params) {
+    empty();
+    const reason = params !== null && typeof params === "object" && typeof params.reason === "string" ? params.reason : "";
+    say(reason === "" ? "The call was cancelled." : "The call was cancelled: " + reason);
+  }
+
+  function show(result) {
+    empty();
+    if (result === null || typeof result !== "object") return say("This answer has no table.");
+    const blocks = Array.isArray(result.content) ? result.content : [];
+    const block = blocks.find((one) => one !== null && typeof one === "object" && one.type === "text" && typeof one.text === "string");
+    if (result.isError === true) return say(block === undefined ? "The call failed." : block.text, true);
+    const described = result.structuredContent;
+    if (described === null || typeof described !== "object" || !Array.isArray(described.columns)) return say("This answer has no table.");
+    const columns = described.columns.map((column) => {
+      const given = column !== null && typeof column === "object" ? column : {};
+      return { name: typeof given.name === "string" ? given.name : "", type: typeof given.arrowType === "string" ? given.arrowType : "" };
+    });
+    if (columns.length === 0) {
+      const changed = described.rowsAffected;
+      return say(Number.isSafeInteger(changed) ? "The statement ran and changed " + counted(changed, "row") + ". It returned no table." : "The statement ran. It returned no table.");
+    }
+
+    const names = document.createElement("tr");
+    for (const column of columns) {
+      const title = cell("th", column.name);
+      const name = document.createElement("span");
+      name.textContent = title.textContent;
+      const type = document.createElement("span");
+      type.className = "type";
+      type.textContent = column.type;
+      title.replaceChildren(name, type);
+      title.scope = "col";
+      if (numeric(column.type)) title.classList.add("number");
+      names.append(title);
+    }
+    head.append(names);
+
+    const meta = result._meta !== null && typeof result._meta === "object" ? result._meta[PREVIEW] : undefined;
+    const rows = meta !== null && typeof meta === "object" && Array.isArray(meta.rows) ? meta.rows.filter(Array.isArray) : [];
+    for (const row of rows) {
+      const line = document.createElement("tr");
+      columns.forEach((column, at) => {
+        const value = row[at];
+        const made = cell("td", value === null ? "null" : written(value));
+        if (value === null) made.classList.add("null");
+        if (numeric(column.type)) made.classList.add("number");
+        line.append(made);
+      });
+      body.append(line);
+    }
+    frame.hidden = false;
+
+    const total = Number.isSafeInteger(described.rowCount) && described.rowCount >= rows.length ? described.rowCount : rows.length;
+    let text = counted(total, "row") + " in " + counted(columns.length, "column") + ".";
+    if (rows.length === 0 && total > 0) text += " The rows are not in this answer.";
+    else if (rows.length < total) text += rows.length === 1 ? " This is the first." : " These are the first " + rows.length.toLocaleString(locale) + ".";
+    if (described.truncated === true) text += " The source has more rows: the result was cut.";
+    say(text);
+  }
+
+  // ---- the start
+  if (host === window) {
+    say("A host of MCP Apps shows this page beside the answer of a tool. Opened by itself it has nothing to show.");
+    return;
+  }
+  request("ui/initialize", { appInfo: { name: "arrow-mcp-table", version: "1" }, appCapabilities: {}, protocolVersion: "2026-01-26" }).then(
+    (result) => {
+      fit(result !== null && typeof result === "object" ? result.hostContext : undefined);
+      notify("ui/notifications/initialized", {});
+      const watch = new ResizeObserver(measure);
+      watch.observe(root);
+      watch.observe(document.body);
+      measure();
+    },
+    () => say("The host of this page did not accept it.", true),
+  );
+})();
+</script>
+</body>
+</html>
