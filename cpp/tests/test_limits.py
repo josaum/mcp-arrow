@@ -237,7 +237,7 @@ def test_memory_of_handles_that_are_gone_goes_back(start, tmp_path, source, endi
     gone(made[1:], ending)
     # Four fifths of it at least. How near it comes to what it was depends on the allocator: with Arrow's own it is within
     # 15% and 8 MB. With glibc's the end of each of its heaps stays, which the server holds to 4 MiB for each of eight
-    # heaps: 48 MB at most here. When it let a heap keep 32 MiB, this failed about one time in twenty-five.
+    # heaps. When it let a heap keep 32 MiB, this failed about one time in twenty-five.
     most, seen = idle + (full - idle) / 5, []
 
     def back() -> bool:
