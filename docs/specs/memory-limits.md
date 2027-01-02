@@ -1,28 +1,47 @@
 # Spec: memory limits that hold
 
-**Component:** Arrow MCP server (`cpp/`) · **Status:** implemented but for R8 and R10; PR #9 open · **First draft:** 2027-01-01 · **This revision:** 2027-01-01
+**Status:** Implemented · **Component:** `cpp/` · **Opened:** 2027-01-01 · **Pull requests:** #9, #10
 
-## Where this stands
+## Outcome
 
-Everything below is in pull request #9, which is open and not merged.
+The process stays within one limit that the operator sets, and CI fails when it does not. #9 and #10 met R1 to R7 and R9. R8 and R10 are not started.
 
-| Requirement | State |
+**Measured.** The step "The memory of the process stays below its limit" in `.github/workflows/build.yml` runs `python cpp/tests/memory_profile.py --allocator system --ceiling 798435456` on every push. That is every scenario of the script (27 of them at `91f5b38`) with limits of 530 MB, and so with a ceiling of 798 MB: the limits, and the 256 MiB that are set aside for the process. In several runs the most that any of them took was 755 MB, which is 0.95 of the ceiling. [cpp/ARCHITECTURE.md](../../cpp/ARCHITECTURE.md#memory-one-budget) has the figures before and after this work, and is where they are kept.
+
+| Requirement | Outcome |
 |---|---|
-| R1 Measure | **Done.** `cpp/tests/memory_profile.py`. |
-| R2 Single ceiling option | **Done and enforced.** With limits of 530 MB (798 MB with what is set aside), twenty scenarios took 750 MB at most in several runs. |
-| R3 Count everything a handle keeps | **Done.** Rows of databases are moved into the pool; shared memory, CSV batches and dictionaries are charged. |
-| R4 Concurrent calls share the budget | **Done.** What does not fit is refused. Of ten large DuckDB calls on 530 MB, about seven are. |
-| R5 Give memory back | **Done.** 75 to 115 MB some seconds after 500 MB were released, against 41 MB idle. Not within 15% of idle, which the first draft asked for and which cannot be reached with drivers loaded. |
-| R6 Bound in-process engines | **Done.** DuckDB has a share and no directory for temporary files; SQLite has 64 MB. SQL cannot change either. |
-| R7 CI gate | **Done.** It fails with a ceiling that is too low. Whether it holds on GitHub's machines shows with the first run of #9. |
-| R9 Fetches in progress | **Done.** They keep counting. A client that is quiet for a lease loses the rest. |
-| R8 Default from the container, R10 Observable | Not started. |
+| R1 Measure | Done: `cpp/tests/memory_profile.py`. Naming 90% of the peak was met in part, and left so. |
+| R2 One ceiling | Done: `--memory-limit`. Without a memory option the limits are those of 8 GiB in all. |
+| R3 Count all that a handle keeps | Done. Rows of databases are copied into the pool, and every buffer counts by the pool that it came from. A result that the budget has no room for is refused, and is not cut for it any more. |
+| R4 Calls at one time share the budget | Done. What does not fit is refused, and does not wait. Of ten DuckDB results of 100 MB at once on 530 MB, about seven are refused (#9). |
+| R5 Give memory back | Done. Four fifths of what handles took is back within 10 seconds (`test_memory_of_handles_that_are_gone_goes_back` in `cpp/tests/test_limits.py`). No allowance in bytes was set. |
+| R6 Bound the engines in the process | Done. DuckDB has a share of the budget and no directory for temporary files. All connections of SQLite together have 64 MB. |
+| R7 A check in CI | Done: the step above. It counts sealed shared memory as well as resident memory. |
+| R9 Fetches in progress | Done. They count, and are the last to go. A client that takes nothing for as long as a lease lasts loses the rest when the memory is needed, with Flight's `UNAVAILABLE`. |
+| R8 Default from the container | Not started. |
+| R10 Observable | Not started. |
 
-**Still outside the budget:** one batch for each call before the server has it; the memory of Go drivers under load, which is not measured; a DuckDB whose profile names a `memory_limit` of its own. **Not tested:** a real container limit, and a one-hour soak.
+### Differs from the goals
 
-**Throughput:** at least 90% in each kind of call in steady use. The system allocator and the copies cost up to 10% for DuckDB, CSV and shared memory. Full servers had stopped reading ahead once shared memory counted (70%); that is fixed.
+- **Goal 2** is met with one reservation. The process survives, and the refusal names the limit. Handles do not all survive: the oldest that nobody is fetching go first, to make room.
+- **Goal 4, speed,** was timed by hand for #9. Its description says that a server in steady use was within about 10% of what it was in each kind of call that was timed, and that DuckDB was at 88 to 97% from run to run. No test or script of the repository measures the speed of the server.
+- **Goal 5, existing configurations keep working,** was given up where the limit needed it. A question that runs out of memory is an error, and no longer answers with its first rows. SQL that sets `memory_limit`, `max_memory` or `temp_directory` is refused. A DuckDB profile with `lock_configuration` has to name `memory_limit` and `temp_directory` itself (#9). A large CSV file needs a `--max-held-bytes` of 10 MB or more (#10).
+- **Of the five success metrics, CI measures the first.** Its stretch, 0.9 of the ceiling, was not reached. The second was not measured: nothing runs the server under a container's limit, or for an hour. The third has no figure, because no allowance was set. The fourth was timed by hand, as said above. The fifth was not counted.
+- **Two user stories are open.** A handle that was dropped for memory answers "Unknown or expired Arrow handle" and does not say why, and no answer names the handles that it pushed out. The line on stderr about the limits is printed only with `--memory-limit`.
+- **More is outside the budget** than the three things that this spec named. The list is in [cpp/README.md](../../cpp/README.md#before-you-give-it-to-a-model).
 
-The sections below are the specification as it was before this work, with its figures. Where they differ, this table holds.
+### Left over
+
+- R8, the default from the container's limit.
+- R10, a report of the memory in use by category. The measuring hook of R1, `ARROW_MCP_MEMORY_TRACE`, is all there is.
+- Why a handle is gone, when it was dropped for memory.
+- The line at start about the limits, also without `--memory-limit`.
+- The gate under a container's limit, and a run of an hour.
+- A measure of speed that can be run again.
+- The memory of drivers written in Go under load, and with it the 256 MiB that are set aside, which `cpp/README.md` calls provisional.
+- What is under "P2: future considerations".
+
+The sections below are the spec as it was written before and during the work, with the figures of that time. Their boxes are ticked by what was merged, and a sentence that spoke of the state of the work now says what became of it. The file as it was last written during the work is its first version in the history: `git log --follow docs/specs/memory-limits.md`.
 
 ## Problem statement
 
@@ -30,7 +49,7 @@ An operator gives the server two memory options, `--max-result-bytes` and `--max
 
 The people affected are operators who run the server in a container or beside other services. They must either over-provision by a factor they have to guess, or risk the kernel killing the process. A kill drops every handle every client holds, with no error message a model can act on.
 
-The README states the overshoot, which is honest but not a fix.
+When this was written the README stated the overshoot, which was honest but not a fix.
 
 ## What the measurement found
 
@@ -97,55 +116,55 @@ Against the first draft's list:
 
 Listed in the order the measurement recommends. All are P0 unless marked.
 
-**R1. Measure where the memory goes.** *Done.*
-- [x] The script runs in under two minutes and is checked in (82 to 87 seconds; on a local branch).
-- [ ] Its output attributes at least 90% of peak memory to a named category. **Met only in part:** directly for most database-result scenarios (92 to 100%), but not for ten DuckDB calls at once (71 to 99% across runs) or DuckDB results over shared memory (72 to 95%), where the rest is inferred to be freed memory the C allocator keeps. For file scans and the DuckDB sort the remainder was attributed by controlled comparison (changing the allocator, setting DuckDB's limit), because neither Arrow's allocator nor DuckDB exposes its own counters.
+**R1. Measure where the memory goes.**
+- [x] The script runs in under two minutes and is checked in: `cpp/tests/memory_profile.py`. All of it takes a minute and a half, and the part that CI runs takes half a minute.
+- Its output attributes at least 90% of peak memory to a named category. **Met only in part, and left so:** directly for most database-result scenarios (92 to 100%), but not for ten DuckDB calls at once (71 to 99% across runs) or DuckDB results over shared memory (72 to 95%), where the rest is inferred to be freed memory the C allocator keeps. For file scans and the DuckDB sort the remainder was attributed by controlled comparison (changing the allocator, setting DuckDB's limit), because neither Arrow's allocator nor DuckDB exposes its own counters.
 - [x] The results decide the order of the rest; this revision is that update.
 
-**R5. Memory that is freed goes back, and the allocator does not hold more than is in use.** *In progress. Widened.*
+**R5. Memory that is freed goes back, and the allocator does not hold more than is in use.** *Widened.*
 
 The first draft covered only memory after release. The measurement shows the allocator is the largest item in every file scenario at the peak as well, so the allocator choice belongs here.
 
-- [ ] After handles are released or expire, the server returns unused memory to the operating system, from a thread on which the release call takes effect, and trims the C allocator for driver memory.
-- [ ] Given a server that held its maximum and released everything, then within 10 seconds resident memory is within **an absolute allowance of its idle value with the same drivers loaded**. The first draft's "within 15% of idle" is unreachable: idle is 41 MB and the measured floor after release was 51 to 66 MB for SQLite, about 100 to 110 MB with DuckDB loaded, and 206 to 219 MB for file scans under the default allocator. The allowance is to be set from what R5's implementation reaches, and stated.
-- [x] **Allocator: decided by the owner, done on the integration branch.** Seven workloads ran at 94% or more of their speed (goal 4 asks for 90%). File scans with one client peak at 1.1 to 1.3 times the limits (Parquet was 2.1); ten Parquet scans at once at 1.5 (was 2.3). DuckDB, and results over shared memory with ten calls, are as before: that is R6, R3 and R4. What was decided: Use the system allocator with trimming instead of Arrow's bundled one, provided throughput stays within goal 4. It gave the lowest peaks (about 1.1 to 1.3 times the limits for one-client scans, down from 2.1) and the lowest floor. The alternative is to keep Arrow's allocator with huge pages turned off, which helps less.
+- [x] After handles are released or expire, the server returns unused memory to the operating system, from a thread on which the release call takes effect, and trims the C allocator for driver memory. A thread of its own does both (`Trimmer`, `1f2aa3f`).
+- [x] Given a server that held its maximum and released everything, then within 10 seconds at least four fifths of what the handles took is back (`test_memory_of_handles_that_are_gone_goes_back` in `cpp/tests/test_limits.py`). As written, this asked for an absolute allowance of the idle value with the same drivers loaded, to be set from what the work reached and stated. None was set. A server that held 500 MB and released them was back at 75 to 115 MB, against 41 MB idle. The first draft's "within 15% of idle" is unreachable: idle is 41 MB and the measured floor after release was 51 to 66 MB for SQLite, about 100 to 110 MB with DuckDB loaded, and 206 to 219 MB for file scans under the default allocator.
+- [x] **Allocator: decided by the owner, done in `eb134e0`.** Seven workloads ran at 94% or more of their speed (goal 4 asks for 90%). File scans with one client peak at 1.1 to 1.3 times the limits (Parquet was 2.1); ten Parquet scans at once at 1.5 (was 2.3). DuckDB, and results over shared memory with ten calls, are as before: that is R6, R3 and R4. What was decided: Use the system allocator with trimming instead of Arrow's bundled one, provided throughput stays within goal 4. It gave the lowest peaks (about 1.1 to 1.3 times the limits for one-client scans, down from 2.1) and the lowest floor. The alternative is to keep Arrow's allocator with huge pages turned off, which helps less.
 
-**R6. In-process engines stay inside the budget.** *In progress.*
-- [ ] DuckDB connections are opened with a memory limit taken from the budget.
-- [ ] **No spilling: decided by the owner.** DuckDB is also told not to use a temporary directory, so a query that needs more than its limit fails with DuckDB's own out-of-memory error instead of writing query data to disk. Run once by hand: the query failed and the process survived.
-- [ ] Given a DuckDB query that sorts more than the budget, then DuckDB reports its own out-of-memory error, which the server passes on, and the process survives and answers the next call.
-- [ ] SQLite: no engine-side memory worth bounding was seen for in-memory databases. A file database with a page cache is to be checked before this is closed.
+**R6. In-process engines stay inside the budget.**
+- [x] DuckDB connections are opened with a memory limit taken from the budget.
+- [x] **No spilling: decided by the owner.** DuckDB is also told not to use a temporary directory, so a query that needs more than its limit fails with DuckDB's own out-of-memory error instead of writing query data to disk. `test_duckdb_has_a_share_of_the_memory_and_no_more` in `cpp/tests/test_limits.py` shows it, and that no directory `.tmp` is left behind.
+- [x] Given a DuckDB query that sorts more than the budget, then DuckDB reports its own out-of-memory error, which the server passes on, and the process survives and answers the next call. The same test shows it.
+- [x] SQLite: all its connections together have 64 MB, and SQL cannot change that. As written, this said that no memory worth bounding was seen for databases in memory, and left a database in a file with a page cache to be checked. Such a file is not in memory, but for 2 MB for each connection (`test_sqlite_has_a_share_of_the_memory_and_no_more`).
 
 **R3. Everything a handle keeps is counted and refusable.**
-- [ ] Database results count against the same budget as pooled memory, by what the driver really allocated. Measured: DuckDB results cost 1.38 times their counted bytes, SQLite 1.04 to 1.10 times.
-- [ ] Given a database result that would cross the budget, then the query is cut or refused as a file scan is today, with the same wording.
-- [ ] Shared-memory copies count against the budget; while one is made, the table and the copy together stay inside it, or the table is released batch by batch as it is copied.
-- [ ] CSV scan results are brought inside the budget.
-- [ ] The marking of cut results as pooled is checked and corrected if it is wrong.
+- [x] Database results count against the same budget as pooled memory, by what the driver really allocated. Measured: DuckDB results cost 1.38 times their counted bytes, SQLite 1.04 to 1.10 times. They are copied into the pool batch by batch (`TakeOver`), so the count is exact and the driver's memory goes.
+- [x] Given a database result that would cross the budget, then the query is refused as a file scan is, with the same wording (`test_a_result_that_ends_for_want_of_memory`). As written, this said "cut or refused". Since #9 a question is not cut for memory: what its first rows are would depend on what else the server holds.
+- [x] Shared-memory copies count against the budget; while one is made, the table and the copy together stay inside it, or the table is released batch by batch as it is copied.
+- [x] CSV scan results are brought inside the budget. Done in #10, with a loop of the server's own around Arrow's streaming reader.
+- [x] The marking of cut results as pooled is gone: a buffer knows its pool, and that is asked (`776c0c9`). So whether the marking was wrong no longer matters.
 
 **R4. Concurrent calls share the budget.**
-- [ ] Given ten concurrent calls that each want the largest result, then peak memory stays under the ceiling and the calls that do not fit are refused with a message saying so; they do not wait (decided by the owner). Measured today: eight results in flight are 0.8 to 1.25 GB of driver memory and up to 0.8 GB of shared memory.
+- [x] Given ten concurrent calls that each want the largest result, then peak memory stays under the ceiling and the calls that do not fit are refused with a message saying so; they do not wait (decided by the owner). Measured before the work: eight results in flight are 0.8 to 1.25 GB of driver memory and up to 0.8 GB of shared memory.
 
 **R9. Fetches in progress are inside the budget.** *Raised from P1.* After R3 this is the largest hole a single slow client can open: about 550 MB beyond the limits for database results.
-- [ ] A table being fetched is counted; when memory is needed, the rule is stated (today: a client that has taken nothing for a lease loses the rest).
+- [x] A table being fetched is counted; when memory is needed, the rule is stated: a table that is being fetched is the last to go, and a client that has taken nothing for as long as a lease lasts loses the rest, with Flight's `UNAVAILABLE` (`test_a_table_that_is_being_fetched_is_the_last_to_go`, `test_a_client_that_has_stopped_fetching`).
 
-**R2. A single ceiling.** *Option done; enforcement depends on R3 to R6.*
+**R2. A single ceiling.**
 - [x] Given limits whose sum plus the fixed overhead exceeds the ceiling, the server exits with status 2 and a message naming the numbers.
 - [x] Given only `--memory-limit`, the two older limits are derived from it (four parts held to one part result) and printed at start.
-- [x] Given none of the three, the limits are those of 8 GiB in all: 6.2 GiB held and 1.55 GiB for one result (decided by the owner; `main` has 4 GiB and 1 GiB).
+- [x] Given none of the three, the limits are those of 8 GiB in all: 6.2 GiB held and 1.55 GiB for one result (decided by the owner; they were 4 GiB and 1 GiB before `eb134e0`).
 - Decisions approved by the owner: 256 MiB set aside for the process itself (provisional; the measured figure with three drivers loaded is 118 MB, and the Go drivers under load are unmeasured); a smallest ceiling of about 352 MB when given alone; when the ceiling is given with one of the older limits, the other gets what is left and not its default.
-- [ ] The README's "two to three times the sum" sentence is replaced once R3 to R6 make the ceiling hold.
+- [x] The README's "two to three times the sum" sentence is replaced: `cpp/README.md` says "The process stays within its limit" since `55f40c8`.
 
 **R7. The guarantee is a CI check.**
-- [ ] The scenario matrix of R1 runs in CI with a fixed ceiling and fails when any scenario exceeds it.
-- [ ] **The measure is not resident memory alone:** it adds the shared memory the server owns, or reads the container's own accounting.
-- [ ] The job is verified to fail by running it once against a ceiling known to be too low.
+- [x] The scenario matrix of R1 runs in CI with a fixed ceiling and fails when any scenario exceeds it.
+- [x] **The measure is not resident memory alone:** it adds the shared memory the server owns, or reads the container's own accounting. It is the larger of two: the kernel's peak of resident memory, and resident memory with all sealed shared memory counted, mapped or not.
+- [x] The job is verified to fail by running it once against a ceiling known to be too low. It failed. The three scenarios that #10 added also failed on `main` before it.
 
 ### P1: nice to have
 
-**R8. Default from the container.** With no memory option given, the ceiling is taken from the cgroup's limit where one is set (minus a margin), and the start-up line says so.
+**R8. Default from the container.** *Not started.* With no memory option given, the ceiling is taken from the cgroup's limit where one is set (minus a margin), and the start-up line says so.
 
-**R10. Observable.** A resource or tool result reports current use by category. The measuring hook added for R1 (inactive unless an environment variable is set) is a starting point.
+**R10. Observable.** *Not started.* A resource or tool result reports current use by category. The measuring hook added for R1 (inactive unless an environment variable is set) is a starting point.
 
 ### P2: future considerations
 
@@ -165,7 +184,7 @@ The budget should be one object with named reservations, so that per-client shar
 | Throughput of large scans and fetches vs. today | ≥ 90% | ≥ 100% | Timings of the existing large-result tests |
 | Refusals for memory that say how to ask for less | 100% | — | Assertions on the message text |
 
-Today's baseline for the first row, from the measurement: 2.1 for one client scanning files, 2.7 for a DuckDB sort, 3.3 for ten calls with shared memory.
+The baseline for the first row, from the measurement before the work: 2.1 for one client scanning files, 2.7 for a DuckDB sort, 3.3 for ten calls with shared memory.
 
 Lagging: no operator report of an out-of-memory kill with a correctly set ceiling in the first three months after release.
 
@@ -183,21 +202,21 @@ Lagging: no operator report of an out-of-memory kill with a correctly set ceilin
 - **Default:** 8 GiB in all when no memory option is given. Read here as the whole ceiling, with the 256 MiB for the process inside it. R8 would lower it where a container's limit is smaller; until then, a machine with less than 8 GiB has to be given `--memory-limit`.
 - **A call that does not fit now:** refused, not queued.
 
-**Engineering, still open**
+**Engineering, answered by the work**
 
-- **Copy database results into the pool, or count them where they are?** The measurement adds a constraint: counting must use what the driver really allocated, which is more than the bytes counted today.
-- **Does the release call work from the server's own reaper thread?** It did nothing from a thread that had never allocated.
-- **Is the "cut results marked as pooled" reading correct, and does it have the consequence described?**
-- **Huge pages:** is the effect partly-used huge pages or suppressed purging? It was measured, not explained.
+- **Copy database results into the pool, or count them where they are?** The measurement adds a constraint: counting must use what the driver really allocated, which is more than the bytes counted today. *Answer:* they are copied, batch by batch (`TakeOver`), which makes the count exact and lets the driver's memory go.
+- **Does the release call work from the server's own reaper thread?** It did nothing from a thread that had never allocated. *Answer:* with the system's allocator it does not have to. A thread of its own (`Trimmer`) calls `malloc_trim`. With Arrow's own allocator each thread has to give back its own memory (`1f2aa3f`).
+- **Is the "cut results marked as pooled" reading correct, and does it have the consequence described?** *Answer:* it no longer arises. Nothing is marked any more (`776c0c9`).
+- **Huge pages:** is the effect partly-used huge pages or suppressed purging? It was measured, not explained. *Answer:* none. It is off the default path, because Arrow's own allocator, which asks for huge pages, is not used. `cpp/tests/memory_profile.py` keeps the comparison, as `no-thp`.
 
 ## Timeline considerations
 
 No hard deadline is known. Revised phasing, each phase shippable on its own:
 
-1. **Measure** (R1). Done.
-2. **Give back and bound the engines** (R5, R6). In progress. These are the two largest items and the cheapest to fix, and they change the baseline everything else is measured against.
-3. **Count everything** (R3, R4, R9). The bulk of the work and the part with throughput risk.
-4. **One ceiling, enforced in CI** (R2 enforcement, R7). The option already exists; this phase makes it true and replaces the README's caveat.
-5. **Defaults and visibility** (R8, R10).
+1. **Measure** (R1). Done in #9.
+2. **Give back and bound the engines** (R5, R6). Done in #9. These are the two largest items and the cheapest to fix, and they change the baseline everything else is measured against.
+3. **Count everything** (R3, R4, R9). Done in #9 and #10. The bulk of the work and the part with throughput risk.
+4. **One ceiling, enforced in CI** (R2 enforcement, R7). Done in #9. The option already exists; this phase makes it true and replaces the README's caveat.
+5. **Defaults and visibility** (R8, R10). Not started.
 
-Dependency: R6 relies on DuckDB honouring its memory limit for all operators the server uses. The pinned 2.0.1 driver honoured it for one sort; other operators were not tried.
+Dependency: R6 relies on DuckDB honouring its memory limit for all operators the server uses. The pinned 2.0.1 driver honoured it for one sort; other operators were not tried. Since then the gate runs a sort, ten sorts at once, and ten questions at once that join and group tables behind handles. 2.0.1 is still the driver that CI installs.
