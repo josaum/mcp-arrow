@@ -118,9 +118,11 @@ async def measure(options, root: Path) -> dict:
             (found, table), took = await timed(options.runs, ask)
             note(question, "handle", size(found.result), took, table.num_rows if table is not None else 0)  # an answer without rows has no table
             question["table_bytes"] = table.nbytes if table is not None else 0
-        if options.sql:
+        held = await arrow.call_tool(client, "symbols", {"limit": 200000})
+        if options.sql and not held.handle:
+            print("The symbols are few enough to be in the message, so there is no handle to ask in SQL. --sql is left out.", file=sys.stderr)
+        elif options.sql:
             async with Client(StdioServerParameters(command=options.sql, args=[], env=dict(os.environ)), extensions=[arrow]) as other:
-                held = await arrow.call_tool(client, "symbols", {"limit": 200000})
                 statement = "select language, kind, count(*) as n from symbols group by all order by n desc limit 10"
                 found, took = await timed(options.runs, lambda: arrow.call_tool(other, "query_handles", {"tables": {"symbols": held.handle}, "sql": statement}))
                 if found.result.is_error:

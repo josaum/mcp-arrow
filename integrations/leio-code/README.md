@@ -78,7 +78,7 @@ export of the held tables.
   released `leio-code` makes of a generated repository. Each tool is compared
   with what the command itself answers and with the files that it writes, and
   the server is read through the bridge of `integrations/qwen-code` too.
-- `cpp/tests/test_leio_code.py` joins the symbols and the wiki in SQL, in
+- `cpp/tests/test_leio_code_sql.py` joins the symbols and the wiki in SQL, in
   `arrow_mcp_server`, by their handles.
 - `python/tests/test_leio_code.py` has a stand-in for the command, for what
   leio-code answers seldom: an error, a very long answer, a slow one.
