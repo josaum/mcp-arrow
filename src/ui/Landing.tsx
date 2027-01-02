@@ -16,6 +16,7 @@ export function NavBar({ theme, onCycleTheme }: { theme: Theme; onCycleTheme(): 
         <div className="nav-links">
           <a href="#overview">Overview</a>
           <a href="#architecture">Architecture</a>
+          <a href="#integrations">Integrations</a>
           <a href="#demo">Live Demo</a>
           <a href="#benchmarks">Benchmarks</a>
           <a href="#quickstart">Quickstart</a>
@@ -40,8 +41,9 @@ export function Hero() {
         <h1>MCP over Apache Arrow</h1>
         <p className="hero-sub">
           Columnar data planes and native Arrow IPC transports for the Model Context Protocol.
-          Keep millions of rows out of model context with zero-copy shared-memory handles, or carry
-          every MCP message as an Arrow IPC stream across stdio, HTTP, sockets, and Arrow Flight.
+          Keep millions of rows out of model context with zero-copy shared-memory handles, view query
+          results as interactive MCP Apps tables, carry MCP messages as Arrow IPC streams, or plug in
+          <code>leio-sql</code> and the Qwen Code data-plane bridge.
         </p>
         <div className="hero-cta">
           <a className="cta-primary" href="#demo">Try Live Demo ↓</a>
@@ -93,7 +95,7 @@ export function Architecture() {
           </p>
           <ul className="card-list">
             <li>Zero-copy mapping on Linux via <code>F_SEAL_*</code> memfds</li>
-            <li>Cross-server handle forwarding without routing rows through the host</li>
+            <li>Cross-server handle forwarding, including nested tool arguments like <code>query_handles</code>, and envelopes on small results</li>
             <li>SHA-256 digest verification and Arrow C++ full validation</li>
           </ul>
           <a className="card-link" href={`${REPO}/blob/main/docs/data-plane.md`} target="_blank" rel="noreferrer">Read docs/data-plane.md →</a>
@@ -121,14 +123,18 @@ export function Architecture() {
           <p>
             <code>arrow_mcp_server</code> puts SQL databases and cloud object storage behind Arrow handles in one
             process: PostgreSQL, DuckDB, SQLite, MySQL, MSSQL, Databricks, Flight SQL, plus S3, Azure, and local
-            Parquet, Arrow IPC, and CSV.
+            Parquet, Arrow IPC files and streams (<code>.arrows</code>), and CSV.
           </p>
           <ul className="card-list">
             <li>Strict <code>--allow</code> source allow-list and TOML credential profiles</li>
-            <li>One memory budget for handles, scans, shared memory and DuckDB. Drivers written in Go, such as Flight SQL, are not counted</li>
-            <li><code>query_handles</code> for SQL over tables from different sources, <code>ingest_arrow_handle</code>, and JSON-LD 1.1 metadata export</li>
+            <li>One budget via <code>--memory-limit</code>: 256 MiB reserved for the process itself, and <code>--max-held-bytes</code> / <code>--max-result-bytes</code> share the rest. Drivers written in Go, such as Flight SQL, are not counted</li>
+            <li><code>query_handles</code> for SQL across sources, <code>ingest_arrow_handle</code>, and JSON-LD 1.1 metadata export</li>
+            <li>MCP Apps interactive table view (<code>io.modelcontextprotocol/ui</code>): paging, sorting, filtering, and user SQL via <code>query_table_view</code> (up to 200 rows / 256 kB per step, extending leases up to 10 leases)</li>
           </ul>
-          <a className="card-link" href={`${REPO}/blob/main/cpp/ARCHITECTURE.md`} target="_blank" rel="noreferrer">Read cpp/ARCHITECTURE.md →</a>
+          <div className="card-links">
+            <a className="card-link" href={`${REPO}/blob/main/cpp/ARCHITECTURE.md`} target="_blank" rel="noreferrer">Read cpp/ARCHITECTURE.md →</a>
+            <a className="card-link" href={`${REPO}/blob/main/cpp/README.md#a-result-as-a-table-in-the-chat`} target="_blank" rel="noreferrer">Table view docs →</a>
+          </div>
         </article>
       </div>
 
@@ -182,6 +188,54 @@ export function Architecture() {
           <text x="588" y="173" textAnchor="middle" className="svg-lbl svg-lbl-s">Zero-copy Arrow IPC fetch</text>
           <text x="588" y="205" textAnchor="middle" className="svg-sub">206 MB in 0.6 ms via sealed shm-memfd</text>
         </svg>
+      </div>
+    </section>
+  );
+}
+
+export function Integrations() {
+  return (
+    <section id="integrations" className="integ band">
+      <div className="section-head">
+        <h2>Integrations</h2>
+        <p className="lede">
+          Ready-to-run servers and bridges built on the data plane — query a whole repository in SQL from any MCP
+          client, or bring Arrow handles to Qwen Code.
+        </p>
+      </div>
+
+      <div className="cards2">
+        <article className="card">
+          <p className="card-kicker">integrations/leio-code · Python · Any MCP Client</p>
+          <h3>SQL over a whole codebase (<code>leio-sql</code>)</h3>
+          <p>
+            Serves a <code>leio-code</code>-indexed repository's symbols, compiled documentation wiki, call graph, and
+            formal RDF/SPARQL graph in DuckDB SQL (<code>sql</code>, <code>symbols</code>, <code>articles</code>,
+            <code>graph</code>, <code>sparql</code>, <code>explain</code>, <code>triples</code>), plus Lean 4
+            declarations, references, and proof checks (<code>lean</code>, <code>lean_uses</code>, <code>lean_proofs</code>).
+          </p>
+          <ul className="card-list">
+            <li>Starts in one line with <code>uvx</code> (<code>leio-sql</code>) and downloads <code>leio-code</code> 2.8.0 when none is installed</li>
+            <li>Refreshes the index before answering; on <code>leio-code</code>'s 11,790 symbols a handle is 853 B in 23 ms vs 2.9 MB as inline rows (clients without the data plane are capped at 65,536 B)</li>
+            <li>Joins symbols, dead-code graphs, documentation sections, and Lean 4 declarations in an isolated in-memory DuckDB engine</li>
+          </ul>
+          <a className="card-link" href={`${REPO}/blob/main/integrations/leio-code/README.md`} target="_blank" rel="noreferrer">Read integrations/leio-code/README.md →</a>
+        </article>
+
+        <article className="card">
+          <p className="card-kicker">integrations/qwen-code · TypeScript · Qwen Code Extension</p>
+          <h3>Data-plane bridge for Qwen Code</h3>
+          <p>
+            Bundles <code>arrow-bridge</code>, an extension-capable MCP client that mirrors target server tools as
+            <code>&lt;target&gt;__&lt;tool&gt;</code> and holds large results in the bridge as local handles (<code>ah_N</code>).
+          </p>
+          <ul className="card-list">
+            <li>Bounded inspection (<code>arrow_head</code> up to 100 rows, <code>arrow_slice</code> up to 500 rows, <code>ARROW_ANSWER_MAX_BYTES</code> 65,536 B), schema, exact <code>arrow_stats</code>, and atomic export to Arrow IPC, JSON, or CSV inside <code>ARROW_EXPORT_DIR</code></li>
+            <li>Rewrites local handles in tool arguments back to server ids and forwards envelopes across servers so bytes move directly between servers</li>
+            <li>Envelopes stay out of model context; Flight tickets follow loopback hosts only unless <code>ARROW_FLIGHT_HOSTS</code> names more</li>
+          </ul>
+          <a className="card-link" href={`${REPO}/blob/main/integrations/qwen-code/README.md`} target="_blank" rel="noreferrer">Read integrations/qwen-code/README.md →</a>
+        </article>
       </div>
     </section>
   );
@@ -262,7 +316,7 @@ const { table, native } = await callToolWithColumns(client, { name: 'discount' }
       "args": [
         "--allow", "profile://",
         "--allow", "s3://reports/",
-        "--max-held-bytes", "268435456"
+        "--memory-limit", "1073741824"
       ],
       "env": {
         "ADBC_DRIVER_PATH": "/home/me/.local/share/adbc-drivers",
@@ -271,6 +325,30 @@ const { table, native } = await callToolWithColumns(client, { name: 'discount' }
     }
   }
 }`,
+  },
+  {
+    id: 'leio-sql',
+    label: 'leio-sql · Codebase SQL',
+    caption: 'Start leio-sql in one line with uvx, then query symbols, wiki sections, call graphs, and Lean 4 declarations in DuckDB SQL.',
+    code: `claude mcp add leio-sql -- \\
+  uvx --from "mcp-arrow[leio] @ git+https://github.com/josaum/mcp-arrow#subdirectory=python" leio-sql
+
+-- Example: the tool \`sql\`, with graph_kind "dead-code"
+select distinct g.symbol_name, g.file, a.source_path
+from graph g join articles a on contains(a.body, '\`' || g.symbol_name || '\`')`,
+  },
+  {
+    id: 'qwen-bridge',
+    label: 'Qwen Code · Bridge',
+    caption: 'Link the Qwen Code extension and configure data-plane targets with ARROW_TARGETS.',
+    code: `cd integrations/qwen-code
+npm install --ignore-scripts
+qwen extensions link "$PWD"
+
+# Set ARROW_TARGETS in the bridge process env (e.g. settings.json):
+# [{ "name": "orders", "command": "node",
+#    "args": ["--import", "tsx", "/path/to/mcp-arrow/examples/data-server.ts"],
+#    "cwd": "/path/to/mcp-arrow" }]`,
   },
 ];
 
@@ -297,12 +375,12 @@ export function Quickstart() {
       </div>
       <div className="tabs" role="tablist" aria-label="Quickstart language">
         {SNIPPETS.map((s) => (
-          <button key={s.id} type="button" role="tab" aria-selected={active === s.id} onClick={() => { setActive(s.id); setCopied(false); }}>
+          <button key={s.id} id={`tab-${s.id}`} type="button" role="tab" aria-selected={active === s.id} onClick={() => { setActive(s.id); setCopied(false); }}>
             {s.label}
           </button>
         ))}
       </div>
-      <div className="code-panel">
+      <div className="code-panel" role="tabpanel" aria-labelledby={`tab-${current.id}`}>
         <div className="code-bar">
           <span>{current.caption}</span>
           <button type="button" className="copy-btn" onClick={copy}>{copied ? 'Copied' : 'Copy'}</button>
@@ -331,13 +409,13 @@ export function Ecosystem() {
         <article className="card">
           <p className="card-kicker">Python 3.11+ · C++20 Core</p>
           <h3><code>python/</code> (<code>mcp-arrow</code>)</h3>
-          <p>Compiled against Arrow C++ 27 inside PyArrow. Full <code>DataPlane</code>, <code>DataClient</code>, <code>FlightServer</code>, Starlette/ASGI HTTP middleware, and Polars/pandas/DuckDB helpers.</p>
+          <p>Compiled against Arrow C++ 27 inside PyArrow. Full <code>DataPlane</code>, <code>DataClient</code>, <code>FlightServer</code>, Starlette/ASGI HTTP middleware, Polars/pandas/DuckDB helpers, and the <code>leio-sql</code> command (<code>pip install &quot;./python[leio]&quot;</code>).</p>
           <a className="card-link" href={`${REPO}/blob/main/python/README.md`} target="_blank" rel="noreferrer">Read python/README.md →</a>
         </article>
         <article className="card">
           <p className="card-kicker">C++23 · Linux</p>
           <h3><code>cpp/</code> (<code>arrow_mcp_server</code>)</h3>
-          <p>Single-binary MCP server for ADBC databases and Parquet/IPC/CSV object storage, tested under GCC, Clang, ASan/UBSan, TSan, and strict memory limits.</p>
+          <p>Single-binary MCP server for ADBC databases and Parquet/IPC/CSV object storage, with a built-in MCP Apps table view (<code>cpp/ui/table.html</code>) and process-wide <code>--memory-limit</code>, tested under GCC, Clang, ASan/UBSan, and TSan.</p>
           <a className="card-link" href={`${REPO}/blob/main/cpp/README.md`} target="_blank" rel="noreferrer">Read cpp/README.md →</a>
         </article>
       </div>
@@ -381,6 +459,13 @@ export function Ecosystem() {
                 <td>Node.js on Linux</td>
                 <td>—</td>
                 <td>Produce &amp; fetch</td>
+                <td>Fetch</td>
+                <td>stdio · sockets · HTTP · Flight client</td>
+              </tr>
+              <tr>
+                <td>Node.js elsewhere</td>
+                <td>—</td>
+                <td>—</td>
                 <td>Fetch</td>
                 <td>stdio · sockets · HTTP · Flight client</td>
               </tr>
