@@ -102,6 +102,8 @@ To see it answer without a host: the verify skill has a call that can be pasted 
 | `ingest_arrow_handle` | Writes the table behind a handle into a database table with `AdbcStatementBindStream`. |
 | `export_handle_jsonld` | Returns the first rows behind a handle as a JSON-LD 1.1 document. |
 
+Every argument, with its type and its default, is in [TOOLS.md](TOOLS.md), which is written from what the server says of itself.
+
 An argument that a tool does not have is refused, and the answer lists the ones it has.
 
 An answer looks like this. The model sees the text; `structuredContent` says the same as JSON-LD (`dcat:Dataset`, `prov:Entity`, with the source, the time and the lease).
@@ -214,24 +216,39 @@ The answers of several calls make one graph in PROV-O. A handle `prov:wasDerived
 
 ## Options
 
+What `arrow_mcp_server --help` prints, from its first option on:
+
 ```
---allow SOURCE           Open this source, to read or to write. A SOURCE ending in '/' allows everything under it, and
-                         one like profile:// everything of its kind. Without it, only databases in memory. '*' is everything.
---allow-flight-host HOST A handle from another server may be fetched from Flight on HOST. Without it, only this machine.
---allow-context URL      A JSON-LD context may refer to the context at URL.
---private-tickets        Do not accept a handle id as a Flight ticket.
---flight-uri URI         Where Flight listens: grpc+tcp://host:port, or grpc+unix:///path for a Unix socket that only this
-                         user can reach. Default grpc+tcp://127.0.0.1:0, any free port.
---flight-advertise URI   The address clients should use, if it differs: grpc+tcp://data.example:9000, for example.
---lease-seconds N        Default 180.
---drain-seconds N        How long running calls and clients fetching rows may go on after the input has ended. Default 30.
---inline-threshold N     Default 32768 bytes. The larger of this and the client's applies.
---max-result-bytes N     Default 1.55 GiB for one result, counted as the memory it keeps. The batch that crosses it is cut,
-                         partitions read side by side share it, and the answer says when it was cut.
---max-held-bytes N       Default 6.2 GiB for all handles; the oldest go first. One result can have no more than this either.
---memory-limit N         A budget in bytes for the process as a whole, from which the two options above are checked or
-                         worked out. Without it they stand alone.
---input-timeout-seconds N  Default 60. A server that holds a handle and sends nothing for so long is given up.
+  --flight-uri URI         Where Flight listens: grpc+tcp://host:port, or grpc+unix:///path for a Unix socket that
+                           only this user can reach. Default grpc+tcp://127.0.0.1:0 (any free port).
+  --flight-advertise URI   The address clients should use, if it differs from where Flight listens:
+                           grpc+tcp://data.example:9000, for example.
+  --private-tickets        Do not accept a handle id as a Flight ticket, and do not tell the model where
+                           Flight is. Only clients that speak the io.github.josaum/arrow extension can
+                           then fetch rows.
+  --allow SOURCE           Open this source, to read or to write. Repeat for more. A SOURCE ending in '/'
+                           allows everything under it, and a scheme everything of its kind:
+                           --allow s3://reports/ --allow profile://
+                           Without it, only databases in memory are open (sqlite:// and duckdb://).
+                           --allow '*' opens every database and path that this process can reach.
+  --allow-flight-host HOST A handle from another server may be fetched from Flight on HOST. Repeat for more;
+                           '*' is any host. Without it, only this machine.
+  --allow-context URL      A table's JSON-LD context may refer to the context at URL. Repeat for more.
+                           Without it, a context has to be written out in full.
+  --lease-seconds N        How long a handle lives unless its client extends it. Default 180.
+  --drain-seconds N        How long running calls and clients fetching rows may go on after the input has ended.
+                           Default 30.
+  --inline-threshold N     Results smaller than N bytes go to data-plane clients as plain rows. Default 32768.
+  --max-result-bytes N     One result keeps at most about this much; the answer says when it was cut. Default 1.55 GiB.
+  --max-held-bytes N       All handles together keep at most this much; the oldest go first. Default 6.2 GiB.
+  --memory-limit N         A budget in bytes for the process as a whole. 256 MiB of it are set aside for the process
+                           itself. --max-held-bytes and --max-result-bytes have to fit into the rest, or the server
+                           does not start. Where they are not given, they are worked out from the rest, four parts
+                           for handles to one for a result, and stderr says what they are. Without it, the two
+                           options stand alone.
+  --input-timeout-seconds N
+                           Give up on a handle of another server that sends nothing for so long. Default 60.
+  --version, --help
 ```
 
 ### One number for memory
