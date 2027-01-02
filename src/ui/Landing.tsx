@@ -215,11 +215,14 @@ export function Integrations() {
             declarations, references, and proof checks (<code>lean</code>, <code>lean_uses</code>, <code>lean_proofs</code>).
           </p>
           <ul className="card-list">
-            <li>Starts in one line with <code>uvx</code> (<code>leio-sql</code>) and downloads <code>leio-code</code> 2.8.0 when none is installed</li>
-            <li>Refreshes the index before answering; on <code>leio-code</code>'s 11,790 symbols a handle is 853 B in 23 ms vs 2.9 MB as inline rows (clients without the data plane are capped at 65,536 B)</li>
+            <li>Starts in one line with <code>uvx</code> (<code>leio-sql</code>) and downloads <code>leio-code</code> when none is installed</li>
+            <li>Refreshes the index before answering; large answers stay out of model context as data-plane handles, while clients without the data plane receive bounded rows</li>
             <li>Joins symbols, dead-code graphs, documentation sections, and Lean 4 declarations in an isolated in-memory DuckDB engine</li>
           </ul>
-          <a className="card-link" href={`${REPO}/blob/main/integrations/leio-code/README.md`} target="_blank" rel="noreferrer">Read integrations/leio-code/README.md →</a>
+          <div className="card-links">
+            <a className="card-link" href={`${REPO}/blob/main/integrations/leio-code/README.md`} target="_blank" rel="noreferrer">Read integrations/leio-code/README.md →</a>
+            <a className="card-link" href={`${REPO}/blob/main/integrations/leio-code/README.md#measured`} target="_blank" rel="noreferrer">Measured results →</a>
+          </div>
         </article>
 
         <article className="card">
@@ -340,8 +343,10 @@ from graph g join articles a on contains(a.body, '\`' || g.symbol_name || '\`')`
   {
     id: 'qwen-bridge',
     label: 'Qwen Code · Bridge',
-    caption: 'Link the Qwen Code extension and configure data-plane targets with ARROW_TARGETS.',
-    code: `cd integrations/qwen-code
+    caption: 'Install the repository root dependencies, link the Qwen Code extension, and configure data-plane targets with ARROW_TARGETS.',
+    code: `# From the mcp-arrow checkout root (the bridge loads the MCP SDK and Arrow from here)
+npm install
+cd integrations/qwen-code
 npm install --ignore-scripts
 qwen extensions link "$PWD"
 
