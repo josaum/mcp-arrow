@@ -103,7 +103,9 @@ Questions that only the owner can answer, each with its options and what each co
 
    Decided by the owner: yes, each read extends the lease, up to a limit of its own (2027-01-02). How long that limit is has not been set: the pull request that meets R7 proposes a figure, and it is the owner's to confirm there.
 
-   Proposed in #36, and not decided: 10 leases from when the handle was made, which is 30 minutes with the lease of 180 seconds that the server starts with. It is the figure that a client's own extension of a lease is held to already. Fewer would take the table from somebody who reads slowly, and more would hold memory for a page that nobody looks at.
+   Proposed in #36: 10 leases from when the handle was made, which is 30 minutes with the lease of 180 seconds that the server starts with. It is the figure that a client's own extension of a lease is held to already. Fewer would take the table from somebody who reads slowly, and more would hold memory for a page that nobody looks at.
+
+   Decided by the owner: 10 leases (2027-01-02).
 4. **Is the page there by default?**
    - *Yes (proposed), with an option to turn it off.* Every client that can show it gets it. The server has one more kind of request to answer (`resources/read`) and one more tool.
    - *No, only with an option.* Nothing changes for anybody who does not ask.
