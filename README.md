@@ -37,7 +37,7 @@ Uses MCP **2026-07-28** (and the **2025** handshake for older peers), the offici
 
 > **Note:** MCP specifies JSON-RPC text on the wire. Out-of-band handles keep standard JSON MCP; carrying MCP messages themselves as Arrow IPC is an experiment, so both ends must use this transport.
 
-**How to get it.** Start `leio-sql` in one line with `uvx`, install the Python package from git or a checkout (`pip install ./python`, or a prebuilt wheel from GitHub Releases or "Build and test"), clone for the private TypeScript package (`npm install`) and Qwen Code bridge, or build the C++ server from source on Linux. See [Install and quick start](#install-and-quick-start).
+**How to get it.** Start `leio-sql` in one line with `uvx`, install the Python package with [uv](https://docs.astral.sh/uv/) (`uv pip install ./python`, or a prebuilt wheel from GitHub Releases or "Build and test"), clone for the private TypeScript package (`npm install`) and Qwen Code bridge, or build the C++ server from source on Linux. See [Install and quick start](#install-and-quick-start).
 
 ## Components
 
@@ -66,21 +66,21 @@ Visit **[josaum.github.io/mcp-arrow](https://josaum.github.io/mcp-arrow/)** to t
 
 ### Python package (`mcp-arrow`)
 
-Needs Python 3.11+ (and a C++20 compiler when building from source; prebuilt wheels are attached to GitHub Releases and runs of "Build and test"):
+Needs Python 3.11+ and [uv](https://docs.astral.sh/uv/) (plus a C++20 compiler when building from source; prebuilt wheels are attached to GitHub Releases and runs of "Build and test"):
 
 ```bash
-pip install "mcp-arrow @ git+https://github.com/josaum/mcp-arrow#subdirectory=python"         # or "mcp-arrow[leio] @ ..."
+uv add "mcp-arrow @ git+https://github.com/josaum/mcp-arrow#subdirectory=python"   # or "mcp-arrow[leio] @ ..."
 ```
 
 From a clone (with the `dev` extra that the examples and tests import):
 
 ```bash
-pip install "./python[dev]"                # or pip install ./python for the library alone
-python python/examples/data_client.py      # out-of-band handles example
-python python/examples/flight_server.py    # Arrow Flight server
+uv venv && uv pip install "./python[dev]"         # or uv pip install ./python for the library alone
+uv run python python/examples/data_client.py      # out-of-band handles example
+uv run python python/examples/flight_server.py    # Arrow Flight server
 ```
 
-See [python/README.md](python/README.md#install) for details.
+See [python/README.md](python/README.md#install) for details (including `pip`).
 
 ### TypeScript / Node package and live wire inspector
 
@@ -96,10 +96,10 @@ npm run build          # one self-contained file: dist/index.html
 
 ```bash
 npm run example:stdio                                    # client and server as two processes, Arrow over stdin/stdout
-pip install pyarrow && python examples/read_capture.py   # read what the server sent, in Python
+uv run --with pyarrow python examples/read_capture.py   # read what the server sent, in Python
 ARROW_LZ4=1 npm run example:stdio                        # the same, with compressed tables
 npm run example:http                                     # Arrow and JSON over HTTP
-PYTHON=python npm test                                   # also tests against the Python package
+PYTHON=python uv run npm test                            # also tests against the Python package
 ```
 
 ### C++23 server and integrations
