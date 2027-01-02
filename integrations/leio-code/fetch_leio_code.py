@@ -8,12 +8,12 @@ The tests against the real command and the benchmark read LEIO_CODE.
 import sys
 from pathlib import Path
 
-from mcp_arrow.leio_fetch import NotFetched, fetch
+from mcp_arrow.leio_fetch import LEIO_CODE, NotFetched, fetch
 
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         sys.exit(__doc__)
     try:
-        print(fetch(Path(sys.argv[1])))
+        print(fetch(Path(sys.argv[1]), LEIO_CODE))
     except NotFetched as why:
         sys.exit(str(why))

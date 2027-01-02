@@ -43,11 +43,13 @@ Any other client:
 
 The first start builds the package, which took 16 seconds here and can be longer
 than a client waits. `uvx --from "…" leio-sql --where` does it beforehand, and says
-which repository and which `leio-code` would be used.
+which repository and which commands would be used.
 
 Where there is no `leio-code`, the server downloads the release 2.8.0 of it at the
 first question, 49 MB, and keeps it if its checksum is the one written in
 `leio_fetch.py`. To use your own, have it on `PATH` or name it with `LEIO_BIN`.
+The proof checker `leanbc-arrow` 0.2.0, 2 to 3 MB, comes in the same way at the first
+use of `lean_proofs`.
 
 From a clone: `pip install "./python[leio]"`, and the command is `leio-sql`.
 
@@ -62,7 +64,7 @@ old they are.
 | `LEIO_BIN` | on `PATH`, in `~/.cargo/bin` or `~/.local/bin`, or downloaded | the `leio-code` command |
 | `LEIO_ANSWER_MAX_BYTES` | 65536 | the rows of one answer, for a client without the data plane |
 | `LEIO_SQL_SECONDS` | 30 | how long one `sql` may take |
-| `LEANBC_ARROW` | on `PATH` | `leanbc-arrow`, for `lean_proofs` |
+| `LEANBC_ARROW` | on `PATH`, or downloaded | `leanbc-arrow`, for `lean_proofs`. One from before 0.2.0 accepts proofs of `False` |
 | `LEANBC_SECONDS` | 300 | how long it may take for one module |
 | `LEAN_SYSROOT` | what `lean --print-prefix` says | the Lean that the project is built with |
 | `TRANSPORTS` | all of this system | data-plane transports, as `flight-uds` |
@@ -102,7 +104,7 @@ three tables:
 |---|---|---|
 | `lean` | each declaration: name, kind, module, place, statement, doc, whether `sorry` stands in it | nothing |
 | `lean_uses` | which declaration names which, as Lean resolved it | `lake build`, which leaves `.ilean` files |
-| `lean_proofs` | whether a declaration rests on `sorry` or on an axiom that is not Lean's own, through whatever lies between | the tool `lean_proofs`, with `leanbc-arrow` of [leanbc](https://github.com/josaum/leanbc) |
+| `lean_proofs` | whether a declaration rests on `sorry` or on an axiom that is not Lean's own, through whatever lies between | `lake build` and the tool `lean_proofs`, which has [leanbc](https://github.com/josaum/leanbc) check the proofs |
 
 ```sql
 -- theorems that look finished and are not, after lean_proofs for their module
@@ -125,6 +127,7 @@ select * from d
   the answer says how many files that are.
 - `lean_proofs` checks a module with all that it imports: 26 seconds here for a
   module that imports nothing but Lean's own. It is remembered until the next build.
+  It reads what Lean 4.34 to 4.37 compiled.
 
 On Lean's own library, 703,598 lines and 85,672 declarations, the first question took 7
 seconds and the next ones about 1.3.

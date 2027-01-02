@@ -22,8 +22,7 @@ sys.path.insert(0, str(ROOT / "python/tests"))
 from leio_repository import EACH, FILES, SECTIONS, index, leio, write_repository  # noqa: E402
 
 from mcp_arrow import DataClient  # noqa: E402
-from mcp_arrow.leio_fetch import FILES as FETCHED  # noqa: E402
-from mcp_arrow.leio_fetch import VERSION  # noqa: E402
+from mcp_arrow.leio_fetch import LEANBC_ARROW, LEIO_CODE, fetch  # noqa: E402
 
 LEIO = os.environ.get("LEIO_CODE")
 SERVER = ROOT / "integrations/leio-code/server.py"
@@ -265,15 +264,23 @@ async def test_nothing_has_to_be_installed_beside_the_package(tmp_path):
     root, kept = tmp_path / "orders", tmp_path / "cache/mcp-arrow"
     write_repository(root)
     kept.mkdir(parents=True)
-    shutil.copy2(LEIO, kept / f"{VERSION}-{FETCHED[(platform.system(), platform.machine())][0]}")
+    shutil.copy2(LEIO, kept / f"{LEIO_CODE.version}-{LEIO_CODE.files[(platform.system(), platform.machine())][0]}")
     env = {**{name: value for name, value in os.environ.items() if name not in ("LEIO_BIN", "LEIO_REPO")}, "PATH": os.defpath, "HOME": str(tmp_path), "XDG_CACHE_HOME": str(tmp_path / "cache")}
     command = [sys.executable, "-m", "mcp_arrow.leio"]
     said = subprocess.run([*command, "--where"], cwd=root, env=env, capture_output=True, text=True, check=True).stdout
-    assert str(root) in said and VERSION in said and str(kept) in said
+    assert str(root) in said and LEIO_CODE.version in said and str(kept) in said
     async with Client(StdioServerParameters(command=command[0], args=command[1:], env=env, cwd=str(root))) as client:
         answer = await client.call_tool("sql", {"query": "select name from symbols where language = 'python'"})
         assert answer.structured_content["rows"] == [{"name": "read_orders"}], answer.content[0].text
 
 
 def test_the_command_is_the_version_that_is_fetched():
-    assert VERSION in subprocess.run([LEIO, "--version"], capture_output=True, text=True, check=True).stdout
+    assert LEIO_CODE.version in subprocess.run([LEIO, "--version"], capture_output=True, text=True, check=True).stdout
+
+
+def test_the_released_leanbc_arrow_is_the_one_that_was_read(tmp_path):
+    """Downloads it. What it says of Lean is tested where it is made, and `lean_proofs` with a stand-in."""
+    command = fetch(tmp_path, LEANBC_ARROW)
+    (tmp_path / "Nothing.olean").write_bytes(b"no module")
+    said = subprocess.run([command, str(tmp_path / "Nothing.olean")], capture_output=True, check=False)
+    assert said.returncode == 1 and said.stdout == b"" and said.stderr.startswith(b"leanbc-arrow: ")
