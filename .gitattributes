@@ -1,0 +1,2 @@
+# Text is LF in the repository and in every checkout, also on the Windows runner that builds wheels.
+* text=auto eol=lf

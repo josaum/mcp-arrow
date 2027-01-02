@@ -10,3 +10,9 @@ __pycache__
 .vitest
 python/wheels
 cpp/build*
+
+# left behind by the commands of .github/workflows/build.yml when they are run here
+.coverage
+.coverage.*
+/coverage/
+/wheels/
