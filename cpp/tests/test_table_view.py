@@ -7,6 +7,7 @@ import json
 import sqlite3
 import re
 import subprocess
+import time
 from pathlib import Path
 
 import mcp_types
@@ -467,6 +468,7 @@ def test_the_page_reads_more_rows(server):
     assert "remark" not in got["_meta"][PREVIEW]
     cut = view(server, {"t": numbered(server, 100, maxRows=7)}, "select count(*) as n from t")
     assert cut["_meta"][PREVIEW] == {"rows": [[7]], "remark": "'t' does not have all rows of its source: it was cut when it was made."}
+    assert text_of(cut) == "1 row in 1 column. This answer has 1 of them, for the page." and text_of(got).startswith(f"{len(every)} rows in 2 columns.")
 
 
 def test_one_answer_for_the_page_has_its_limits(server):
@@ -514,7 +516,8 @@ def test_the_page_can_reach_nothing_but_its_tables(server, tmp_path):
     assert lost["_meta"][PREVIEW]["remark"].startswith("Its rows cannot be shown: ") and "It returned no table" not in lost["_meta"][PREVIEW]["remark"]
     # A model's arguments of query_handles are not the page's.
     assert "has no argument 'maxRows'" in server.refused(VIEW, {"tables": tables, "sql": "select 1", "maxRows": 5}, meta=SHOWS)
-    assert "Unknown or expired" in server.refused(VIEW, {"tables": {"t": "hdl_00000000000000000000000000"}, "sql": "select 1"}, meta=SHOWS)
+    gone = "The table is gone: this server keeps a result for 3 minutes, and for as long as a page reads it, 30 minutes at most. Ask for it again."
+    assert server.refused(VIEW, {"tables": {"t": "hdl_00000000000000000000000000"}, "sql": "select 1"}, meta=SHOWS) == gone
 
 
 def test_a_sort_for_the_page_that_does_not_fit_is_refused(start):
@@ -524,3 +527,39 @@ def test_a_sort_for_the_page_that_does_not_fit_is_refused(start):
     got = server.tool(VIEW, {"tables": {"t": handle}, "sql": "select a.i, b.i as j from t a, t b order by a.i + b.i desc"}, meta=SHOWS, timeout=120)
     assert got["isError"] is True and "memory" in got["content"][0]["text"].lower()
     assert view(server, {"t": handle}, "select count(*) as n from t")["_meta"][PREVIEW]["rows"] == [[20000]]
+
+
+# ---- R7: looking does not lose the table
+
+GONE = "The table is gone: this server keeps a result for 2 seconds, and for as long as a page reads it, 20 seconds at most. Ask for it again."
+
+
+def test_looking_keeps_a_table_and_not_for_ever(start):
+    """Each read of the page keeps the table for one lease more, for ten leases from when it was made."""
+    server = start("--lease-seconds", 2)
+    handle = numbered(server, 10)
+    made = time.monotonic()
+    looks, said = 0, None
+    while said is None and time.monotonic() - made < 30:
+        got = server.tool(VIEW, {"tables": {"result": handle}, "sql": "select count(*) as n from result"}, meta=SHOWS)
+        if got.get("isError"):
+            said = text_of(got)
+        else:
+            looks += 1
+            if looks == 8:  # four seconds in, which is two leases: the model's tools find it as well
+                assert server.ok("export_handle_jsonld", {"handleId": handle})
+            time.sleep(0.5)
+    lasted = time.monotonic() - made
+    assert said == GONE and 19 <= lasted <= 24 and looks >= 30, (said, lasted, looks)
+
+
+def test_a_table_that_nobody_looks_at_goes_with_its_lease(start):
+    server = start("--lease-seconds", 2)
+    handle, asked = numbered(server, 10), numbered(server, 10)
+    began = time.monotonic()
+    # What the model asks of a table does not keep it: query_handles says what it always said.
+    while time.monotonic() - began < 2.6:
+        server.tool("query_handles", {"tables": {"t": asked}, "sql": "select 1"})
+        time.sleep(0.4)
+    assert "Unknown or expired Arrow handle" in server.refused("query_handles", {"tables": {"t": asked}, "sql": "select 1"})
+    assert server.refused(VIEW, {"tables": {"result": handle}, "sql": "select 1"}, meta=SHOWS) == GONE
