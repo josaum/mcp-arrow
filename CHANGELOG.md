@@ -37,6 +37,7 @@ The envelope of the data plane has a version of its own, 1.0.0 ([docs/data-plane
 
 - cpp: what three readers reproduced in the server as it was merged. Among it: a Parquet row group without rows is not read any more, where Arrow ended the process over one whose column is a dictionary of an extension type. A call that is cancelled keeps no handle. A table of small batches goes over Flight batch by batch, and not a few rows a message. A JSON-LD context that makes a keyword of a column is refused: readers gave up on such documents, or dropped statements without a word. ts: a timestamp was read up to 1 ms forward, and a dictionary with 64-bit indices threw. The pull request has the whole list ([#5])
 - python: the client takes unions and tables without rows. The data plane puts its sockets in `/tmp` when the temporary directory is too deep for the path of a Unix socket, where it offered no shared memory at all ([#1])
+- cpp: memory that handles had taken did not all go back after they were released. glibc kept up to 32 MiB at the end of each of its eight heaps, a different amount each time. A heap keeps 4 MiB now ([#31])
 - cpp: the keys of a JSON-LD map are not read as properties. The English text of a map by language was refused as "not an IRI" ([#6])
 - cpp: the server ended when some columns of an Arrow file with some hundred record batches were read for a few rows, after a few such scans ([#15])
 - cpp: the server ended on a table whose numeric column declares no digits at all, which a file can claim ([#15])
@@ -57,3 +58,4 @@ The envelope of the data plane has a version of its own, 1.0.0 ([docs/data-plane
 [#14]: https://github.com/josaum/mcp-arrow/pull/14
 [#15]: https://github.com/josaum/mcp-arrow/pull/15
 [#22]: https://github.com/josaum/mcp-arrow/pull/22
+[#31]: https://github.com/josaum/mcp-arrow/pull/31
