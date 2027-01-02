@@ -264,7 +264,9 @@ async def explain(ctx: Context, needle: str) -> CallToolResult:
 # One statement of N-Quads: a subject, a predicate, an object and, unless it is in the default graph, a graph.
 _NODE = r"(?:<[^>]*>|_:[^\s]+)"
 _LITERAL = r'"(?:[^"\\]|\\.)*"(?:@[A-Za-z]+(?:-[A-Za-z0-9]+)*|\^\^<[^>]*>)?'
-STATEMENT = re.compile(rf"^({_NODE})\s+(<[^>]*>)\s+({_NODE}|{_LITERAL})(?:\s+({_NODE}))?\s*\.$")
+# A statement about a statement has one in the place of its object. leio-code writes such, as RDF 1.2 has them.
+_TRIPLE = rf"<<\(\s*{_NODE}\s+<[^>]*>\s+(?:{_NODE}|{_LITERAL})\s*\)>>"
+STATEMENT = re.compile(rf"^({_NODE})\s+(<[^>]*>)\s+({_TRIPLE}|{_NODE}|{_LITERAL})(?:\s+({_NODE}))?\s*\.$")
 
 
 @server.tool()

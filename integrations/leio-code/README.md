@@ -74,15 +74,70 @@ export of the held tables.
 
 ## Tested
 
-`python/tests/test_leio_code.py` starts the server on a small index that it
-writes, with a stand-in for the `leio-code` command that answers in the shape the
-server reads. It holds what the server makes of an answer, not what leio-code
-answers.
+- `python/tests/test_leio_code_real.py` starts the server on an index that the
+  released `leio-code` makes of a generated repository. Each tool is compared
+  with what the command itself answers and with the files that it writes, and
+  the server is read through the bridge of `integrations/qwen-code` too.
+- `cpp/tests/test_leio_code.py` joins the symbols and the wiki in SQL, in
+  `arrow_mcp_server`, by their handles.
+- `python/tests/test_leio_code.py` has a stand-in for the command, for what
+  leio-code answers seldom: an error, a very long answer, a slow one.
 
-Against a real index, by hand: on macOS arm64 with Python 3.12, `mcp_arrow` 2.3.0
+The first two need the command, and CI runs them with it:
+
+```bash
+export LEIO_CODE=$(python integrations/leio-code/fetch_leio_code.py ~/.cache/leio-code)
+python -m pytest python/tests/test_leio_code_real.py
+```
+
+Against a large index, by hand: on macOS arm64 with Python 3.12, `mcp_arrow` 2.3.0
 and pyarrow 27.0.0, at commit `cd3bde4`, the Sounio repo (195,558 symbols; 34,554
 wiki sections):
 symbol search, code-graph importers/callees, FCA `explain` (grounded lattice
 trail and an honest refusal for an unbound needle), and an articles query whose
 8-row / 10 KB answer became a local handle fetched via `flight-uds` and read
 back with `arrow_slice` — no row payload entered the context.
+
+## Measured
+
+What the model reads, and how long the answer takes, for the same question asked
+in each of four ways. `command` is the output of `leio-code … --json`, where it
+has that question. `rows` is this server with a client that has no data plane,
+`handle` with one that has it, until the table is in its memory, and `bridge` is
+behind `integrations/qwen-code`.
+
+| Question | Rows | command | rows | handle | bridge |
+|---|---:|---:|---:|---:|---:|
+| mcp-arrow: every symbol | 3,885 |  | 903,071 B, 35 ms | 846 B, 5 ms | 1,998 B, 5 ms |
+| mcp-arrow: functions with "test" in the name | 446 |  | 153,126 B, 5 ms | 843 B, 4 ms | 2,237 B, 6 ms |
+| mcp-arrow: every section of the wiki | 174 |  | 264,135 B, 3 ms | 671 B, 4 ms | 1,840 B, 3 ms |
+| mcp-arrow: dead code | 637 | 120,382 B, 41 ms | 360,423 B, 52 ms | 1,316 B, 47 ms | 2,866 B, 44 ms |
+| mcp-arrow: callers of text_of | 4 | 910 B, 35 ms | 1,579 B, 36 ms | 1,579 B, 36 ms | 1,579 B, 36 ms |
+| leio-code: every symbol | 11,790 |  | 2,930,632 B, 123 ms | 850 B, 6 ms | 2,217 B, 6 ms |
+| leio-code: functions with "test" in the name | 33 |  | 10,681 B, 2 ms | 10,681 B, 3 ms | 2,288 B, 6 ms |
+| leio-code: every section of the wiki | 701 |  | 924,924 B, 13 ms | 671 B, 6 ms | 1,912 B, 5 ms |
+| leio-code: dead code | 435 | 86,590 B, 83 ms | 254,133 B, 95 ms | 1,316 B, 89 ms | 2,860 B, 88 ms |
+| leio-code: callers of canonical_repo | 5 | 1,018 B, 77 ms | 2,216 B, 80 ms | 2,216 B, 78 ms | 2,216 B, 78 ms |
+
+On Intel(R) Xeon(R) Processor @ 2.30GHz, 4 CPUs, Linux, in a container, on 2027-01-02, with leio-code 2.8.0: the median of 5
+runs, for this repository at `94e9e26` and leio-code at `2ef1e3e`. Indexing took
+1.2 s and 2.9 s, and the wiki 30 ms and 52 ms.
+
+- **A large answer costs the model about the same whatever its size:** a handle
+  is less than 1,400 bytes for 174 rows and for 11,790.
+- **A small answer gains nothing.** Below 32 kB the rows are in the message, and
+  the callers of one symbol are longer here than from the command.
+- **Without the data plane this server is the dearer way.** Dead code is three
+  times as long as the output of the command, because each row has its fields
+  and the whole entity as JSON beside them.
+- **Most of the time of a graph question is the command's own.** Each one starts
+  it anew.
+- A question about all symbols in SQL, over their handle in `arrow_mcp_server`,
+  was 2,387 bytes and 35 ms for leio-code.
+
+leio-code's own MCP server is not in the table. It chooses and ranks a small
+context, which is another question than these.
+
+```bash
+python integrations/leio-code/benchmark.py --callers-of <symbol> --sql cpp/build/arrow_mcp_server <repository>
+```

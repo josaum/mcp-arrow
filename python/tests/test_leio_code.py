@@ -64,6 +64,7 @@ QUADS = r'''<http://w/a> <http://w/cites> <http://w/b> <http://w/graph> .
 <http://w/b> <http://w/cites> <http://w/c> .
 <http://w/b> <http://w/title> "in the default graph" .
 _:n1 <http://w/count> "3"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://w/r> <http://w/reifies> <<( <http://w/a> <http://w/title> "two words" )>> .
 # a comment
 
 <http://w/c> <http://w/title> "say \"hi\" now" _:g1 .
@@ -129,10 +130,11 @@ async def test_every_statement_of_the_formal_graph_is_read_or_counted(indexed):
             {"s": "<http://w/b>", "p": "<http://w/cites>", "o": "<http://w/c>", "graph": ""},
             {"s": "<http://w/b>", "p": "<http://w/title>", "o": '"in the default graph"', "graph": ""},
             {"s": "_:n1", "p": "<http://w/count>", "o": '"3"^^<http://www.w3.org/2001/XMLSchema#integer>', "graph": ""},
+            {"s": "<http://w/r>", "p": "<http://w/reifies>", "o": '<<( <http://w/a> <http://w/title> "two words" )>>', "graph": ""},
             {"s": "<http://w/c>", "p": "<http://w/title>", "o": '"say \\"hi\\" now"', "graph": "_:g1"},
         ]
         # What is no statement is not left out without a word.
-        assert text_of(result) == "7 triples. 1 line of formal.nq is no statement that this reads, and is left out."
+        assert text_of(result) == "8 triples. 1 line of formal.nq is no statement that this reads, and is left out."
         rows, result = await rows_of(arrow, client, "triples", {"predicate": "CITES", "limit": 1})
         assert len(rows) == 1 and text_of(result) == "1 triples, which is the limit that was asked for: there may be more."
 

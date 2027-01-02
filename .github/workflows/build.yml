@@ -59,6 +59,9 @@ jobs:
         env: { PYTHON: python }
       - name: No test of vitest was skipped or is still to be written
         run: jq -e '.numPendingTests == 0 and .numTodoTests == 0' "$RUNNER_TEMP/vitest.json"
+      # The real leio-code, at the version and with the checksum that the script names. Two files of tests start it.
+      - name: leio-code
+        run: echo "LEIO_CODE=$(python integrations/leio-code/fetch_leio_code.py "$RUNNER_TEMP/leio-code")" >> "$GITHUB_ENV"
       # The Python package's tests ran 84% of its lines when this was written. Servers that they start as processes of
       # their own are not counted.
       - run: python -m pytest python/tests --cov=mcp_arrow --cov-fail-under=80
@@ -140,6 +143,10 @@ jobs:
         if: ${{ !matrix.build_only }}
       - run: sudo systemctl start mysql  # it comes with the runner, with this user and password
         if: ${{ !matrix.build_only }}
+      # The real leio-code, at the version and with the checksum that the script names. Two files of tests start it.
+      - name: leio-code
+        if: ${{ !matrix.build_only }}
+        run: echo "LEIO_CODE=$(python integrations/leio-code/fetch_leio_code.py "$RUNNER_TEMP/leio-code")" >> "$GITHUB_ENV"
       # The tests start the server as a process, and bring up PostgreSQL and the S3 and Azure emulators themselves.
       # Elsewhere they skip what is not installed. Here everything is, so a skip is a failure. A test that hangs ends the run
       # after five minutes, and the log says which one it was. Four files are run at a time, each by a process of its own
