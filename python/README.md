@@ -5,7 +5,9 @@ MCP messages carried as Apache Arrow, and tools that read and return tables. The
 ## Install
 
 ```bash
-pip install .     # from this folder; needs a C++20 compiler
+pip install .            # from this folder; needs a C++20 compiler
+pip install ".[dev]"     # with what the examples and the tests need as well
+python -m pytest tests   # the tests; those that start the TypeScript package are skipped until `npm install` was run at the top
 ```
 
 Or install a ready-made wheel. The "Build and test" workflow attaches them to each run, for Linux, macOS and Windows.
@@ -67,6 +69,8 @@ The SDK's schemas do not check columns. `columns_in` and `expect` do: they check
 | Any anyio byte stream | `serve(server, ArrowTransport(stream))` | `ArrowTransport(stream)` |
 | Streamable HTTP | `ArrowMiddleware(server.streamable_http_app())` | `arrow_http("https://…/mcp")` |
 | Arrow Flight | `FlightServer(server, "grpc://0.0.0.0:8815").serve()` | `ArrowTransport(flight_channel("grpc://host:8815"))` |
+
+`FlightServer` and `flight_channel` are in `mcp_arrow.flight`; the others are in `mcp_arrow`.
 
 All take `compression` (`"lz4"` or `"zstd"`), `column_tools`, `on_wire`, `portable`, `max_frame_bytes` and `max_memory`.
 

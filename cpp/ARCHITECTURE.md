@@ -28,7 +28,7 @@ flowchart LR
     subgraph server["arrow_mcp_server (one process)"]
         stdio["stdio loop<br/>JSON-RPC, cancellation"]
         calls["Running calls<br/>8 worker threads"]
-        tools["Tools<br/>query / scan / ingest / export"]
+        tools["Tools<br/>query / scan / query_handles / ingest / export"]
         store["Handle store<br/>leases, eviction"]
         pool["Budget pool<br/>memory limit"]
         flight["Flight service"]
@@ -113,13 +113,13 @@ When something does not fit, the oldest handles that nobody is fetching are drop
 
 **Arrow's CSV parser must not be refused.** It ends the process when an allocation fails (27.0.0). So it gets a view of the pool that always hands out and always counts (`BudgetPool::unrefusing`). `CsvInput`, the stream that it reads, and `CsvRows`, which takes its rows, ask `Settle` before they go on. That drops handles for what was taken beyond the limit, or ends the scan. `CsvInput` also keeps the parser from reading far ahead: by itself it has 32 blocks of 1 MiB waiting for each file.
 
-**An answer is written once.** Rows in a message can take a hundred times as much as JSON as they do as Arrow, up to 16 MB for each of eight calls. They are counted while they are written (`AnswerRoom`), a megabyte at a time, and until the client has read them. The rest of the message is put around them in the same memory.
+**An answer is written once.** Rows in a message can take a hundred times as much as JSON as they do as Arrow, up to 16 MiB for each of eight calls. They are counted while they are written (`AnswerRoom`), a megabyte at a time, and until the client has read them. The rest of the message is put around them in the same memory.
 
 **What is free has to go back.** An allocator keeps freed memory in a heap for each thread, where neither another thread nor shared memory can use it. `Trimmer` gives it back a second after things are quiet, and at once when the process is larger than its budget and half of what is set aside for the process itself, or three quarters of that with its code and drivers. Arrow's own allocator kept the most, so the system's is used, with eight heaps at most and not eight for each core.
 
 **What is set aside** for the process itself is 256 MiB: 118 MB for the program and three drivers, 64 MB each for SQLite and for the first DuckDB, and what is left for batches on their way.
 
-`cpp/tests/memory_profile.py` measures twenty-seven ways to use the server. With a budget of 530 MB (798 MB with what is set aside), before and after this design, on a 4-core Linux machine:
+`cpp/tests/memory_profile.py` measures 27 ways to use the server. With a budget of 530 MB (798 MB with what is set aside), before and after this design, on a 4-core Linux machine:
 
 | Situation | Before | Now |
 |---|---|---|
@@ -128,7 +128,7 @@ When something does not fit, the oldest handles that nobody is fetching are drop
 | Ten DuckDB calls, shared memory | 1,845 MB | up to 726 MB, and most of them refused |
 | Ten Parquet scans, shared memory | 1,382 MB | 707 MB |
 | Ten CSV scans, drivers loaded and full of handles | 978 MB | 755 MB |
-| Ten answers of 16 MB, the same | 818 MB | 710 MB |
+| Ten answers of 16 MiB, the same | 818 MB | 710 MB |
 
 "Before" is the version before each of them was fixed. The most that any of them took in several runs was 755 MB. CI fails when one of them takes more than the 798 MB.
 
@@ -145,7 +145,7 @@ Not in the budget: one batch for each call before the server has it, the memory 
 ## How it is tested
 
 - **Unit tests** (`tests/test_*.cpp`) for the three headers.
-- **Server tests** (`tests/test_*.py`, about 270) start the real binary and speak JSON-RPC to it, against SQLite, DuckDB, PostgreSQL, MySQL, Flight SQL, and S3 and Azure emulators.
+- **Server tests** (`tests/test_*.py`) start the real binary and speak JSON-RPC to it, against SQLite, DuckDB, PostgreSQL, MySQL, Flight SQL, and S3 and Azure emulators.
 - **Client tests** in `python/tests` and `test/` check that the Python and TypeScript clients read the same rows.
 - **CI** builds with GCC and Clang with warnings as errors, runs the suite under AddressSanitizer and UBSan, runs the unit tests under ThreadSanitizer, and fails below 95% line coverage of the server.
 

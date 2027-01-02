@@ -5,7 +5,7 @@
 [![Live Demo](https://img.shields.io/badge/demo-live%20on%20GitHub%20Pages-0b4f8a?logo=githubpages&logoColor=white)](https://josaum.github.io/mcp-arrow/)
 [![MCP](https://img.shields.io/badge/MCP-2026--07--28%20%7C%202025-10131a)](https://modelcontextprotocol.io/)
 [![Apache Arrow](https://img.shields.io/badge/Apache%20Arrow-27%20%7C%20JS%2021.2-c1121f?logo=apache&logoColor=white)](https://arrow.apache.org/)
-[![TypeScript](https://img.shields.io/badge/TypeScript-Node%2022%2B%20%7C%20Browser-3178c6?logo=typescript&logoColor=white)](#use-the-transport)
+[![TypeScript](https://img.shields.io/badge/TypeScript-Node%2022.12%2B%20%7C%20Browser-3178c6?logo=typescript&logoColor=white)](#use-the-transport)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776ab?logo=python&logoColor=white)](python/README.md)
 [![C++23](https://img.shields.io/badge/C%2B%2B-23%20ADBC%20Server-00599c?logo=cplusplus&logoColor=white)](cpp/README.md)
 
@@ -15,7 +15,7 @@
 
 Two ways to use it:
 
-- **Out of band (Data Plane).** MCP stays ordinary JSON. Tools answer with a compact summary and a **handle**; the rows wait in sealed shared memory (`shm-memfd`, `shm-posix`) or behind an Arrow Flight ticket (`flight-uds`, `flight-grpc`). The model sees a summary, never the rows. See [docs/data-plane.md](docs/data-plane.md).
+- **Out of band (Data Plane).** MCP stays ordinary JSON. Tools answer with a compact summary and a **handle**; the rows wait in sealed shared memory (`shm-memfd`, `shm-posix`) or behind an Arrow Flight ticket (`flight-uds`, `flight-grpc`). The model sees a summary and the first rows; the table stays out of its context. See [docs/data-plane.md](docs/data-plane.md).
 - **In band (Arrow IPC Transport).** Every MCP message is an Arrow IPC stream, over stdio, sockets, browser `MessagePort`, HTTP, or Arrow Flight, and tools read and return columnar tables directly.
 
 Plus an interactive web app hosted on [GitHub Pages](https://josaum.github.io/mcp-arrow/) that runs a real MCP client and server in your browser, lets you dissect every Arrow IPC byte, and benchmarks Arrow vs JSON on your own device.
@@ -28,7 +28,7 @@ Uses MCP **2026-07-28** (and the **2025** handshake for older peers), the offici
 
 | Package | Stack | What it provides | Docs |
 |---|---|---|---|
-| `src/arrow/` | TypeScript · Node 22+ & Browser | Arrow IPC codec, LZ4/Zstd, `ArrowTransport`, HTTP negotiation, Flight client, Node `DataPlane`, and the interactive wire inspector | [Below](#use-the-transport) |
+| `src/arrow/` | TypeScript · Node 22.12+ & Browser | Arrow IPC codec, LZ4/Zstd, `ArrowTransport`, HTTP negotiation, Flight client, Node `DataPlane`, and the interactive wire inspector | [Below](#use-the-transport) |
 | `python/` | Python 3.11+ · C++20 core (PyArrow 27) | `DataPlane`, `DataClient`, `FlightServer`, ASGI HTTP middleware, `columns_in`/`columns_out` for Arrow, Polars, pandas, and DuckDB | [python/README.md](python/README.md) |
 | `cpp/` | C++23 · Linux (`arrow_mcp_server`) | Single-binary MCP server putting ADBC SQL databases (PostgreSQL, DuckDB, SQLite, MySQL, MSSQL, Databricks, Flight SQL) and S3/Azure/local Parquet, IPC & CSV behind Arrow handles | [cpp/README.md](cpp/README.md), [cpp/ARCHITECTURE.md](cpp/ARCHITECTURE.md) |
 | `docs/` | Specification & JSON Schema | Wire format, security checks, lease lifecycle, and measurements for out-of-band handles | [docs/data-plane.md](docs/data-plane.md) |
@@ -59,6 +59,7 @@ ARROW_LZ4=1 npm run example:stdio                        # the same, with compre
 
 ```bash
 npm run example:http                                     # Arrow and JSON over HTTP
+pip install "./python[dev]"                              # the Python package with what its examples and tests need; takes a C++20 compiler
 python python/examples/flight_server.py                  # Arrow Flight, see python/README.md
 PYTHON=python npm test                                   # also tests against the Python package
 ```
