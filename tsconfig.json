@@ -21,5 +21,5 @@
     "verbatimModuleSyntax": true,
     "isolatedModules": true
   },
-  "include": ["src", "test", "examples", "cpp/tests/view", "vite.config.ts"]
+  "include": ["src", "test", "examples", "cpp/tests/view", "integrations/qwen-code/src", "vite.config.ts"]
 }

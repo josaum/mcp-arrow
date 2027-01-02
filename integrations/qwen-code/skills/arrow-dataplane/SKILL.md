@@ -20,10 +20,14 @@ band (Arrow Flight on macOS, Flight or shm-posix on Linux).
    - `arrow_tables` — what the bridge holds (handle, rows, bytes, lease).
    - `arrow_schema {handle}` — columns and Arrow types.
    - `arrow_head {handle, n<=100}` / `arrow_slice {handle, offset, limit<=500, columns?}`.
+     An answer also has a byte limit: when it says `truncated`, go on from
+     `nextOffset`, or name fewer `columns`.
    - `arrow_stats {handle, column?}` — nulls, min/max/mean/sum.
 3. Move the data without the context: `arrow_export {handle, path, format}`
-   writes Arrow IPC (default), JSON, or CSV to an absolute path. Downstream
-   programs (pyarrow, DuckDB, Sounio `arrow::lib`) read the file.
+   writes Arrow IPC (default), JSON, or CSV. Give a path inside the export
+   directory (a relative path is read from there); the answer has the
+   absolute path. A file that exists is kept unless `overwrite: true`.
+   Downstream programs (pyarrow, DuckDB, Sounio `arrow::lib`) read the file.
 4. Pass handles to server tools that accept them (e.g. a rerank tool): give
    the local `ah_N`; the bridge rewrites it to the server's `hdl_…` id and,
    for cross-server calls, attaches the source envelope so the servers move
@@ -45,11 +49,17 @@ band (Arrow Flight on macOS, Flight or shm-posix on Linux).
   (default: loopback only; `*` allows any — avoid).
 - `ARROW_MAX_FETCH_BYTES`, `ARROW_LOCAL_MAX_ENTRIES` (64),
   `ARROW_LOCAL_MAX_BYTES` (1 GiB), `ARROW_INLINE_HANDLE_ROWS` (50).
+- `ARROW_ANSWER_MAX_BYTES` (65536) — the most that one answer of
+  `arrow_head` or `arrow_slice` weighs.
+- `ARROW_EXPORT_DIR` (default `~/mcp-arrow-exports`) — the only directory
+  that `arrow_export` writes in.
 
 ## Limits and safety
 
-- Slices are capped (head 100, slice 500) to protect the context; export is
-  the path for full data.
+- Slices are capped by rows (head 100, slice 500) and by bytes to protect
+  the context; export is the path for full data.
+- `arrow_export` refuses a path outside its directory, and a path that leaves
+  it through `..` or a link.
 - Envelopes (socket paths, tokens, tickets) are stripped from everything the
   model sees; they stay inside the bridge.
 - Flight locations are restricted to loopback unless configured; shared

@@ -18,6 +18,15 @@ Qwen Code ── standard JSON MCP ── arrow-bridge ── data-plane MCP ─
 - `arrow_tables / arrow_head / arrow_slice / arrow_schema / arrow_stats /
   arrow_export / arrow_release / arrow_extend / arrow_targets`: bounded
   inspection and disk export (IPC/JSON/CSV).
+- `arrow_head` and `arrow_slice` are bounded by rows (100 and 500) and by
+  bytes: one answer has at most `ARROW_ANSWER_MAX_BYTES` (65536). When rows
+  were left out the answer says `truncated` and `nextOffset`. One row that is
+  too wide is an error that says to name fewer columns or to export.
+- `arrow_export` writes only inside `ARROW_EXPORT_DIR` (default
+  `~/mcp-arrow-exports`), and keeps a file that is there unless the call says
+  `overwrite: true`. See [Security posture](#security-posture).
+- The bridge ends when its input ends or on SIGTERM/SIGINT, releases the
+  leases it holds and closes its targets.
 - Local handles in tool arguments are rewritten to the server's `hdl_…` ids;
   cross-server handle passing attaches the source envelope automatically
   (`DataClient`), so servers move bytes between themselves.
@@ -66,7 +75,8 @@ Override with `ARROW_TARGETS` (JSON, in the bridge process env, e.g. via
 
 Other env: `MCP_ARROW_HOME`, `ARROW_FLIGHT_HOSTS` (default loopback),
 `ARROW_MAX_FETCH_BYTES`, `ARROW_LOCAL_MAX_ENTRIES`, `ARROW_LOCAL_MAX_BYTES`,
-`ARROW_INLINE_HANDLE_ROWS`. See [skills/arrow-dataplane/SKILL.md](skills/arrow-dataplane/SKILL.md).
+`ARROW_INLINE_HANDLE_ROWS`, `ARROW_ANSWER_MAX_BYTES`, `ARROW_EXPORT_DIR`. See
+[skills/arrow-dataplane/SKILL.md](skills/arrow-dataplane/SKILL.md).
 
 ## Platform notes
 
@@ -79,8 +89,9 @@ Other env: `MCP_ARROW_HOME`, `ARROW_FLIGHT_HOSTS` (default loopback),
 
 ## Measured
 
-On macOS arm64 (Node 26, Python 3.12, pyarrow 27.0.0), bridge and servers as
-separate processes on one machine — probe runs, not a benchmark suite:
+On macOS arm64 (Node 26, Python 3.12, pyarrow 27.0.0), at commit `e884175`,
+bridge and servers as separate processes on one machine — probe runs, not a
+benchmark suite:
 
 | Case | Path | Result |
 |---|---|---|
@@ -95,5 +106,18 @@ separate processes on one machine — probe runs, not a benchmark suite:
   library's (`checkEnvelope`, `fetchTable`).
 - The bridge executes code from your mcp-arrow checkout (`MCP_ARROW_HOME`) —
   a user-owned, user-configured path.
-- Tool slices are bounded (head ≤ 100 rows, slice ≤ 500); full data goes to
-  disk via `arrow_export`, never into the context.
+- Tool slices are bounded by rows (head ≤ 100, slice ≤ 500) and by bytes
+  (`ARROW_ANSWER_MAX_BYTES`); full data goes to disk via `arrow_export`, never
+  into the context.
+- `arrow_export` takes its path from the model and its content from the data
+  source, so it is kept to one directory, `ARROW_EXPORT_DIR`. A path outside
+  it is refused, also one that leaves it through `..` or a symbolic link, and
+  an existing file is replaced only with `overwrite: true`. Point the variable
+  at a directory whose files may be replaced by a model.
+
+## Tested
+
+`test/qwen-bridge.test.ts` starts the bridge with the orders demo as its target
+and drives it over stdio as Qwen Code does: handles, the two bounds, where
+export may write, and the end of input. CI runs it with the TypeScript tests,
+and `tsc` checks `src/server.ts`. Qwen Code itself is not part of the test.

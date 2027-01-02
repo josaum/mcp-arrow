@@ -14,8 +14,8 @@
  * checkout's module instances. Logs go to stderr only; stdout is MCP.
  */
 import { homedir } from 'node:os';
-import { join, dirname, isAbsolute } from 'node:path';
-import { readFileSync, writeFileSync, mkdirSync, existsSync, openSync, writeSync, closeSync } from 'node:fs';
+import { join, dirname, resolve, sep } from 'node:path';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, openSync, writeSync, closeSync, realpathSync, lstatSync, constants } from 'node:fs';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
 /** The mcp-arrow checkout: env override, the repo this file lives in, then the default clone path. */
@@ -62,6 +62,12 @@ const INLINE_HANDLE_ROWS = Number(process.env.ARROW_INLINE_HANDLE_ROWS ?? 50);
 const INLINE_HANDLE_BYTES = 8192;
 const HEAD_CAP = 100;
 const SLICE_CAP = 500;
+// What one answer of arrow_head or arrow_slice may weigh, as the line that goes to the client. Rows are counted by
+// their bytes and not only by their number: 10 rows of 1024 floats are 450 kB.
+const ANSWER_MAX_BYTES = Math.max(1, Number(process.env.ARROW_ANSWER_MAX_BYTES ?? 65536) || 65536);
+// The one directory that arrow_export writes in. The model names the path and the data decides the content, so
+// without it a steered model could put chosen text into any file of the person.
+const EXPORT_DIR = resolve(process.env.ARROW_EXPORT_DIR || join(homedir(), 'mcp-arrow-exports'));
 
 type TargetSpec = { name: string; command: string; args?: string[]; cwd?: string; env?: Record<string, string> };
 type Target = { spec: TargetSpec; client: any; tools: any[]; error?: string };
@@ -70,6 +76,7 @@ type LocalEntry = {
   id: string; target: string; original: string | null; found: any; table: any;
   bytes: number; remoteLive: boolean; expires: number | null; created: number;
   columns: ColumnInfo[]; timer?: ReturnType<typeof setTimeout>;
+  isError?: undefined; // never set: it tells an entry from a refusal where a tool gets one or the other
 };
 
 const DEFAULT_TARGETS: TargetSpec[] = [{
@@ -113,7 +120,7 @@ const NON_NUMERIC_IDS = new Set([
   arrow.Type.Map, arrow.Type.Null, arrow.Type.Dictionary,
 ].filter(v => v !== undefined));
 
-const errResult = (text: string) => ({ content: [{ type: 'text', text }], isError: true });
+const errResult = (text: string) => ({ content: [{ type: 'text', text }], isError: true as const });
 const okJson = (value: unknown) => ({
   content: [{ type: 'text', text: JSON.stringify(value, null, 1) }],
   structuredContent: value as Record<string, unknown>,
@@ -301,6 +308,55 @@ async function forward(targetName: string, toolName: string, args: any) {
   return clean;
 }
 
+/**
+ * Rows `from` to `to` of a table as an answer of at most ANSWER_MAX_BYTES, as many of them as fit. The rows stand in
+ * the answer twice, as text and as structured content, and both are counted, with what JSON adds to a text inside
+ * a text. Rows are made in growing steps, so that 500 wide rows are not made to send one.
+ */
+function rowsAnswer(e: LocalEntry, table: any, from: number, to: number, rest: Record<string, unknown>) {
+  const jsonBytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v));
+  const build = (rows: unknown[], more: Record<string, unknown>) => {
+    const value = { localHandle: e.id, ...rest, returned: rows.length, ...more, rows };
+    return { content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value };
+  };
+  const asked = Math.max(0, Math.min(to, table.numRows) - from);
+  // The frame of the message, and the longest that the notes about a cut can be.
+  const fixed = jsonBytes({ jsonrpc: '2.0', id: Number.MAX_SAFE_INTEGER, result: build([], { truncated: true, nextOffset: Number.MAX_SAFE_INTEGER, returned: SLICE_CAP }) }) + 64;
+  const rows: unknown[] = [];
+  let used = fixed, full = false, first = 0;
+  for (let step = 8; rows.length < asked && !full; step *= 2) {
+    const at = from + rows.length;
+    for (const row of codec.rowsFromTable(table.slice(at, Math.min(at + step, from + asked)))) {
+      const compact = JSON.stringify(row);
+      const cost = Buffer.byteLength(compact) + Buffer.byteLength(JSON.stringify(compact)) - 2 + 2;
+      if (!rows.length) first = cost;
+      if (used + cost > ANSWER_MAX_BYTES) { full = true; break; }
+      rows.push(row);
+      used += cost;
+    }
+  }
+  if (!rows.length && asked > 0) {
+    return errResult(`one row of ${table.numCols === e.table.numCols ? 'this table' : 'these columns'} makes an answer of ${fixed + first} bytes, more than the ${ANSWER_MAX_BYTES} bytes that one answer may have (ARROW_ANSWER_MAX_BYTES). Ask arrow_slice for fewer columns, or write the table to a file with arrow_export.`);
+  }
+  return build(rows, rows.length < asked ? { truncated: true, nextOffset: from + rows.length } : {});
+}
+
+/** Where arrow_export may write `path`: inside EXPORT_DIR, also after every link on the way is followed. */
+function exportTarget(path: string): string {
+  const inside = (p: string, root: string) => p.startsWith(root.endsWith(sep) ? root : root + sep);
+  const why = `arrow_export writes only inside ${EXPORT_DIR} (ARROW_EXPORT_DIR); a path that is not absolute is read from there`;
+  const target = resolve(EXPORT_DIR, path);
+  if (!inside(target, EXPORT_DIR)) throw new Error(`${path} is outside of it: ${why}`);
+  mkdirSync(EXPORT_DIR, { recursive: true });
+  const root = realpathSync(EXPORT_DIR);
+  // The nearest directory that is there already says where the new ones would be made.
+  let there = dirname(target);
+  while (!existsSync(there)) there = dirname(there);
+  if (realpathSync(there) !== root && !inside(realpathSync(there), root)) throw new Error(`${path} leads out of it through a link: ${why}`);
+  mkdirSync(dirname(target), { recursive: true });
+  return target;
+}
+
 function entryOrError(handle: string): LocalEntry | ReturnType<typeof errResult> {
   const e = locals.get(handle);
   if (!e) return errResult(`unknown local handle: ${handle} (see arrow_tables; server hdl_ ids are not bridge handles)`);
@@ -357,15 +413,15 @@ server.registerTool('arrow_tables', {
 }))));
 
 server.registerTool('arrow_head', {
-  description: 'First rows of a held table (bounded; default 10, max 100).',
+  description: `First rows of a held table (default 10, max 100, and as many as fit in ${ANSWER_MAX_BYTES} bytes: truncated and nextOffset say when rows were left out).`,
   inputSchema: z.object({ handle: z.string(), n: z.number().int().min(1).max(HEAD_CAP).optional() }).shape,
 }, async ({ handle, n }: any) => {
   const e = entryOrError(handle); if (e.isError) return e;
-  return okJson({ localHandle: e.id, rows: codec.rowsFromTable(e.table.slice(0, n ?? 10)) });
+  return rowsAnswer(e, e.table, 0, n ?? 10, {});
 });
 
 server.registerTool('arrow_slice', {
-  description: 'A bounded window of a held table (default 50 rows, max 500), optionally only some columns.',
+  description: `A window of a held table (default 50 rows, max 500, and as many as fit in ${ANSWER_MAX_BYTES} bytes: go on from nextOffset when truncated is set), optionally only some columns.`,
   inputSchema: z.object({
     handle: z.string(), offset: z.number().int().min(0).optional(),
     limit: z.number().int().min(1).max(SLICE_CAP).optional(), columns: z.array(z.string()).optional(),
@@ -381,7 +437,7 @@ server.registerTool('arrow_slice', {
   }
   const off = offset ?? 0;
   const lim = limit ?? 50;
-  return okJson({ localHandle: e.id, offset: off, rowCount: t.numRows, rows: codec.rowsFromTable(t.slice(off, off + lim)) });
+  return rowsAnswer(e, t, off, off + lim, { offset: off, rowCount: t.numRows });
 });
 
 server.registerTool('arrow_schema', {
@@ -421,20 +477,33 @@ server.registerTool('arrow_stats', {
 });
 
 server.registerTool('arrow_export', {
-  description: 'Write a held table to disk: Arrow IPC file (default), JSON, or CSV. The rows go to the file, never into the context.',
+  description: `Write a held table to a file: Arrow IPC (default), JSON, or CSV. The rows go to the file, never into the context. The file is made inside ${EXPORT_DIR}: give a path from there. A file that is there already is kept unless overwrite is true.`,
   inputSchema: z.object({
-    handle: z.string(), path: z.string(), format: z.enum(['ipc', 'json', 'csv']).optional(),
+    handle: z.string(), path: z.string(), format: z.enum(['ipc', 'json', 'csv']).optional(), overwrite: z.boolean().optional(),
   }).shape,
-}, async ({ handle, path, format }: any) => {
+}, async ({ handle, path: asked, format, overwrite }: any) => {
   const e = entryOrError(handle); if (e.isError) return e;
-  if (!isAbsolute(path)) return errResult('path must be absolute');
   const fmt = format ?? 'ipc';
-  mkdirSync(dirname(path), { recursive: true });
+  let path: string, fd: number;
+  try {
+    path = exportTarget(asked);
+    if (overwrite && existsSync(path) && !lstatSync(path).isFile()) throw new Error(`${asked} is there already and is no plain file`);
+    // O_EXCL makes the file or fails, and follows no link. With overwrite, O_NOFOLLOW where the system has it.
+    fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | (overwrite ? constants.O_TRUNC : constants.O_EXCL) | (constants.O_NOFOLLOW ?? 0), 0o644);
+  } catch (err: any) {
+    if (err?.code === 'EEXIST') return errResult(`${asked} is there already. It is kept: give another path, or overwrite: true to replace it.`);
+    if (err?.code === 'ELOOP') return errResult(`${asked} is a link, and arrow_export writes through none (ARROW_EXPORT_DIR is ${EXPORT_DIR}).`);
+    return errResult(`arrow_export: ${err?.message ?? err}`);
+  }
   let bytes: number;
   if (fmt === 'ipc') {
-    const buf = arrow.RecordBatchFileWriter.writeAll(e.table).toUint8Array(true);
-    writeFileSync(path, buf);
-    bytes = buf.length;
+    try {
+      const buf = arrow.RecordBatchFileWriter.writeAll(e.table).toUint8Array(true);
+      writeFileSync(fd, buf);
+      bytes = buf.length;
+    } finally {
+      closeSync(fd);
+    }
   } else {
     // Windowed: materialize one bounded slice of rows at a time so peak memory
     // stays flat and rowsFromTable's whole-table size guards (50M cells / 256MB
@@ -447,7 +516,6 @@ server.registerTool('arrow_export', {
     const cols = e.table.schema.fields.map((f: any) => f.name);
     const n = e.table.numRows;
     const WINDOW = 5000;
-    const fd = openSync(path, 'w');
     bytes = 0;
     try {
       if (fmt === 'csv') {
@@ -490,6 +558,7 @@ server.registerTool('arrow_extend', {
   const e = entryOrError(handle); if (e.isError) return e;
   if (!e.remoteLive || !e.original) return errResult(`${handle} has no live server handle (local-only or expired)`);
   const t = targets.get(e.target);
+  if (!t) return errResult(`${handle} came from the target ${e.target}, which is not connected`);
   try {
     const exp = await dataClient.extendLease(t.client, e.original, seconds ?? 300);
     e.expires = Date.parse(exp);
@@ -527,10 +596,16 @@ async function shutdown(signal: string) {
   const ids = [...locals.keys()];
   log(`${signal}: releasing ${ids.length} held table(s)`);
   await Promise.race([
-    Promise.allSettled(ids.map(id => releaseLocal(id))),
+    // The leases first, over connections that are still open, and then the targets themselves.
+    Promise.allSettled(ids.map(id => releaseLocal(id)))
+      .then(() => Promise.allSettled([...targets.values()].map(t => t.client?.close()))),
     new Promise(r => setTimeout(r, 3000)),
   ]);
   process.exit(0);
 }
 process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
 process.on('SIGINT', () => { void shutdown('SIGINT'); });
+// The client is gone when the input ends: nothing can be asked any more, and a bridge that stayed would keep its
+// tables, its leases and its targets for nobody.
+process.stdin.on('end', () => { void shutdown('end of input'); });
+process.stdin.on('close', () => { void shutdown('end of input'); });
