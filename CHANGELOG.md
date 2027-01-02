@@ -20,7 +20,7 @@ The envelope of the data plane has a version of its own, 1.0.0 ([docs/data-plane
 - cpp: an architecture document, `cpp/ARCHITECTURE.md` ([#7])
 - site: a landing page, badges in the README, and deployment to GitHub Pages (`41e0b77`, which was pushed to `main` without a pull request)
 - all: the project is licensed under Apache 2.0 ([#12])
-- integrations: a Qwen Code extension, `integrations/qwen-code`, that gives Qwen the data plane. Its bridge MCP server is the extension-capable client: a large result stays in the bridge as a local handle, and the model gets a summary, bounded slices, schema, stats and export to Arrow IPC, JSON or CSV. A local handle in a tool argument becomes the server's own id again, and a call to another server carries the source envelope. Flight tickets are followed to this machine only, unless `ARROW_FLIGHT_HOSTS` names more (branch `josaum/fix-qwen-dataplane-bridge`)
+- integrations: a Qwen Code extension, `integrations/qwen-code`, that gives Qwen the data plane. Its bridge MCP server is the extension-capable client: a large result stays in the bridge as a local handle, and the model gets a summary, bounded slices, schema, stats and export to Arrow IPC, JSON or CSV. A local handle in a tool argument becomes the server's own id again, and a call to another server carries the source envelope. Flight tickets are followed to this machine only, unless `ARROW_FLIGHT_HOSTS` names more. An answer of `arrow_head` or `arrow_slice` has at most `ARROW_ANSWER_MAX_BYTES` (65536), and `arrow_export` writes only inside `ARROW_EXPORT_DIR` ([#38])
 
 ### Changed
 
@@ -66,3 +66,4 @@ The envelope of the data plane has a version of its own, 1.0.0 ([docs/data-plane
 [#34]: https://github.com/josaum/mcp-arrow/pull/34
 [#35]: https://github.com/josaum/mcp-arrow/pull/35
 [#36]: https://github.com/josaum/mcp-arrow/pull/36
+[#38]: https://github.com/josaum/mcp-arrow/pull/38
