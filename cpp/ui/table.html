@@ -317,7 +317,7 @@
     if (got.why !== undefined) return say(got.why, got.failed);
     if (live && got.handle !== "") {
       // What the answer brought is shown as it came. The controls ask the server for the rest.
-      table = { handle: got.handle, columns: got.columns, named: false, total: got.count, whole: got.count, shown: got.rows.length, from: 0, before: [], paged: false, sort: null, where: null, asked: 0 };
+      table = { handle: got.handle, columns: got.columns, learned: false, total: got.count, whole: got.count, shown: got.rows.length, from: 0, before: [], paged: false, sort: null, where: null, asked: 0 };
       offer(got.columns);
       controls();
       bar.hidden = false;
@@ -408,21 +408,20 @@
     const current = () => table === now && now.asked === turn;
     frame.setAttribute("aria-busy", "true");
     try {
-      if (!now.named) {
-        // Two columns of one name have other names where the statement runs: the server says which.
-        if (new Set(now.columns.map((one) => one.name.toLowerCase())).size < now.columns.length) {
-          const got = read(await call("SELECT * FROM result LIMIT 0"));
-          if (!current()) return;
-          if (got.why !== undefined) return say(got.why, true);
-          now.columns = got.columns;
-          offer(got.columns);
-        }
-        now.named = true;
+      // Where the statement runs, a column can have another name than in the answer, where two had one, and another type:
+      // PostgreSQL's numeric is text there and a decimal here. A filter has to know, so it asks first.
+      if (!now.learned && (wanted.where !== null || new Set(now.columns.map((one) => one.name.toLowerCase())).size < now.columns.length)) {
+        const got = read(await call("SELECT * FROM result LIMIT 0"));
+        if (!current()) return;
+        if (got.why !== undefined) return say(got.why, true);
+        now.columns = got.columns;
+        now.learned = true;
+        offer(got.columns);
       }
       const got = read(await call(statement(wanted, from)));
       if (!current()) return;
       if (got.why !== undefined) return say(got.why, true);
-      Object.assign(now, wanted, { from, before, paged: true, shown: got.rows.length, total: from + got.count });
+      Object.assign(now, wanted, { from, before, paged: true, shown: got.rows.length, total: from + got.count, columns: got.columns, learned: true });
       draw(got.columns, got.rows);
       frame.scrollTop = 0;
       controls();

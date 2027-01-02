@@ -5201,7 +5201,9 @@ class Server {
       }
       if (!decimals.empty()) decimals += kAsDecimal;
       if (!texts.empty()) texts += kAsText;
-      typed = decimals + texts;
+      // What is said of the decimals is how to write SQL that meets them, which the page knows. That a column stayed text
+      // is for the person too: it is sorted and compared as text.
+      typed = view ? texts : decimals + texts;
     }
 
     auto target = mcp::adbc::ResolveTarget("duckdb://");

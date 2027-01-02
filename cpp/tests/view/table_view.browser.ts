@@ -8,8 +8,11 @@
  *
  *   npx vitest run --config cpp/tests/view/vitest.config.ts      ARROW_MCP_SERVER=<binary> tries another build
  */
+import { Table, Utf8, tableToIPC, vectorFromArray } from 'apache-arrow';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { chromium, type Browser, type BrowserContext, type Frame, type Page } from 'playwright';
@@ -66,8 +69,8 @@ class Server {
   private readonly waiting = new Map<number, (message: Json) => void>();
   private asked = 0;
 
-  constructor() {
-    this.child = spawn(binary, [], { stdio: ['pipe', 'pipe', 'inherit'] });
+  constructor(options: string[] = []) {
+    this.child = spawn(binary, options, { stdio: ['pipe', 'pipe', 'inherit'] });
     createInterface({ input: this.child.stdout! }).on('line', (line) => {
       const message = JSON.parse(line) as Json;
       this.waiting.get(message.id)?.(message);
@@ -114,6 +117,8 @@ interface Options {
   behindProxy?: boolean;
   /** The host passes the page's calls of the server's tools on. */
   tools?: boolean;
+  /** The server that the host passes the page's calls on to, where it is not the one of all tests. */
+  server?: Server;
   /** The host answers a statement only once this is done. */
   held?: (sql: string) => Promise<unknown> | undefined;
 }
@@ -155,7 +160,7 @@ class Shown {
     if (options.tools) {
       await shown.page.exposeFunction('callServer', (name: string, args: Json) => {
         shown.calls.push({ name, ...args });
-        return Promise.resolve(options.held?.(args.sql)).then(() => server.call(name, args));
+        return Promise.resolve(options.held?.(args.sql)).then(() => (options.server ?? server).call(name, args));
       });
     }
     await shown.page.addScriptTag({ content: bundle });
@@ -197,7 +202,7 @@ class Shown {
   /** The table as a person reads it: the names with their types, then the rows. */
   async table(): Promise<{ head: string[]; rows: string[][] }> {
     return this.view.evaluate(() => ({
-      head: [...document.querySelectorAll('thead th')].map((cell) => [...cell.children].map((part) => part.textContent).join(' : ')),
+      head: [...document.querySelectorAll('thead th')].map((cell) => [...cell.querySelectorAll('span')].map((part) => part.textContent).join(' : ')), // the spans: a name that sorts is in a button
       rows: [...document.querySelectorAll('tbody tr')].map((row) => [...row.children].map((cell) => cell.textContent ?? '')),
     }));
   }
@@ -845,6 +850,28 @@ describe('R4: the page reads more rows, sorts and filters', () => {
     await filter(shown, 'day', '=', '2027-01-02');
     await expect.poll(() => first(shown), { timeout: 10_000 }).toEqual(['1']);
     await shown.clean();
+  });
+
+  it('compares a number that the answer has as text as the number that it is where the statement runs', async () => {
+    // PostgreSQL's numeric as its driver gives it: text that says what it is. It is a decimal where a statement runs.
+    const directory = mkdtempSync(join(tmpdir(), 'table-view-'));
+    const table = new Table({ amount: vectorFromArray(['1.01', '2.50'], new Utf8()) });
+    table.schema.fields[0].metadata.set('ADBC:postgresql:typname', 'numeric');
+    writeFileSync(join(directory, 'n.arrow'), tableToIPC(table, 'file'));
+    const files = new Server(['--allow', `${directory}/`]);
+    try {
+      const shown = await show({}, { tools: true, server: files });
+      await shown.result(await files.call('scan_object_storage', { uri: join(directory, 'n.arrow') }));
+      expect((await shown.table()).head).toEqual(['amount : string']);
+      await filter(shown, 'amount', '=', '1.005'); // not rounded to 1.01
+      await says(shown, '0 rows in 1 column. Filtered.');
+      await filter(shown, 'amount', '>', '1.005');
+      await expect.poll(() => first(shown), { timeout: 10_000 }).toEqual(['1.01', '2.50']);
+      await shown.clean();
+    } finally {
+      expect(await files.close()).toBe(0);
+      rmSync(directory, { recursive: true });
+    }
   });
 
   it('finds a timestamp by the way the page writes it', async () => {
