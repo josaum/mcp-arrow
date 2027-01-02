@@ -121,9 +121,10 @@ const NON_NUMERIC_IDS = new Set([
 ].filter(v => v !== undefined));
 
 const errResult = (text: string) => ({ content: [{ type: 'text', text }], isError: true as const });
-const okJson = (value: unknown) => ({
+// structuredContent is an object in MCP, and a client that checks turns a bare list away.
+const okJson = (value: Record<string, unknown>) => ({
   content: [{ type: 'text', text: JSON.stringify(value, null, 1) }],
-  structuredContent: value as Record<string, unknown>,
+  structuredContent: value,
 });
 
 function tableBytes(table: any): number {
@@ -424,20 +425,20 @@ const server = new McpServer({ name: 'arrow-bridge', version: '0.1.0' }, { capab
 server.registerTool('arrow_targets', {
   description: 'List the mcp-arrow servers this bridge connects to, their status and mirrored tool names.',
   inputSchema: z.object({}).shape,
-}, async () => okJson([...targets.values()].map(t => ({
+}, async () => okJson({ targets: [...targets.values()].map(t => ({
   name: t.spec.name, command: t.spec.command, args: t.spec.args ?? [], cwd: t.spec.cwd ?? HOME,
   status: t.error ? `error: ${t.error}` : 'connected',
   tools: t.tools.map((x: any) => `${t.spec.name}__${x.name}`),
-}))));
+})) }));
 
 server.registerTool('arrow_tables', {
   description: 'List the tables the bridge holds: local handle, target, rows, bytes, schema, lease state.',
   inputSchema: z.object({}).shape,
-}, async () => okJson([...locals.values()].map(e => ({
+}, async () => okJson({ tables: [...locals.values()].map(e => ({
   localHandle: e.id, target: e.target, rowCount: e.table.numRows, byteSize: e.bytes,
   columns: e.columns, remoteHandle: e.original, remoteLive: e.remoteLive,
   expiresAt: e.expires ? new Date(e.expires).toISOString() : null,
-}))));
+})) }));
 
 server.registerTool('arrow_head', {
   description: `First rows of a held table (default 10, max 100, and as many as fit in ${ANSWER_MAX_BYTES} bytes: truncated and nextOffset say when rows were left out).`,

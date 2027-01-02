@@ -78,7 +78,11 @@ describe('the bridge for Qwen Code', { timeout: 60_000 }, () => {
       expect(head.structuredContent.truncated).toBeUndefined();
       const last = await b.call('arrow_slice', { handle: 'ah_1', offset: 19_998, limit: 500, columns: ['order_id'] });
       expect(last.structuredContent).toMatchObject({ offset: 19_998, rowCount: 20_000, returned: 2, rows: [{ order_id: 59_999 }, { order_id: 60_000 }] });
+      // What a client reads as structured content is an object, as MCP has it, and never a bare list.
+      expect((await b.call('arrow_tables')).structuredContent).toMatchObject({ tables: [{ localHandle: 'ah_1', target: 'orders', rowCount: 20_000 }] });
+      expect((await b.call('arrow_targets')).structuredContent).toMatchObject({ targets: [{ name: 'orders', status: 'connected', tools: ['orders__orders', 'orders__count'] }] });
       expect((await b.call('arrow_release', { handle: 'ah_1' })).structuredContent).toEqual({ handle: 'ah_1', released: true });
+      expect((await b.call('arrow_tables')).structuredContent).toEqual({ tables: [] });
       expect((await b.call('arrow_head', { handle: 'ah_1' })).isError).toBe(true);
       expect(b.notJson).toEqual([]);
     } finally { await b.stop(); }
