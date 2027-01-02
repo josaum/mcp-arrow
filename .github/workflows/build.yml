@@ -10,6 +10,8 @@ on:
   # packages with only a lower bound) moves by itself; this run finds that on a day when no one changed the code.
   schedule:
     - cron: "17 5 * * 1"
+  # release.yml runs all of this for a tag, before it makes the draft of a release with the wheels.
+  workflow_call:
 
 # Nothing here writes to the repository, and no step is handed a token that could.
 permissions:
@@ -217,6 +219,7 @@ jobs:
         with:
           name: wheels-${{ matrix.os }}
           path: wheels/*.whl
+          retention-days: 14  # a release keeps its wheels; these are for looking at a run
 
   # One job that stands for the whole run, so that the ruleset of main can ask for a single check whose name stays the
   # same when a job is renamed or a platform is added. It always runs, so it always reports: for a required check a job
