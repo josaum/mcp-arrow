@@ -32,7 +32,7 @@ A way around one of these is a vulnerability. So is a file, a handle or a messag
 5. **Nothing that is read is believed.** Files, rows of drivers, handles of other servers and Flight streams are validated in full. Shared memory is checked for its seals, its size and its digest. Another server's Flight endpoint is used only on this machine, unless its host was given with `--allow-flight-host`.
 6. **An export makes no reader fetch anything.** A JSON-LD context that refers to another one by address is refused unless that address was given with `--allow-context`. A name in the data that looks like a keyword is escaped.
 7. **Input does not end the process.** Memory, the size of the messages that wait or run, and the number of items in a JSON-RPC batch are limited, and what does not fit is refused.
-8. **A value does not become script in the page.** The page that a host of MCP Apps shows beside a result writes every name and every value as text, and its content policy has the browser refuse to make markup or script out of text. It asks no site for anything, and the same policy forbids it to. A table that makes the page run script, or ask another site for something, is a vulnerability.
+8. **A value does not become script in the page.** The page that a host of MCP Apps shows beside a result writes every name and every value as text, and its content policy has the browser refuse to make markup or script out of text. It asks no site for anything, and the same policy forbids it to load anything or send a request. A table that makes the page run script, or ask another site for something, is a vulnerability.
 
 ## What it does not protect against
 

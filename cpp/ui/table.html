@@ -9,9 +9,10 @@
 <!--
   The page that a host of MCP Apps shows beside an answer of arrow_mcp_server: the rows of the answer, as a table.
 
-  It is one file and brings all that it needs. The policy above lets it load nothing and reach nothing, whatever its host
-  allows, and has the browser refuse to make markup or script out of text. Everything that comes from a table is written
-  as text. The server compiles the file in as it is and serves it as a resource: cpp/README.md says how, and cpp/tests/view
+  It is one file and brings all that it needs. The policy above lets it load nothing and send no request, whatever its
+  host allows, and has the browser refuse to make markup or script out of text. Everything that comes from a table is
+  written as text. That is what keeps others' script out, which matters: a policy does not stop script in the page from
+  sending its frame to another address. The server compiles the file in as it is and serves it as a resource: cpp/README.md says how, and cpp/tests/view
   tries it in a browser.
 -->
 <style>
@@ -259,7 +260,7 @@
     say("A host of MCP Apps shows this page beside the answer of a tool. Opened by itself it has nothing to show.");
     return;
   }
-  request("ui/initialize", { appInfo: { name: "arrow-mcp-table", version: "1" }, appCapabilities: {}, protocolVersion: "2026-01-26" }).then(
+  request("ui/initialize", { appInfo: { name: "arrow-mcp-table", version: "1" }, appCapabilities: { availableDisplayModes: ["inline"] }, protocolVersion: "2026-01-26" }).then(
     (result) => {
       fit(result !== null && typeof result === "object" ? result.hostContext : undefined);
       notify("ui/notifications/initialized", {});
