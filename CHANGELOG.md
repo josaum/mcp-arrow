@@ -10,6 +10,10 @@ The envelope of the data plane has a version of its own, 1.0.0 ([docs/data-plane
 
 ## [Unreleased]
 
+### Added
+
+- site: update the landing page with the MCP Apps table view, process-wide `--memory-limit`, and the `integrations/leio-code` (`leio-sql`) and `integrations/qwen-code` integrations
+
 ## [2.4.0] - 2027-01-02
 
 ### Added

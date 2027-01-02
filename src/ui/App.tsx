@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { exportSession, importSession, Session, type Era, type Question, type Target, type WireRecord } from '../session';
 import { Inspector } from './Inspector';
-import { Architecture, Ecosystem, Hero, NavBar, Quickstart, type Theme } from './Landing';
+import { Architecture, Ecosystem, Hero, Integrations, NavBar, Quickstart, type Theme } from './Landing';
 import { Sequence } from './Sequence';
 import { SizeLab } from './SizeLab';
 import { fmt } from './format';
@@ -98,6 +98,7 @@ export function App() {
       <NavBar theme={theme} onCycleTheme={cycleTheme} />
       <Hero />
       <Architecture />
+      <Integrations />
 
       <div id="demo" className="demo-shell">
         <header className="band demo-head">
@@ -179,6 +180,9 @@ export function App() {
           <a href={`${REPO}/blob/main/python/README.md`} target="_blank" rel="noreferrer">Python Docs</a>
           <a href={`${REPO}/blob/main/cpp/README.md`} target="_blank" rel="noreferrer">C++23 Server</a>
           <a href={`${REPO}/blob/main/cpp/ARCHITECTURE.md`} target="_blank" rel="noreferrer">Architecture</a>
+          <a href={`${REPO}/blob/main/integrations/leio-code/README.md`} target="_blank" rel="noreferrer">leio-code SQL</a>
+          <a href={`${REPO}/blob/main/integrations/qwen-code/README.md`} target="_blank" rel="noreferrer">Qwen Code Bridge</a>
+          <a href={`${REPO}/blob/main/CHANGELOG.md`} target="_blank" rel="noreferrer">Changelog</a>
         </div>
       </footer>
     </>
