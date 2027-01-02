@@ -35,11 +35,18 @@ jobs:
         with: { python-version: "3.13" }
       - run: npm ci
       - run: pip install "./python[dev]" uvicorn pytest-cov==7.1.0
-      - run: npx vitest run
+      # Some suites of vitest run only on Linux or when PYTHON names an interpreter, and the Python tests that start
+      # TypeScript only when node_modules is there. Here all of that is so, and a skip is a failure, as it is for the C++
+      # server below. vitest has no switch for that: it writes what it counted, and the next step reads it. Once a
+      # reporter is named, the one that marks a failing test on the pull request has to be named too.
+      - run: npx vitest run --reporter=default --reporter=github-actions --reporter=json --outputFile.json="$RUNNER_TEMP/vitest.json"
         env: { PYTHON: python }
+      - name: No test of vitest was skipped or is still to be written
+        run: jq -e '.numPendingTests == 0 and .numTodoTests == 0' "$RUNNER_TEMP/vitest.json"
       # The Python package's tests ran 82% of its lines when this was written. Servers that they start as processes of
       # their own are not counted.
       - run: python -m pytest python/tests --cov=mcp_arrow --cov-fail-under=75
+        env: { ARROW_MCP_TESTS_NO_SKIPS: "1" }
       - run: npm run build
 
   cpp-server:
@@ -172,7 +179,8 @@ jobs:
           CIBW_REPAIR_WHEEL_COMMAND_MACOS: cp {wheel} {dest_dir}
           CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: copy {wheel} {dest_dir}
           CIBW_TEST_EXTRAS: dev
-          CIBW_TEST_COMMAND: python -m pytest {package}/tests -k "not typescript and not both_languages"
+          # macOS and Windows leave some tests out. -rs names each of them, and why.
+          CIBW_TEST_COMMAND: python -m pytest {package}/tests -rs -k "not typescript and not both_languages"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wheels-${{ matrix.os }}
