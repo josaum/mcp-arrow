@@ -69,8 +69,8 @@ class Server {
   private readonly waiting = new Map<number, (message: Json) => void>();
   private asked = 0;
 
-  constructor(options: string[] = []) {
-    this.child = spawn(binary, options, { stdio: ['pipe', 'pipe', 'inherit'] });
+  constructor(options: string[] = [], env: Record<string, string> = {}) {
+    this.child = spawn(binary, options, { stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, ...env } });
     createInterface({ input: this.child.stdout! }).on('line', (line) => {
       const message = JSON.parse(line) as Json;
       this.waiting.get(message.id)?.(message);
@@ -873,6 +873,35 @@ describe('R4: the page reads more rows, sorts and filters', () => {
       rmSync(directory, { recursive: true });
     }
   });
+
+  it('reads a moment with a time zone as the page writes it, also on a server that is not in UTC', async () => {
+    const away = new Server([], { TZ: 'America/Sao_Paulo' });
+    try {
+      const shown = await show({}, { tools: true, server: away });
+      await shown.result(await away.call('query_database', { uri: 'duckdb://', sql: "select timestamptz '2020-01-02 12:00:00+00' as at union all select timestamptz '2021-05-05 08:30:00+00'" }));
+      const written = (await shown.table()).rows[0][0];
+      expect(written).toBe('2020-01-02T12:00:00.000000Z');
+      const one = 'Rows 1\u20131 of 1 row in 1 column. Filtered.';
+      const none = '0 rows in 1 column. Filtered.';
+      for (const [how, value, found] of [
+        ['contains', '2020-01-02T12', one],
+        ['=', written, one],
+        ['=', '2020-01-02 12:00:00', one], // no zone: as the page writes it, which is UTC
+        ['=', '2020-01-02 09:00:00', none], // and not the server's own time
+        ['contains', 'T09', none],
+        ['=', '2020-01-02 14:00:00+02', one], // an offset of one's own is taken at its word
+        ['>', '2021-05-05T08:29:59Z', one],
+      ]) {
+        await filter(shown, 'at', how, value);
+        await expect.poll(async () => [how, value, await shown.status()], { timeout: 10_000 }).toEqual([how, value, found]);
+        await button(shown, 'Clear filter').click();
+        await expect.poll(() => shown.status(), { timeout: 10_000 }).toBe('Rows 1\u20132 of 2 rows in 1 column.');
+      }
+      await shown.clean();
+    } finally {
+      expect(await away.close()).toBe(0);
+    }
+  }, 60_000);
 
   it('finds a timestamp by the way the page writes it', async () => {
     const shown = await show({}, { tools: true });
