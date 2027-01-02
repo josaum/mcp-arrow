@@ -350,12 +350,15 @@ async def sql(ctx: Context, query: str, graph_kind: str = "", graph_needle: str 
         return _refusal(why)
     # An engine for this call alone, in memory. It reaches these tables and nothing else: no file, no network, no
     # extension, no variable of this process, and the call cannot change that.
-    engine = duckdb.connect(":memory:", config={
-        "enable_external_access": "false", "python_enable_replacements": "false", "autoinstall_known_extensions": "false", "autoload_known_extensions": "false",
-        "memory_limit": "1GB", "temp_directory": "", "threads": "2"})
+    engine = duckdb.connect(":memory:")
 
     def ask() -> tuple[pa.Table, bool]:
-        engine.execute("SET disabled_filesystems = 'LocalFileSystem'")  # without it, ':memory:.wal' is a file all the same
+        # One after the other: which of them comes first is left open when they are given to connect() together, and the
+        # directory can no longer be set once access is off. The last closes a second time what the one before it closes:
+        # an engine in memory has reached a file ':memory:.wal' all the same (docs/upstream/README.md, row 9).
+        for setting in ("temp_directory = ''", "memory_limit = '1GB'", "threads = 2", "python_enable_replacements = false", "autoinstall_known_extensions = false",
+                        "autoload_known_extensions = false", "enable_external_access = false", "disabled_filesystems = 'LocalFileSystem'"):
+            engine.execute(f"SET {setting}")
         for name, table in tables.items():
             engine.register(name, table)
         engine.execute("SET lock_configuration = true")

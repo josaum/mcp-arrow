@@ -180,6 +180,11 @@ async def test_sql_answers_what_no_single_tool_does(repo, server):
             refused = await client.call_tool("sql", {"query": query})
             assert refused.is_error, (query, refused.structured_content)
         assert not os.path.exists("/tmp/leio-code-sql.csv") and not os.path.exists("/tmp/leio-code-sql.db")
+        # Each of the settings has taken, in whatever order this DuckDB would have taken them together.
+        names = ("temp_directory", "threads", "python_enable_replacements", "autoinstall_known_extensions", "autoload_known_extensions", "enable_external_access", "lock_configuration")
+        set_to = {row["name"]: row["value"] for row in await ask(f"select name, value from duckdb_settings() where name in {names}")}
+        assert set_to == {"temp_directory": "", "threads": "2", "python_enable_replacements": "false", "autoinstall_known_extensions": "false", "autoload_known_extensions": "false",
+                          "enable_external_access": "false", "lock_configuration": "true"}  # disabled_filesystems reads as empty; that it holds is seen above
         await ask("create table kept as select 1 as n")
         assert "kept" in await ask("select * from kept")
 
