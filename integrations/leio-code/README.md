@@ -56,11 +56,10 @@ Stdio JSON MCP with the `io.github.josaum/arrow` data-plane extension. Env:
 
 ## Wire into a bridge
 
-A client that does not speak the data plane itself reaches this server through a
-bridge that does. With the Qwen Code bridge (`integrations/qwen-code`, proposed
-on its own branch and not in this repository yet), add this server as a target in
-the `ARROW_TARGETS` environment variable of the bridge process, so its tools are
-mirrored as `leio__*` and large results become local handles:
+With a Qwen Code bridge installed (not included in this repository), add this
+server as a target so its tools are mirrored as `leio__*` and large results
+become local handles. Set the `ARROW_TARGETS` environment variable of the
+arrow-bridge process to:
 
 ```json
 [{ "name": "leio",
