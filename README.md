@@ -17,6 +17,7 @@ A table that a tool returns as JSON passes through the model's context: 5,000 em
 |---|---|
 | See it work without installing anything | The [live demo](https://josaum.github.io/mcp-arrow/), and its [wire inspector](https://josaum.github.io/mcp-arrow/#demo) |
 | Give a model your databases and files | [cpp/README.md](cpp/README.md): one C++ server for Linux, built from source |
+| Use the data plane with Qwen Code | [integrations/qwen-code/README.md](integrations/qwen-code/README.md) |
 | Answer with handles from your own MCP server | [docs/data-plane.md](docs/data-plane.md), and [python/README.md](python/README.md) for the Python package |
 | Carry MCP messages themselves as Arrow | [Use the transport](#use-the-transport) in TypeScript, [python/README.md](python/README.md) in Python |
 | Read the wire format of handles | [docs/data-plane.md](docs/data-plane.md) |
@@ -45,7 +46,6 @@ Uses MCP **2026-07-28** (and the **2025** handshake for older peers), the offici
 | `python/` | Python 3.11+ · C++20 core (PyArrow 27) | The package `mcp-arrow`, imported as `mcp_arrow`: `DataPlane`, `DataClient`, `FlightServer`, ASGI HTTP middleware, `columns_in`/`columns_out` for Arrow, Polars, pandas, and DuckDB | [python/README.md](python/README.md) |
 | `cpp/` | C++23 · Linux (`arrow_mcp_server`) | Single-binary MCP server putting ADBC SQL databases (PostgreSQL, DuckDB, SQLite, MySQL, MSSQL, Databricks, Flight SQL) and S3/Azure/local Parquet, IPC & CSV behind Arrow handles. MCP clients see it under the name `arrow-mcp-hyperplane` | [cpp/README.md](cpp/README.md), [cpp/ARCHITECTURE.md](cpp/ARCHITECTURE.md), [cpp/TOOLS.md](cpp/TOOLS.md) |
 | `docs/` | Specification & JSON Schema | Wire format, security checks, lease lifecycle, and measurements for out-of-band handles. Specs of work that takes more than one pull request, and the faults of other projects that the code works around | [docs/data-plane.md](docs/data-plane.md), [docs/specs/](docs/specs/), [docs/upstream/](docs/upstream/) |
-| `integrations/qwen-code/` | TypeScript · Node 22+ | An extension for Qwen Code: a bridge that is the data-plane client, keeps large tables in its own process and gives the model handles and bounded slices | [integrations/qwen-code/README.md](integrations/qwen-code/README.md) |
 | `.github/workflows/` | GitHub Actions | `build.yml` builds and tests all three for every pull request and for each commit of `main`, and `release.yml` makes the draft of a release from a tag. `pages.yml` puts the page online from `main` | |
 
 The tests of one package start the examples of another, and the `$id` of the JSON Schema is its address in this repository on `main`. So these paths, and the name of the branch, do not move.
