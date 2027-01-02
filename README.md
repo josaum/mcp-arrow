@@ -37,7 +37,7 @@ Uses MCP **2026-07-28** (and the **2025** handshake for older peers), the offici
 
 > **Note:** MCP specifies JSON-RPC text on the wire. Out-of-band handles keep standard JSON MCP; carrying MCP messages themselves as Arrow IPC is an experiment, so both ends must use this transport.
 
-**How to get it.** Start `leio-sql` in one line with `uvx`, install the Python package from git or a checkout (`pip install ./python`, or a prebuilt wheel from GitHub Releases or "Build and test"), clone for the private TypeScript package (`npm install`) and Qwen Code bridge, or build the C++ server from source on Linux. See [Install and quick start](#install-and-quick-start).
+**How to get it.** Start `leio-sql` in one line with `uvx`, install the Python package with [uv](https://docs.astral.sh/uv/) (`uv pip install ./python`, or a prebuilt wheel from GitHub Releases or "Build and test"), clone for the private TypeScript package (`npm install`) and Qwen Code bridge, or build the C++ server from source on Linux. See [Install and quick start](#install-and-quick-start).
 
 ## Components
 
@@ -64,33 +64,33 @@ Visit **[josaum.github.io/mcp-arrow](https://josaum.github.io/mcp-arrow/)** to t
 
 ## Install and quick start
 
-### Codebase SQL in one line (`leio-sql`)
+### Run `leio-sql` with `uvx` (no clone needed)
 
-Requires [uv](https://docs.astral.sh/uv/) and a C++ compiler (no clone needed):
+Requires [uv](https://docs.astral.sh/uv/) and a C++ compiler:
 
 ```bash
-claude mcp add leio-sql -- uvx --from "mcp-arrow[leio] @ git+https://github.com/josaum/mcp-arrow#subdirectory=python" leio-sql
+uvx --from "mcp-arrow[leio] @ git+https://github.com/josaum/mcp-arrow#subdirectory=python" leio-sql --where
 ```
 
-See [integrations/leio-code/README.md](integrations/leio-code/README.md#set-up) for other MCP clients, `LEIO_REPO`, prebuilding with `leio-sql --where`, and Lean 4 tables.
+See [integrations/leio-code/README.md](integrations/leio-code/README.md#set-up) to wire `leio-sql` into Claude Code or any MCP client, set `LEIO_REPO`, and query Lean 4 tables.
 
 ### Python package (`mcp-arrow`)
 
-Needs Python 3.11+ (and a C++20 compiler when building from source; prebuilt wheels are attached to GitHub Releases and runs of "Build and test"):
+Needs Python 3.11+ and [uv](https://docs.astral.sh/uv/) (plus a C++20 compiler when building from source; prebuilt wheels are attached to GitHub Releases and runs of "Build and test"). In an existing `uv` project (or use `uv venv && uv pip install` outside one):
 
 ```bash
-pip install "mcp-arrow @ git+https://github.com/josaum/mcp-arrow#subdirectory=python"         # or "mcp-arrow[leio] @ ..."
+uv add "mcp-arrow @ git+https://github.com/josaum/mcp-arrow#subdirectory=python"   # or "mcp-arrow[leio] @ ..."
 ```
 
-From a clone:
+From a clone (with the `dev` extra that the examples and tests import):
 
 ```bash
-pip install ./python                       # or pip install "./python[dev]" for examples and tests
-python python/examples/data_client.py      # out-of-band handles example
-python python/examples/flight_server.py    # Arrow Flight server
+uv venv && uv pip install "./python[dev]"         # or uv pip install ./python for the library alone
+uv run python python/examples/data_client.py      # out-of-band handles example
+uv run python python/examples/flight_server.py    # Arrow Flight server
 ```
 
-See [python/README.md](python/README.md#install) for details.
+See [python/README.md](python/README.md#install) for details (including `pip`).
 
 ### TypeScript / Node package and live wire inspector
 
@@ -106,36 +106,16 @@ npm run build          # one self-contained file: dist/index.html
 
 ```bash
 npm run example:stdio                                    # client and server as two processes, Arrow over stdin/stdout
-pip install pyarrow && python examples/read_capture.py   # read what the server sent, in Python
+uv run --with pyarrow python examples/read_capture.py   # read what the server sent, in Python
 ARROW_LZ4=1 npm run example:stdio                        # the same, with compressed tables
 npm run example:http                                     # Arrow and JSON over HTTP
-PYTHON=python npm test                                   # also tests against the Python package
+PYTHON=python uv run npm test                            # also tests against the Python package
 ```
 
-### Qwen Code data-plane bridge (`integrations/qwen-code`)
+### C++23 server and integrations
 
-Requires Node 22+ and root `npm install` completed first (the bridge loads the MCP SDK and Arrow from the checkout root):
-
-```bash
-# From the mcp-arrow checkout root
-npm install
-cd integrations/qwen-code
-npm install --ignore-scripts
-qwen extensions link "$PWD"
-```
-
-See [integrations/qwen-code/README.md](integrations/qwen-code/README.md#install) for configuring `ARROW_TARGETS`.
-
-### C++23 ADBC and object-storage server (`arrow_mcp_server`)
-
-Linux only, built from source against Apache Arrow C++ 27 and ADBC 25:
-
-```bash
-cmake -S cpp -B cpp/build -G Ninja
-cmake --build cpp/build
-```
-
-See [cpp/README.md](cpp/README.md#build) for system packages and ADBC drivers (`dbc`), and [Connect a client](cpp/README.md#connect-a-client) for MCP client configuration with `--allow` and `--memory-limit`.
+- **C++23 ADBC and object-storage server (`arrow_mcp_server`):** Linux only, built from source against Apache Arrow C++ 27 and ADBC 25. See [Build](cpp/README.md#build) for system packages, CMake/Ninja, and `dbc` drivers, and [Connect a client](cpp/README.md#connect-a-client) for MCP client configuration with `--allow` and `--memory-limit`.
+- **Qwen Code data-plane bridge (`integrations/qwen-code`):** requires Node 22+ and root `npm install` completed first. See [integrations/qwen-code/README.md](integrations/qwen-code/README.md#install) to link the extension and configure `ARROW_TARGETS`.
 
 ## Handles: large tables without large messages
 
