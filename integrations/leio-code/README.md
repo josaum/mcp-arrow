@@ -1,58 +1,91 @@
-# leio-code data plane
+# leio-code with SQL, for any MCP client
 
-Serve a [leio-code](https://github.com/josaum/leio-code)-indexed repository's
-code graph and knowledge wiki over the mcp-arrow data plane: **large
-code-intelligence answers leave the model context as a summary + handle**, the
-rows stay out of band.
+Ask questions about a whole repository without filling the chat: how many, which
+ones, what belongs together. This server takes what
+[leio-code](https://github.com/josaum/leio-code) knows of a repository, its
+symbols, its call graph and its documentation, and answers in SQL.
 
-This is a real workload for the data plane, not a demo: an indexed repo carries
-hundreds of thousands of symbols and tens of thousands of wiki sections. A
-`Symbols` query that matches 5,000 rows would flood a chat context inline; here
-it returns a handle and the client fetches the Arrow table out of band (Arrow
-Flight on macOS, Flight or shm-posix on Linux) and reads bounded slices.
+> Which dead code does our documentation still mention?
 
-## What it serves
-
-| Tool | Source | Notes |
-|---|---|---|
-| `symbols` | `.leio-code/search.arrow` | name/kind/language/path filters; memory-mapped, loaded once |
-| `articles` | `.leio-code/exports/knowledge-v1/articles.arrow` | compiled wiki sections; topic/text filters |
-| `triples` | `.leio-code/exports/knowledge-v1/formal.nq` | formal wiki graph (subject/predicate/object/graph, the graph empty for the default graph); says how many lines it could not read |
-| `graph` | `leio-code graph … --json` | callers/callees/importers/symbols-in/dead-code; entities and evidence in one table, each with its own fields |
-| `sparql` | `leio-code knowledge sparql … --json` | bindings over the formal graph |
-| `explain` | `leio-code knowledge explain … --json` | SPARQL-grounded answer with the FCA lattice trail (functors, coherence, reasoning); refuses when unbound. Read whole, with no handle, so it has at most 32,000 characters: the first 50 of each list and 2,000 characters of each text, or fewer items where that is still too long. `left_out` and `shortened_texts` say what is missing |
-
-Everything is a real on-disk export or a live CLI query — no sample or curated
-data. The code-graph N-Quads export (`graph.nq`) can be GB-scale, so `graph`
-goes through the leio-code CLI (which has a query cache) and tabulates only the
-answer; the raw graph is never loaded into the server process.
-
-The CLI runs beside the server: other calls are answered while one waits for it,
-and a call that is cancelled ends its command. A CLI that exits with an error, or
-does not answer within 180 seconds, is an error of the tool with what it said. A
-needle or a query that begins with a dash is refused, since the CLI would read it
-as an option.
-
-## Requirements
-
-- A repo indexed by leio-code: `leio-code status` (or `leio-code index`) and
-  `leio-code knowledge compile` must have produced `.leio-code/search.arrow`
-  and `.leio-code/exports/knowledge-v1/{articles.arrow,formal.nq}`.
-- The `leio-code` binary (`LEIO_BIN`, default `~/.cargo/bin/leio-code`; some
-  installs use `~/.local/bin/leio-code`).
-- Python 3.11–3.14 with the `mcp_arrow` package (from this repo's `python/`,
-  `pip install ./python`), the MCP Python SDK (`mcp.server.mcpserver`,
-  `mcp_types`), and `pyarrow`.
-
-## Run
-
-```bash
-LEIO_REPO=/path/to/indexed/repo TRANSPORTS=flight-uds \
-  python integrations/leio-code/server.py
+```sql
+-- the tool `sql`, with graph_kind "dead-code"
+select distinct g.symbol_name, g.file, a.source_path
+from graph g join articles a on contains(a.body, '`' || g.symbol_name || '`')
 ```
 
-Stdio JSON MCP with the `io.github.josaum/arrow` data-plane extension. Env:
-`LEIO_REPO` (default cwd), `LEIO_BIN`, `TRANSPORTS`.
+On leio-code's own repository that is 46 rows in 5 kB, after 0.2 seconds.
+
+For "who calls this function?" and for finding your way, use leio-code's own MCP
+server beside this one: it chooses a small context for a task, and this one
+answers about all of the code.
+
+## Set up
+
+It needs Python 3.11 to 3.14 and the `leio-code` command.
+
+```bash
+git clone https://github.com/josaum/mcp-arrow && cd mcp-arrow
+python3 -m venv .venv && .venv/bin/pip install ./python duckdb
+LEIO=$(.venv/bin/python integrations/leio-code/fetch_leio_code.py ~/.cache/leio-code)   # or your own leio-code
+```
+
+Claude Code, in the repository that you want to ask about:
+
+```bash
+claude mcp add leio-sql -e LEIO_BIN="$LEIO" -- "$OLDPWD/.venv/bin/python" "$OLDPWD/integrations/leio-code/server.py"
+```
+
+Any other client, with the whole paths in place of `/path/to`:
+
+```json
+{
+  "mcpServers": {
+    "leio-sql": {
+      "command": "/path/to/mcp-arrow/.venv/bin/python",
+      "args": ["/path/to/mcp-arrow/integrations/leio-code/server.py"],
+      "env": { "LEIO_REPO": "/path/to/your/repository", "LEIO_BIN": "/path/to/leio-code" }
+    }
+  }
+}
+```
+
+Nothing has to be indexed first. Before each answer the server has leio-code bring
+its files in `.leio-code/` up to date, which takes about 0.1 seconds when little
+has changed. If that fails, the answer is from the files as they are and says how
+old they are.
+
+| Variable | Default | |
+|---|---|---|
+| `LEIO_REPO` | the directory it starts in | the repository |
+| `LEIO_BIN` | on `PATH`, in `~/.cargo/bin` or `~/.local/bin` | the `leio-code` command |
+| `LEIO_ANSWER_MAX_BYTES` | 65536 | the rows of one answer, for a client without the data plane |
+| `LEIO_SQL_SECONDS` | 30 | how long one `sql` may take |
+| `TRANSPORTS` | all of this system | data-plane transports, as `flight-uds` |
+
+## Tools
+
+| Tool | Answers |
+|---|---|
+| `sql` | SQL of DuckDB over `symbols`, `articles` (the sections of the documentation) and `triples`. With `graph_kind`, what `graph` answers is a table too |
+| `symbols` | functions, types and other symbols, by part of the name, kind, language, part of the path |
+| `articles` | sections of the documentation, by topic or part of the text |
+| `graph` | `leio-code graph`: callers-of, callees-of, callsites-of, symbols-in, imports-in, importers-of, dead-code. Entities and evidence in one table, each with its own fields |
+| `sparql` | `leio-code knowledge sparql`: bindings over the formal graph of the wiki |
+| `explain` | `leio-code knowledge explain`: an answer grounded in SPARQL, or a refusal. It has at most 32,000 characters: the first 50 of each list and 2,000 characters of each text, or fewer. `left_out` and `shortened_texts` say what is missing |
+| `triples` | that formal graph itself, as subject, predicate, object and graph. It says how many lines it could not read |
+
+- **An answer does not flood the chat.** A client without the data plane gets as
+  many rows as fit in 65536 bytes, how many there are, and the advice to ask in
+  SQL. It gets the rows as text too, because some hosts show a model only that.
+- **With the data plane** (`io.github.josaum/arrow`), a large answer is a summary
+  and a handle, and the client fetches the Arrow table out of band.
+- `sql` runs in an engine of its own for each call, in memory. It reads those
+  tables and nothing else: no file, no network, no extension. A result of more
+  than 64 MB is cut, and says so.
+- `graph`, `sparql` and `explain` start the command anew. One that ends with an
+  error, or takes more than 180 seconds, is an error of the tool with what it
+  said. A needle or a query that begins with a dash is refused there, because the
+  command would read it as an option.
 
 ## Wire into a bridge
 

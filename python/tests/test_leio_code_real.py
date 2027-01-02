@@ -71,9 +71,10 @@ async def test_every_section_of_the_wiki_is_served(repo, server):
 
 
 async def test_every_statement_that_leio_code_writes_can_be_read(repo, server):
-    lines = [line for line in (repo / ".leio-code/exports/knowledge-v1/formal.nq").read_text(encoding="utf-8").splitlines() if line.strip()]
     async with Client(server) as client:
         answer = await client.call_tool("triples", {"limit": 50000})
+        # Read after the answer: it was made from a file that leio-code has just written, with new names for blank nodes.
+        lines = [line for line in (repo / ".leio-code/exports/knowledge-v1/formal.nq").read_text(encoding="utf-8").splitlines() if line.strip()]
         rows = answer.structured_content["rows"]
         assert answer.structured_content["unread_lines"] == 0 and len(rows) == len(lines)
         # Each of them can be written again as it stood in the file.
@@ -114,6 +115,83 @@ async def test_sparql_and_explain_answer_as_the_command_does(repo, server):
         assert (grounded["grounded"], grounded["confidence"], grounded["summary"], grounded["entities"]) == (True, explained["confidence"], explained["summary"], explained["entities"])
         refused = (await client.call_tool("explain", {"needle": "nothing of that name"})).structured_content
         assert refused["grounded"] is False and refused["summary"].startswith("refused")
+
+
+@pytest.fixture
+def fresh(tmp_path):
+    """A repository that nobody has indexed, and the server on it."""
+    root = tmp_path / "orders"
+    write_repository(root)
+    return root, StdioServerParameters(command=sys.executable, args=[str(SERVER)], env={**os.environ, "LEIO_REPO": str(root), "LEIO_BIN": LEIO})
+
+
+async def test_answers_are_of_the_code_as_it_is_now(fresh):
+    """Nobody indexes by hand, and one server goes through edits, as it does beside an agent that writes code."""
+    root, server = fresh
+    async with Client(server) as client:
+        async def names(name):
+            answer = await client.call_tool("symbols", {"name": name})
+            assert not answer.is_error and answer.structured_content["refreshed"] is True, answer.content[0].text
+            return [row["name"] for row in answer.structured_content["rows"]]
+        assert await names("read_orders") == ["read_orders"] and await names("write_orders") == []
+        (root / "tools/report.py").write_text("def write_orders(path):\n    return path\n", encoding="utf-8")
+        assert await names("write_orders") == ["write_orders"] and await names("read_orders") == []
+        assert (await client.call_tool("articles", {"text": "refund"})).structured_content["rows"] == []
+        (root / "docs/refunds.md").write_text("# Refunds\n\nA refund calls `write_orders`.\n", encoding="utf-8")
+        assert [row["title"] for row in (await client.call_tool("articles", {"text": "refund"})).structured_content["rows"]] == ["Refunds"]
+        found = await client.call_tool("sql", {"query": "select s.name from symbols s join articles a on contains(a.body, '`' || s.name || '`') where a.title = 'Refunds'"})
+        assert found.structured_content["rows"] == [{"name": "write_orders"}]
+
+
+async def test_a_client_without_the_data_plane_is_not_flooded(repo, server):
+    async with Client(server) as client:
+        answer = await client.call_tool("symbols", {})
+        said = answer.structured_content
+        total = FILES * EACH + 1
+        assert said["truncated"] is True and said["totalRows"] >= total and 100 < len(said["rows"]) < said["totalRows"]
+        assert len(json.dumps(said["rows"], separators=(",", ":"), ensure_ascii=False).encode()) <= 65536
+        # Some hosts give the model the text alone, so the rows are there too, a line for each.
+        assert [json.loads(line) for line in answer.content[1].text.splitlines()] == said["rows"]
+        assert f"the first {len(said['rows'])} of {said['totalRows']}" in answer.content[0].text and "`sql`" in answer.content[0].text
+        few = await client.call_tool("symbols", {"language": "python"})
+        assert "truncated" not in few.structured_content and len(few.structured_content["rows"]) == 1
+    limited = StdioServerParameters(command=server.command, args=server.args, env={**server.env, "LEIO_ANSWER_MAX_BYTES": "300"})
+    async with Client(limited) as client:
+        assert len((await client.call_tool("symbols", {})).structured_content["rows"]) == 1
+        none = await client.call_tool("articles", {"text": "step_19_19`"})
+        assert none.structured_content["rows"] == [] and "one row alone" in none.content[0].text
+
+
+async def test_sql_answers_what_no_single_tool_does(repo, server):
+    async with Client(server) as client:
+        async def ask(query, **graph):
+            answer = await client.call_tool("sql", {"query": query, **graph})
+            return answer.content[0].text if answer.is_error else answer.structured_content["rows"]
+        assert await ask("select language, count(*) as n from symbols where kind = 'function' group by language order by n desc") == [{"language": "rust", "n": FILES * EACH + 1}, {"language": "python", "n": 1}]
+        assert (await ask("select count(*) as n from triples where p like '%coherence%'"))[0]["n"] >= 2
+        # What the graph answers is a table too: which callers of shared_total does the documentation name?
+        named = await ask("select distinct g.name from graph g join articles a on contains(a.body, '`' || g.name || '`') order by 1", graph_kind="callers-of", graph_needle="shared_total")
+        assert [row["name"] for row in named] == sorted({f"step_{n % FILES}_{n % EACH}" for n in range(SECTIONS) if n % EACH == 0})
+        # A mistake is said as the engine says it, and names the tables.
+        assert "nowhere" in await ask("select * from nowhere") and "symbols" in await ask("select * from nowhere")
+        # It reads these tables and nothing else: no file, no network, no variable of the server, and nothing of a call before.
+        for query in ("select * from read_csv('/etc/hostname')", "select * from '/etc/hostname'", "copy symbols to '/tmp/leio-code-sql.csv'", "attach '/tmp/leio-code-sql.db' as other",
+                      "attach ':memory:.wal' as w", "copy symbols to ':memory:.wal'", "install httpfs", "load httpfs", "set enable_external_access = true", "set disabled_filesystems = ''", "select * from REPO", "select * from _CACHE"):
+            refused = await client.call_tool("sql", {"query": query})
+            assert refused.is_error, (query, refused.structured_content)
+        assert not os.path.exists("/tmp/leio-code-sql.csv") and not os.path.exists("/tmp/leio-code-sql.db")
+        await ask("create table kept as select 1 as n")
+        assert "kept" in await ask("select * from kept")
+
+
+async def test_sql_ends_when_it_takes_too_long_or_gives_too_much(repo, server):
+    short = StdioServerParameters(command=server.command, args=server.args, env={**server.env, "LEIO_SQL_SECONDS": "1"})
+    async with Client(short) as client:
+        slow = await client.call_tool("sql", {"query": "select count(*) as n from range(1000000) a, range(1000000) b where (a.range * b.range) % 7 = 3"})
+        assert slow.is_error and "1 second" in slow.content[0].text
+        many = await client.call_tool("sql", {"query": "select * from range(20000000)"})
+        assert many.structured_content["truncated"] is True and "more than" in many.content[0].text
+        assert (await client.call_tool("sql", {"query": "select 1 as n"})).structured_content["rows"] == [{"n": 1}]
 
 
 @pytest.mark.skipif(shutil.which("node") is None or not (ROOT / "node_modules").exists(), reason="needs node and node_modules")
