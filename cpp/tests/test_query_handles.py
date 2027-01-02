@@ -246,6 +246,28 @@ def test_numbers_of_postgresql_stay_numbers(server, pg):
     assert "In 't', pair.n is a numeric of PostgreSQL inside another column, and text here." in text_of(found) and "so 10 comes before 2: CAST it in the SQL" in text_of(found)
 
 
+def test_what_an_answer_says_of_numerics_is_as_the_sql_has_them(server, pg, peer):  # noqa: F811
+    """Two columns of one name get others in DuckDB, and it is those that a caller writes. The decimals that the load makes of a table of another server are named as well."""
+    pg("drop table if exists left_totals, right_totals")
+    pg("create table left_totals (id int, total numeric)")
+    pg("create table right_totals (id int, total numeric)")
+    pg("insert into left_totals values (1, 2), (2, 10)")
+    pg("insert into right_totals values (1, 'NaN'), (2, 3.5)")
+    held = keep(server, "query_database", {"uri": pg.uri, "sql": "select l.id, l.total, r.total from left_totals l join right_totals r using (id) order by 1"})
+    found = server.ok("query_handles", {"tables": {"t": held}, "sql": "select typeof(total) as total, typeof(total_2) as total_2 from t limit 1"})
+    assert rows_of(found) == [{"total": "DECIMAL(2,0)", "total_2": "VARCHAR"}], text_of(found)
+    assert "In 't', what PostgreSQL has as numeric is a decimal here: total (DECIMAL(2,0))." in text_of(found)
+    assert "In 't', total_2 is a numeric of PostgreSQL and text here: it has a value that is no number, as NaN is." in text_of(found)
+
+    says = {"ADBC:postgresql:typname": "numeric"}
+    theirs = pa.schema([pa.field("price", pa.string(), metadata=says | {"POSTGRESQL:typmod": str(((12 << 16) | 2) + 4)}), pa.field("free", pa.string(), metadata=says)])
+    other = peer(theirs, lambda: iter([pa.table({"price": ["1.50", "10.00"], "free": ["2", "10"]}, theirs)]))
+    found = server.ok("query_handles", {"tables": {"t": HANDED}, "sql": "select typeof(price) as price, typeof(free) as free, max(price)::varchar as high from t group by all"}, meta=other.meta)
+    assert rows_of(found) == [{"price": "DECIMAL(12,2)", "free": "VARCHAR", "high": "10.00"}], text_of(found)
+    assert "In 't', what PostgreSQL has as numeric is a decimal here: price (DECIMAL(12,2))." in text_of(found) and "Text that meets such a decimal in the SQL" in text_of(found)
+    assert "free is a PostgreSQL numeric without fixed limits, and was written as text" in text_of(found) and "so 10 comes before 2: CAST it in the SQL" in text_of(found)
+
+
 def numerics(path, declared=None, **columns) -> None:
     """An Arrow file with columns as PostgreSQL's driver gives a numeric: as text that says what it is. `declared` is what PostgreSQL keeps of numeric(p, s)."""
     says = {"ADBC:postgresql:typname": "numeric"} | ({} if declared is None else {"POSTGRESQL:typmod": str(declared)})

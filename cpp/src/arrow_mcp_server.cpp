@@ -4886,7 +4886,24 @@ class Server {
     {
       std::string decimals, texts;
       for (size_t t = 0; t < tables.size(); ++t) {
-        if (tables[t].same.empty() && tables[t].source.local != nullptr) RemarkOnNumbers(tables[t].name, *tables[t].source.local->schema, numbers[t], &decimals, &texts);
+        const auto& [name, source, same] = tables[t];
+        if (!same.empty()) continue;
+        if (source.local != nullptr) {
+          // By the names that the statement has for them: two columns of one name get others below.
+          const auto distinct = WithDistinctNames(*source.local->schema);
+          RemarkOnNumbers(name, distinct != nullptr ? *distinct : *source.local->schema, numbers[t], &decimals, &texts);
+          continue;
+        }
+        // Of a table of another server nothing is looked at before it is loaded. The load makes the decimals that were
+        // declared, which are named here, and says itself which numerics it wrote as text.
+        std::string made;
+        for (const auto& field : source.reader->schema()->fields()) {
+          const auto type = IsNumericText(*field) ? mcp::adbc::detail::NumericType(*field, mcp::adbc::Dialect::kDuckDb) : nullptr;
+          if (type == nullptr || !arrow::is_decimal(type->id())) continue;
+          const auto& decimal = static_cast<const arrow::DecimalType&>(*type);
+          made += std::format("{}{} (DECIMAL({},{}))", made.empty() ? "" : ", ", field->name(), decimal.precision(), decimal.scale());
+        }
+        if (!made.empty()) decimals += std::format(" In '{}', what PostgreSQL has as numeric is a decimal here: {}.", name, made);
       }
       if (!decimals.empty()) decimals += kAsDecimal;
       if (!texts.empty()) texts += kAsText;
