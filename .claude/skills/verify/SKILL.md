@@ -12,7 +12,8 @@ cmake -S cpp -B cpp/build -G Ninja && ninja -C cpp/build arrow_mcp_server
 ```
 
 Other builds go into directories of their own: `-DARROW_MCP_SANITIZE=ON`, `-DARROW_MCP_COVERAGE=ON`,
-`-DARROW_MCP_WERROR=ON`, `-DCMAKE_CXX_COMPILER=clang++-18`. After editing a source while it compiles,
+`-DARROW_MCP_WERROR=ON`, `-DCMAKE_CXX_COMPILER=clang++-18`. CI builds every job with `-DARROW_MCP_WERROR=ON`, so a
+warning that passes here fails there: build with it once before a push. After editing a source while it compiles,
 `touch` it and build again: ninja can take the stale binary for current.
 
 ## Start and drive

@@ -44,7 +44,7 @@ For everything: `uvx pre-commit@4.7.0 run --all-files` and `python3 scripts/chec
 
 - TypeScript: `PYTHON=python npx vitest run`, then `npm run build`.
 - Python: `pip install "./python[dev]"`, then `python -m pytest python/tests`.
-- `cpp/`: the unit tests and the server's tests on a build with `-DARROW_MCP_SANITIZE=ON` and on one with `-DCMAKE_CXX_COMPILER=clang++-18 -DARROW_MCP_WERROR=ON`. If it touches what the server keeps in memory, `python cpp/tests/memory_profile.py --allocator system --ceiling 798435456`. Then drive the server by hand, as the verify skill shows: tests are no substitute for that.
+- `cpp/`: the unit tests and the server's tests on a build with `-DARROW_MCP_SANITIZE=ON -DARROW_MCP_WERROR=ON` and on one with `-DCMAKE_CXX_COMPILER=clang++-18 -DARROW_MCP_WERROR=ON`. If it touches what the server keeps in memory, `python cpp/tests/memory_profile.py --allocator system --ceiling 798435456`. Then drive the server by hand, as the verify skill shows: tests are no substitute for that.
 
 ## 6. Write it down
 
