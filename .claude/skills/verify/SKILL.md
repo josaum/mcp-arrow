@@ -69,11 +69,11 @@ Flows worth driving:
 
 The job `ci` stands for the whole run: it passes only when every other job has passed, and the summary of the run has the result of each. When a pull request may be merged is in `CONTRIBUTING.md`. A head commit can be without `ci` for three reasons: the pull request conflicts with `main`, the message of the commit has `[skip ci]`, or the Copilot cloud agent pushed it and the run waits for "Approve and run workflows" on the pull request.
 
-The job `lint` runs the hooks of `.pre-commit-config.yaml`, and the job `docs` runs `scripts/check_docs.py`. Run both before a push, so that CI is not the first to say it:
+The job `lint` runs the hooks of `.pre-commit-config.yaml`, which check the documents too. Run them before a push, so that CI is not the first to say it:
 
 ```bash
 uvx pre-commit@4.7.0 run --all-files   # after `npm ci`: one hook is the project's TypeScript compiler
-python3 scripts/check_docs.py
+git config core.hooksPath .githooks    # once for each clone: the same before every push
 ```
 
 One of the hooks, actionlint, checks the shell of `run:` steps only where `shellcheck` is installed. The runners of GitHub have it. On another machine it is installed once, with `uv tool install shellcheck-py==0.12.0.1`.
