@@ -38,6 +38,9 @@ it('has the license of the repository in the Python package', () => {
 });
 
 // A release is the tag vX.Y.Z on a commit whose files say X.Y.Z. A run of CI for a tag has its name in these variables.
-it.skipIf(process.env.GITHUB_REF_TYPE !== 'tag')('is tagged with its version', () => {
-  expect(process.env.GITHUB_REF_NAME).toBe(`v${version}`);
-});
+// The test is there only in such a run: CI takes a test that is skipped for a failure.
+if (process.env.GITHUB_REF_TYPE === 'tag') {
+  it('is tagged with its version', () => {
+    expect(process.env.GITHUB_REF_NAME).toBe(`v${version}`);
+  });
+}
