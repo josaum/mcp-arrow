@@ -86,7 +86,7 @@ The model then only ever writes `profile://warehouse`. The driver manager puts t
 }
 ```
 
-`arrow` is the host's name for the server. The server names itself `arrow-mcp-hyperplane` to the host, with its version.
+`arrow` is the host's name for the server. The server tells its clients that it is `arrow-mcp-hyperplane`, with the version that `--version` prints.
 
 ## Tools
 
@@ -286,12 +286,12 @@ Not exercised against a live service: SQL Server and Databricks (their drivers l
 
 How the parts fit together, and the reasons for the larger decisions, are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
-Where this differs from the design it started from:
+Choices that may surprise:
 
 - **Names and envelope.** It uses this repository's `io.github.josaum/arrow` extension and `io.github.josaum/arrow-inputs`, not `org.apache.arrow/*`, so the existing clients work unchanged.
 - **Drivers by name only.** The model never supplies a driver path or an entry point.
 - **`jsonld_arrow.hpp` is a decoder.** It writes JSON-LD from Arrow. There is no JSON-LD to Arrow encoder, no RDFC-1.0 canonicalization, and digests are SHA-256 only.
-- **No `pipe_storage_to_database`.** A scan and an ingest are two calls with a handle between them, so a copy is limited to what one handle holds (see [Writing](#writing)).
+- **No tool copies from storage into a database in one call.** A scan and an ingest are two calls with a handle between them, so a copy is limited to what one handle holds (see [Writing](#writing)).
 - **No `dcterms:conformsTo`.** An answer says where a table came from, and not which SHACL or OWL shape it conforms to: no tool takes a shape, or checks one.
 - **Buffers in shared memory are aligned to 8 bytes**, which is what the Arrow format requires, and not to 64. Arrow's file writer has an option for 64, but it only pads the head of each message. A consumer that needs 64 has to copy them, for example with `arrow::util::EnsureAlignment`.
 - **Arrow C++ 27 gaps worked around** (`include/adbc_ingest.hpp`): the list-view to list cast writes one offset too few; dictionaries and run-end encoded columns whose values are string views cannot be cast or decoded, so they are decoded with `take`. That cannot pick views, which therefore become plain first. Two dictionary types are equal to Arrow when both have an extension type in their values, so `SameType` compares what is in them. Measuring rows ends the process at a union without rows, which has no buffers when it comes from a file (`include/result_limits.hpp`). The reader of some columns of an Arrow file leaves work on Arrow's threads that goes by a pointer to it, for every batch of the file, so a scan that had its rows and let the reader go ended the process: the scan waits until what the reader asked for while it was made is there (`ArrowFileInput`), and the reader stays until the batches that were asked for are there. That reader also asks its file which threads to read on, and a file on a store names those that all scans share, so the file is read on the threads of its own scan whatever the reader names. After a dictionary delta in a stream the next batch gets a new dictionary with all values so far, so the first batch after each change gets one cut down to the values that its rows use, where Arrow can do that: not for values that are views, and not for a dictionary with as many values as its indices can count. Run-end encoded values of an extension type have no builder, so the wanted columns of a stream are copied buffer by buffer. A copy of rows with views copies the views alone, which keep all of the batch, so such rows are built anew, as what their extension types are made of where they have some, since those have no builder either. Rows of a batch that the result has already, as the later parts of one large batch are, are not copied at all: a slice of them takes nothing more.

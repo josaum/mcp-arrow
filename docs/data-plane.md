@@ -193,7 +193,7 @@ Node cannot receive file descriptors, and has no Flight server in this project. 
 
 ## Notes on the design
 
-Where this differs from the design notes it started from:
+Choices that may surprise:
 
 - **Names.** The extension lives under `io.github.josaum/`, not `org.apache.arrow/`, which belongs to the Apache Arrow project.
 - **Negotiation.** MCP 2026-07-28 has no `initialize` handshake, so the offer travels with each call and in `capabilities.extensions`.
