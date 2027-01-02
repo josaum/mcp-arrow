@@ -323,6 +323,7 @@ python3 -m venv .venv && . .venv/bin/activate
 pip install "./python[dev]" -r cpp/tests/requirements.txt
 npm install -g azurite                                              # for the tests against Azure
 export ARROW_MCP_TEST_MYSQL=mysql://user:password@127.0.0.1:3306    # for the tests against MySQL
+export LEIO_CODE=$(python integrations/leio-code/fetch_leio_code.py ~/.cache/leio-code)   # for SQL over the index of leio-code
 python -m pytest cpp/tests -n 4 --dist loadfile                     # four files at a time; without -n, one test after the other
 ```
 

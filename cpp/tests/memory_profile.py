@@ -267,7 +267,6 @@ class Data:
         self.warehouse = None
         try:
             self.warehouse = Warehouse(1)
-            threading.Thread(target=self.warehouse.serve, daemon=True).start()
         except Exception:  # what that driver costs is then not measured
             pass
 

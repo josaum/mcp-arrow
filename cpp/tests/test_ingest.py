@@ -548,7 +548,6 @@ def test_rows_from_elsewhere_are_checked_before_they_are_used(server, tmp_path, 
 
     # Over Flight.
     careless = Careless(batch)
-    threading.Thread(target=careless.serve, daemon=True).start()
     try:
         over_flight = {**envelope, "transport": {"kind": "flight", "endpoints": [{"ticketBase64": "eA==", "locations": [f"grpc+tcp://127.0.0.1:{careless.port}"]}]}}
         for tool, arguments in (("ingest_arrow_handle", {"uri": f"sqlite:///{db}", "table": "t"}), ("export_handle_jsonld", {})):
