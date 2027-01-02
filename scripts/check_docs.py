@@ -229,8 +229,9 @@ for name in [name for name in markdown if not name.startswith(OF_THEIR_DAY)] + [
 # A pattern that finds nothing checks nothing: the documents say it in other words now, or no longer say it.
 wrong += [f"scripts/check_docs.py:1: the pattern for {source} ({pattern}) finds nothing any more, so that number is not checked" for pattern, source in quoted if not found_by[pattern]]
 
-# 7. What cpp/ARCHITECTURE.md names in the code is there: in the server, in its tests, or in the other two packages.
-sources = "\n".join(read(name) for name in sorted(tracked) if name.endswith((".cpp", ".hpp", ".py", ".ts", ".tsx", ".txt", ".cmake")))
+# 7. What cpp/ARCHITECTURE.md names in the code is there: in the server, in its tests, or in the other two packages. Not
+# in scripts/, which holds this check and its tests: they name what is not there, to see that it is found.
+sources = "\n".join(read(name) for name in sorted(tracked) if name.endswith((".cpp", ".hpp", ".py", ".ts", ".tsx", ".txt", ".cmake")) and not name.startswith("scripts/"))
 for number, line in lines("cpp/ARCHITECTURE.md", code=False):
     for span in re.findall(r"`([^`]+)`", line):
         for word in re.findall(r"[A-Za-z_][\w:]*", span):
