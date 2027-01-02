@@ -37,7 +37,7 @@ Uses MCP **2026-07-28** (and the **2025** handshake for older peers), the offici
 
 > **Note:** MCP specifies JSON-RPC text on the wire. Out-of-band handles keep standard JSON MCP; carrying MCP messages themselves as Arrow IPC is an experiment, so both ends must use this transport.
 
-**How to get it.** The TypeScript package is private, so it is not on npm: clone the repository, run `npm install`, and import from `src/arrow/` ([Run it locally](#run-it-locally)). The Python package is built from a checkout with `pip install ./python`, which takes a C++20 compiler, or comes as a wheel from a run of the "Build and test" workflow ([python/README.md](python/README.md#install)). The C++ server is built from source, on Linux ([cpp/README.md](cpp/README.md#build)).
+**How to get it.** Start `leio-sql` in one line with `uvx`, install the Python package from git or a checkout (`pip install ./python`, or a prebuilt wheel from GitHub Releases or "Build and test"), clone for the private TypeScript package (`npm install`) and Qwen Code bridge, or build the C++ server from source on Linux. See [Install and quick start](#install-and-quick-start).
 
 ## Components
 
@@ -47,6 +47,7 @@ Uses MCP **2026-07-28** (and the **2025** handshake for older peers), the offici
 | `python/` | Python 3.11+ · C++20 core (PyArrow 27) | The package `mcp-arrow`, imported as `mcp_arrow`: `DataPlane`, `DataClient`, `FlightServer`, ASGI HTTP middleware, `columns_in`/`columns_out` for Arrow, Polars, pandas, and DuckDB | [python/README.md](python/README.md) |
 | `cpp/` | C++23 · Linux (`arrow_mcp_server`) | Single-binary MCP server putting ADBC SQL databases (PostgreSQL, DuckDB, SQLite, MySQL, MSSQL, Databricks, Flight SQL) and S3/Azure/local Parquet, IPC & CSV behind Arrow handles. MCP clients see it under the name `arrow-mcp-hyperplane` | [cpp/README.md](cpp/README.md), [cpp/ARCHITECTURE.md](cpp/ARCHITECTURE.md), [cpp/TOOLS.md](cpp/TOOLS.md) |
 | `integrations/leio-code/` | Python | SQL over what leio-code knows of a repository: its symbols, call graph and documentation | [integrations/leio-code/README.md](integrations/leio-code/README.md) |
+| `integrations/qwen-code/` | TypeScript · Qwen Code extension | Data-plane bridge (`arrow-bridge`) that keeps large results out of Qwen Code's context as local handles | [integrations/qwen-code/README.md](integrations/qwen-code/README.md) |
 | `docs/` | Specification & JSON Schema | Wire format, security checks, lease lifecycle, and measurements for out-of-band handles. Specs of work that takes more than one pull request, and the faults of other projects that the code works around | [docs/data-plane.md](docs/data-plane.md), [docs/specs/](docs/specs/), [docs/upstream/](docs/upstream/) |
 | `.github/workflows/` | GitHub Actions | `build.yml` builds and tests all three for every pull request and for each commit of `main`, and `release.yml` makes the draft of a release from a tag. `pages.yml` puts the page online from `main` | |
 
@@ -61,9 +62,42 @@ Visit **[josaum.github.io/mcp-arrow](https://josaum.github.io/mcp-arrow/)** to t
 - Inspect every message's FlatBuffers metadata, null bitmaps, offsets, values, Arrow table, and equivalent JSON-RPC
 - Benchmark Arrow vs JSON vs LZ4 vs gzip from 1 to 10,000 rows directly on your device, or paste your own JSON rows to test the columnar planner
 
-## Run it locally
+## Install and quick start
+
+### Codebase SQL in one line (`leio-sql`)
+
+Requires [uv](https://docs.astral.sh/uv/) and a C++ compiler (no clone needed):
 
 ```bash
+claude mcp add leio-sql -- uvx --from "mcp-arrow[leio] @ git+https://github.com/josaum/mcp-arrow#subdirectory=python" leio-sql
+```
+
+See [integrations/leio-code/README.md](integrations/leio-code/README.md#set-up) for other MCP clients, `LEIO_REPO`, prebuilding with `leio-sql --where`, and Lean 4 tables.
+
+### Python package (`mcp-arrow`)
+
+Needs Python 3.11+ (and a C++20 compiler when building from source; prebuilt wheels are attached to GitHub Releases and runs of "Build and test"):
+
+```bash
+pip install "mcp-arrow @ git+https://github.com/josaum/mcp-arrow#subdirectory=python"         # or "mcp-arrow[leio] @ ..."
+```
+
+From a clone:
+
+```bash
+pip install ./python                       # or pip install "./python[dev]" for examples and tests
+python python/examples/data_client.py      # out-of-band handles example
+python python/examples/flight_server.py    # Arrow Flight server
+```
+
+See [python/README.md](python/README.md#install) for details.
+
+### TypeScript / Node package and live wire inspector
+
+Needs Node 22+. The TypeScript package is private (not on npm), so run it from a clone:
+
+```bash
+git clone https://github.com/josaum/mcp-arrow.git && cd mcp-arrow
 npm install
 npm run dev            # landing page + live wire inspector
 npm test               # codec, framing, inspector and full MCP sessions
@@ -71,17 +105,37 @@ npm run build          # one self-contained file: dist/index.html
 ```
 
 ```bash
-npm run example:stdio  # client and server as two processes, Arrow over stdin/stdout
+npm run example:stdio                                    # client and server as two processes, Arrow over stdin/stdout
 pip install pyarrow && python examples/read_capture.py   # read what the server sent, in Python
 ARROW_LZ4=1 npm run example:stdio                        # the same, with compressed tables
-```
-
-```bash
 npm run example:http                                     # Arrow and JSON over HTTP
-pip install "./python[dev]"                              # the Python package with what its examples and tests need; takes a C++20 compiler
-python python/examples/flight_server.py                  # Arrow Flight, see python/README.md
 PYTHON=python npm test                                   # also tests against the Python package
 ```
+
+### Qwen Code data-plane bridge (`integrations/qwen-code`)
+
+Requires Node 22+ and root `npm install` completed first (the bridge loads the MCP SDK and Arrow from the checkout root):
+
+```bash
+# From the mcp-arrow checkout root
+npm install
+cd integrations/qwen-code
+npm install --ignore-scripts
+qwen extensions link "$PWD"
+```
+
+See [integrations/qwen-code/README.md](integrations/qwen-code/README.md#install) for configuring `ARROW_TARGETS`.
+
+### C++23 ADBC and object-storage server (`arrow_mcp_server`)
+
+Linux only, built from source against Apache Arrow C++ 27 and ADBC 25:
+
+```bash
+cmake -S cpp -B cpp/build -G Ninja
+cmake --build cpp/build
+```
+
+See [cpp/README.md](cpp/README.md#build) for system packages and ADBC drivers (`dbc`), and [Connect a client](cpp/README.md#connect-a-client) for MCP client configuration with `--allow` and `--memory-limit`.
 
 ## Handles: large tables without large messages
 
@@ -117,10 +171,11 @@ The wire format, the checks a reader makes, the limits, platform support, and fu
 [`cpp/`](cpp/README.md) provides `arrow_mcp_server`, a standalone C++23 MCP server that puts databases and object storage behind the same handles:
 
 - **SQL via Arrow ADBC** — PostgreSQL, DuckDB, SQLite, MySQL, MSSQL, Databricks, and Flight SQL
-- **Object storage & local files** — Parquet, Arrow IPC, and CSV from `s3://`, `abfss://`, and local disk
+- **Object storage & local files** — Parquet, Arrow IPC files and streams (`.arrows`), and CSV from `s3://`, `abfss://`, and local disk
 - **One question across all of them** — `query_handles` runs SQL over the results of earlier calls, whatever sources they came from
 - **Handle ingestion & JSON-LD** — write handles back into database tables (`ingest_arrow_handle`) or export JSON-LD 1.1 (`export_handle_jsonld`)
-- **Explicit sandboxing & one memory budget** — opens only sources listed with `--allow` (without any, only in-memory databases) and keeps handles, scans, shared memory and DuckDB to `--max-held-bytes` / `--max-result-bytes` together. The memory of drivers written in Go, such as Flight SQL, is not counted
+- **Interactive table view in MCP Apps** — hosts that support MCP Apps show query, scan, and `query_handles` results directly in the chat; see [cpp/README.md](cpp/README.md#a-result-as-a-table-in-the-chat)
+- **Explicit sandboxing & one memory budget** — opens only sources listed with `--allow` (without any, only in-memory databases) and keeps handles, scans, shared memory and DuckDB within `--memory-limit` (`--max-held-bytes` / `--max-result-bytes`). The memory of drivers written in Go, such as Flight SQL, is not counted
 
 See [`cpp/README.md`](cpp/README.md) to build and configure it, and [`cpp/ARCHITECTURE.md`](cpp/ARCHITECTURE.md) for how it is designed and tested.
 
