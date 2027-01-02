@@ -4672,37 +4672,65 @@ class Server {
     return found;
   }
 
+  /// The digits before and after the point of the widest decimals that a table has without anything done here: columns
+  /// that are decimals, and those that the load makes of numerics that were declared, in a table of another server.
+  static void DecimalsOf(const arrow::Schema& schema, bool local, int32_t* whole, int32_t* scale) {
+    for (const auto& field : schema.fields()) {
+      if (local && IsNumericText(*field)) continue;  // NumericsOf has those
+      const auto made = mcp::adbc::detail::NumericType(*field, mcp::adbc::Dialect::kDuckDb);
+      const auto& type = made != nullptr ? made : field->type();
+      if (!arrow::is_decimal(type->id())) continue;
+      const auto& decimal = static_cast<const arrow::DecimalType&>(*type);
+      if (decimal.precision() > arrow::Decimal128Type::kMaxPrecision || decimal.scale() < 0 || decimal.scale() > decimal.precision()) continue;  // no decimal in DuckDB
+      *whole = std::max(*whole, decimal.precision() - decimal.scale());
+      *scale = std::max(*scale, decimal.scale());
+    }
+  }
+
   /// Two decimals that meet in a UNION, an IN or a COALESCE get one type that holds both. Where that takes more digits
-  /// than a decimal has, DuckDB drops digits after the point and says nothing. So the decimals of all tables of a call
-  /// fit one decimal together, those that were declared among them. Only one that is made from its values gives way,
-  /// and stays text: the one without which the others come closest to fitting, as long as one of them is in the way.
-  static void KeepApart(std::vector<std::vector<Numeric>>* tables) {
-    // The digits that the decimals need together, before and after the point, without `apart`.
-    const auto together = [tables](const Numeric* apart) {
-      int32_t whole = 0, scale = 0;
-      for (const auto& table : *tables) {
-        for (const auto& numeric : table) {
-          if (&numeric == apart || !numeric.text.empty()) continue;
-          whole = std::max(whole, numeric.whole);
-          scale = std::max(scale, numeric.scale);
-        }
+  /// than a decimal has, DuckDB (2.0.1) drops digits after the point and says nothing. (A whole number that does not fit
+  /// beside a decimal is refused, which is no harm.) So the decimal columns of all tables of a call fit one decimal
+  /// together. Those that are decimals anyway, with `whole` and `scale` digits at most, and those that were declared
+  /// stay what they are. The ones that are made here from values give way, and stay text: those with the most digits
+  /// before the point, or those with the most after it, whichever leaves the rest closer to fitting.
+  static void KeepApart(std::vector<std::vector<Numeric>>* tables, int32_t whole, int32_t scale) {
+    for (const auto& table : *tables) {
+      for (const auto& numeric : table) {
+        if (!numeric.declared || !numeric.text.empty()) continue;
+        whole = std::max(whole, numeric.whole);
+        scale = std::max(scale, numeric.scale);
       }
-      return whole + scale;
-    };
-    for (int32_t digits = together(nullptr); digits > arrow::Decimal128Type::kMaxPrecision; digits = together(nullptr)) {
-      Numeric* given_up = nullptr;
-      int32_t least = digits;
+    }
+    for (;;) {
+      std::vector<Numeric*> made;
       for (auto& table : *tables) {
         for (auto& numeric : table) {
-          if (numeric.declared || !numeric.text.empty()) continue;
-          if (const int32_t without = together(&numeric); without < least) {
-            least = without;
-            given_up = &numeric;
-          }
+          if (!numeric.declared && numeric.text.empty()) made.push_back(&numeric);
         }
       }
-      if (given_up == nullptr) return;  // what is left was declared so, or two of them have the most digits: no single one is in the way
-      given_up->text = "with the other numerics here it has more digits than a decimal holds";
+      // What they need together, with those left out for which `out` says so.
+      const auto together = [&](const auto& out) {
+        int32_t most_whole = whole, most_scale = scale;
+        for (const Numeric* numeric : made) {
+          if (out(*numeric)) continue;
+          most_whole = std::max(most_whole, numeric->whole);
+          most_scale = std::max(most_scale, numeric->scale);
+        }
+        return std::pair(most_whole, most_scale);
+      };
+      const auto [most_whole, most_scale] = together([](const Numeric&) { return false; });
+      if (most_whole + most_scale <= arrow::Decimal128Type::kMaxPrecision) return;
+      const auto widest = [&](const Numeric& numeric) { return numeric.whole == most_whole && most_whole > whole; };
+      const auto finest = [&](const Numeric& numeric) { return numeric.scale == most_scale && most_scale > scale; };
+      const bool any_widest = std::ranges::any_of(made, [&](const Numeric* numeric) { return widest(*numeric); });
+      const bool any_finest = std::ranges::any_of(made, [&](const Numeric* numeric) { return finest(*numeric); });
+      if (!any_widest && !any_finest) return;  // what is left is what it is
+      const auto [a, b] = together(widest);
+      const auto [c, d] = together(finest);
+      const bool give_widest = any_widest && (!any_finest || a + b <= c + d);
+      for (Numeric* numeric : made) {
+        if (give_widest ? widest(*numeric) : finest(*numeric)) numeric->text = "with the other decimals here it has more digits than one decimal holds";
+      }
     }
   }
 
@@ -4848,7 +4876,13 @@ class Server {
     for (size_t t = 0; t < tables.size(); ++t) {
       if (tables[t].same.empty() && tables[t].source.local != nullptr) numbers[t] = NumericsOf(*tables[t].source.local);
     }
-    KeepApart(&numbers);
+    {
+      int32_t whole = 0, scale = 0;
+      for (const auto& table : tables) {
+        if (table.same.empty()) DecimalsOf(table.source.local != nullptr ? *table.source.local->schema : *table.source.reader->schema(), table.source.local != nullptr, &whole, &scale);
+      }
+      KeepApart(&numbers, whole, scale);
+    }
     {
       std::string decimals, texts;
       for (size_t t = 0; t < tables.size(); ++t) {

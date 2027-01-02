@@ -304,7 +304,7 @@ def test_decimals_that_are_made_fit_one_decimal_together(server, tmp_path):
     wide, fine = (keep(server, "scan_object_storage", {"uri": str(tmp_path / f"{name}.arrow")}) for name in ("wide", "fine"))
     found = server.ok("query_handles", {"tables": {"a": wide, "b": fine}, "sql": "select n::varchar as n from (select n from a union all select n from b) order by 1", "previewRows": 10})
     assert [row["n"] for row in rows_of(found)] == ["100000000000000000000000000000", "5", "5.0000000001", "6.9999999999", "7", "7.0000000000"], text_of(found)
-    assert "In 'a', n is a numeric of PostgreSQL and text here: with the other numerics here it has more digits than a decimal holds." in text_of(found)
+    assert "In 'a', n is a numeric of PostgreSQL and text here: with the other decimals here it has more digits than one decimal holds." in text_of(found)
     assert "In 'b', what PostgreSQL has as numeric is a decimal here: n (DECIMAL(11,10))." in text_of(found) and "so 10 comes before 2: CAST it in the SQL" in text_of(found)
     # Alone, each of them is a decimal.
     for held, kind in ((wide, "DECIMAL(30,0)"), (fine, "DECIMAL(11,10)")):
@@ -318,7 +318,25 @@ def test_decimals_that_are_made_fit_one_decimal_together(server, tmp_path):
                                         "sql": "select v::varchar as v from (select id as v from d union all select n from f union all select n from w) order by 1"})
     assert [row["v"] for row in rows_of(found)] == ["12345678901234567890", "12345678901234567890123456789012345678", "5", "5", "5.0000000001", "6.9999999999", "7", "7.0000000000"], text_of(found)
     assert "In 'd', what PostgreSQL has as numeric is a decimal here: id (DECIMAL(38,0))." in text_of(found) and "In 'w', what PostgreSQL has as numeric is a decimal here: n (DECIMAL(20,0))." in text_of(found)
-    assert "In 'f', n is a numeric of PostgreSQL and text here: with the other numerics here it has more digits than a decimal holds." in text_of(found)
+    assert "In 'f', n is a numeric of PostgreSQL and text here: with the other decimals here it has more digits than one decimal holds." in text_of(found)
+    # Two that are in the way alike both give way: neither alone would make room.
+    numerics(tmp_path / "fine2.arrow", m=["6.0000000002"])
+    fine2 = keep(server, "scan_object_storage", {"uri": str(tmp_path / "fine2.arrow")})
+    found = server.ok("query_handles", {"tables": {"d": declared, "f": fine, "g": fine2}, "sql": "select typeof(f.n) as f, typeof(g.m) as g, typeof(d.id) as d from d, f, g limit 1"})
+    assert rows_of(found) == [{"f": "VARCHAR", "g": "VARCHAR", "d": "DECIMAL(38,0)"}], text_of(found)
+    # A column that is a decimal anyway, as one of a Parquet file is, counts like one that was declared.
+    pa.parquet.write_table(pa.table({"id": pa.array([decimal.Decimal("12345678901234567890123456789012345678"), decimal.Decimal(5)], pa.decimal128(38, 0))}), tmp_path / "wide.parquet")
+    parquet = keep(server, "scan_object_storage", {"uri": str(tmp_path / "wide.parquet")})
+    found = server.ok("query_handles", {"tables": {"p": parquet, "f": fine}, "sql": "select v::varchar as v from (select id as v from p union all select n from f) order by 1", "previewRows": 10})
+    assert [row["v"] for row in rows_of(found)] == ["12345678901234567890123456789012345678", "5", "5.0000000001", "6.9999999999", "7.0000000000"], text_of(found)
+    assert "In 'f', n is a numeric of PostgreSQL and text here: with the other decimals here it has more digits than one decimal holds." in text_of(found)
+    # A whole number beside a decimal is no such case: DuckDB refuses the one that does not fit, and says so.
+    pa.parquet.write_table(pa.table({"id": pa.array([5, 2**62], pa.int64())}), tmp_path / "ints.parquet")
+    ints = keep(server, "scan_object_storage", {"uri": str(tmp_path / "ints.parquet")})
+    assert rows_of(server.ok("query_handles", {"tables": {"i": ints, "f": fine}, "sql": "select typeof(n) as kind from f limit 1"})) == [{"kind": "DECIMAL(11,10)"}]
+    numerics(tmp_path / "ratio.arrow", r=["0.33333333333333333333"])
+    ratio = keep(server, "scan_object_storage", {"uri": str(tmp_path / "ratio.arrow")})
+    assert "Could not cast value" in server.refused("query_handles", {"tables": {"i": ints, "r": ratio}, "sql": "select id as v from i union all select r from r"})
 
 
 def test_decimals_are_made_as_the_table_is_read(start, tmp_path):
