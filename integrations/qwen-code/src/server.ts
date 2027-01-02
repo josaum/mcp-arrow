@@ -256,9 +256,7 @@ function rewriteArgs(value: any): any {
   }
   if (Array.isArray(value)) return value.map(rewriteArgs);
   if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) out[k] = rewriteArgs(v);
-    return out;
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, rewriteArgs(v)]));
   }
   return value;
 }
@@ -360,11 +358,14 @@ function answer(targetName: string, found: any, fetched: any, result: any) {
     held.push({ key, entry: storeLocal(targetName, null, table, keep, asJson) });
   };
   if (fetched) held.push({ key: 'rows', entry: storeLocal(targetName, found, fetched, keep) });
-  const kept: Record<string, unknown> = {}, others: Record<string, unknown> = {};
+  // Without a prototype, a field named __proto__ is a field like any other. The SDK takes it out of an answer all the
+  // same, so it is among the values that are held.
+  const kept: Record<string, unknown> = Object.create(null), others: Record<string, unknown> = Object.create(null);
   let used = 0;
   for (const [k, v] of values) {
     const size = jsonBytes(v);
-    if ((manyRows(v) || size > VALUE_MAX_BYTES) && held.length < 16) hold(k, v);
+    if (k === '__proto__') others[k] = v;
+    else if ((manyRows(v) || size > VALUE_MAX_BYTES) && held.length < 16) hold(k, v);
     else if (!manyRows(v) && (used += size + k.length) <= INLINE_HANDLE_BYTES) kept[k] = v;
     else others[k] = v;
   }
@@ -387,8 +388,8 @@ function answer(targetName: string, found: any, fetched: any, result: any) {
     expiresAt: entry.expires ? new Date(entry.expires).toISOString() : undefined,
     ...(beside.length && { alsoHeld: Object.fromEntries(beside.map(h => [h.key, { localHandle: h.entry.id, rowCount: h.entry.table.numRows, byteSize: h.entry.bytes }])) }),
   };
-  let both = Object.entries(kept).filter(([k]) => k in own);
-  if (both.length) both = Object.entries(kept).filter(([k]) => k in own || k === 'fromTarget'); // its own goes in there too
+  let both = Object.entries(kept).filter(([k]) => Object.hasOwn(own, k));
+  if (both.length) both = Object.entries(kept).filter(([k]) => Object.hasOwn(own, k) || k === 'fromTarget'); // its own goes in there too
   for (const [k] of both) delete kept[k];
   const text = [
     said, describe(entry),
@@ -475,7 +476,8 @@ function columnStats(table: any, at: number) {
   // A dictionary has the type of its values: numbers behind one are numbers. Its values can be null as well.
   const type = DataType.isDictionary(field.type) ? field.type.dictionary : field.type;
   let nulls = col.nullCount; // a cached, offset-aware popcount of the validity bitmap
-  if (col.data.some((d: any) => d.dictionary?.nullCount > 0)) {
+  // Of a union it adds up the nulls of all children, also those in places that no row means.
+  if (DataType.isUnion(type) || col.data.some((d: any) => d.dictionary?.nullCount > 0)) {
     nulls = 0;
     for (let i = 0; i < col.length; i++) if (col.get(i) === null) nulls++;
   }
