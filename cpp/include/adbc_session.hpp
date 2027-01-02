@@ -59,7 +59,7 @@ inline std::string SchemeOf(std::string_view uri) {
 
 /// `text` with its percent-escapes decoded. A "%" that starts none stays.
 inline std::string PercentDecoded(std::string_view text) {
-  const auto digit = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+  const auto digit = [](char c) { return c >= '0' && c <= '9' ? c - '0' : (c >= 'a' && c <= 'f' ? c - 'a' + 10 : (c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1)); };
   std::string out;
   for (size_t i = 0; i < text.size(); ++i) {
     if (text[i] == '%' && i + 2 < text.size() && digit(text[i + 1]) >= 0 && digit(text[i + 2]) >= 0) {
@@ -187,7 +187,7 @@ inline bool OneOf(std::string_view word, std::initializer_list<std::string_view>
 
 /// A part of a "file:" name as SQLite reads it: %41 is an A, and at %00 the part ends, whatever follows.
 inline std::string SqliteNamePart(std::string_view part) {
-  const auto digit = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+  const auto digit = [](char c) { return c >= '0' && c <= '9' ? c - '0' : (c >= 'a' && c <= 'f' ? c - 'a' + 10 : (c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1)); };
   std::string out;
   for (size_t i = 0; i < part.size(); ++i) {
     if (part[i] == '%' && i + 2 < part.size() && digit(part[i + 1]) >= 0 && digit(part[i + 2]) >= 0) {
@@ -364,7 +364,13 @@ inline std::string_view WithoutEnd(std::string_view sql, Quoting quoting = kDuck
 // ============================================================================================ drivers
 
 /// The databases this program treats differently, because their drivers do.
-enum class Dialect { kOther, kSqlite, kDuckDb, kPostgres, kMySql };
+enum class Dialect {
+  kOther,
+  kSqlite,
+  kDuckDb,
+  kPostgres,
+  kMySql
+};
 
 /// Whether a statement may change data, using the comment and quoting rules of a known dialect when available.
 inline bool MayChangeData(std::string_view sql, Dialect dialect) {
@@ -1050,7 +1056,7 @@ inline arrow::Result<std::shared_ptr<Database>> Database::Open(const Target& tar
   detail::Places& places = detail::Places::All();
   const std::string text = target.profile.empty() ? std::string() : TextOfProfile(target.profile);
   const std::string profile = target.profile + "\n" + text;  // the file may be edited while this process runs
-  const std::string driver = !target.profile.empty() ? DriverOfProfile(text) : target.drivers.empty() ? std::string() : target.drivers.front();
+  const std::string driver = !target.profile.empty() ? DriverOfProfile(text) : (target.drivers.empty() ? std::string() : target.drivers.front());
   const Dialect said = DialectOf(driver);
   // A driver can be installed under any name. These are the names of others.
   const bool may_lead = !target.profile.empty() && (said == Dialect::kDuckDb || (said == Dialect::kOther && !OneOf(driver, {"mssql", "databricks", "flightsql"})));

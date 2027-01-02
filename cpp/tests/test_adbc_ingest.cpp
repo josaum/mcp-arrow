@@ -21,12 +21,12 @@ namespace {
 
 int g_failures = 0;
 
-#define CHECK(condition)                                                          \
-  do {                                                                            \
-    if (!(condition)) {                                                           \
+#define CHECK(condition)                                                                 \
+  do {                                                                                   \
+    if (!(condition)) {                                                                  \
       std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #condition); \
-      ++g_failures;                                                               \
-    }                                                                             \
+      ++g_failures;                                                                      \
+    }                                                                                    \
   } while (false)
 
 template <typename T>
@@ -304,7 +304,8 @@ void TestSharedCursor() {
     for (const auto& ids : seen) {
       for (const int64_t id : ids) {
         ++total;
-        if (id < 0 || id >= expected || got[static_cast<size_t>(id)]) once = false; else got[static_cast<size_t>(id)] = true;
+        if (id < 0 || id >= expected || got[static_cast<size_t>(id)]) once = false;
+        else got[static_cast<size_t>(id)] = true;
       }
     }
     CHECK(once && total == expected && cursor->rows() == expected && cursor->error().ok());

@@ -173,8 +173,8 @@ constexpr std::string_view kServerInfoKey = "io.modelcontextprotocol/serverInfo"
 constexpr int kParseError = -32700, kInvalidRequest = -32600, kMethodNotFound = -32601, kInvalidParams = -32602;
 constexpr int kUnsupportedProtocolVersion = -32022;
 
-/// The JSON-LD context of a result's structuredContent. Its plain terms are defined where the data plane is
-/// described. The columns keep their order. The rows are data and nothing else: they are a JSON literal, so
+/// The JSON-LD context of a result's structuredContent. Its plain terms are defined in docs/data-plane.md, under
+/// "The terms of a result". The columns keep their order. The rows are data and nothing else: they are a JSON literal, so
 /// that no column of theirs is read as a term, or as a keyword such as "@context". What a table was derived
 /// from and where it is are references, not texts, so that the answers of several calls make one graph.
 constexpr std::string_view kResultContext =
@@ -1255,7 +1255,7 @@ class HandleStore {
 
 #if defined(__linux__)
 // ------------------------------------------------------------------------------------------------------------------
-// MEASURING HOOK (spec R1, cpp/tests/memory_profile.py). Not a feature: nothing reads it but that script and its test,
+// MEASURING HOOK (R1 of docs/specs/memory-limits.md, cpp/tests/memory_profile.py). Not a feature: nothing reads it but that script and its test,
 // and a server that is started without ARROW_MCP_MEMORY_TRACE does none of this.
 //
 // With ARROW_MCP_MEMORY_TRACE=<file>, a thread writes one line to <file> every 10 ms with what only this process knows
@@ -1321,7 +1321,7 @@ class MemoryTrace {
     {
       std::ifstream status("/proc/self/status");
       for (std::string line; std::getline(status, line);) {
-        int64_t* const value = line.starts_with("VmRSS:") ? &rss : line.starts_with("RssAnon:") ? &anon : line.starts_with("RssFile:") ? &file : line.starts_with("RssShmem:") ? &shmem : nullptr;
+        int64_t* const value = line.starts_with("VmRSS:") ? &rss : (line.starts_with("RssAnon:") ? &anon : (line.starts_with("RssFile:") ? &file : (line.starts_with("RssShmem:") ? &shmem : nullptr)));
         if (value != nullptr) *value = std::strtoll(line.c_str() + line.find(':') + 1, nullptr, 10) * 1024;
       }
     }
@@ -1958,12 +1958,15 @@ std::string UndoneRemark(const std::shared_ptr<mcp::adbc::Database>& database, m
   const auto connection = mcp::adbc::Connection::Open(database);  // the one that was stopped may still be busy with that
   if (!connection.ok()) return {};
   // MySQL believes what a function says about itself, so there the text of the function counts, as far as this user may see it.
-  const std::string found = (*connection)->TextOf(
-      dialect == mcp::adbc::Dialect::kPostgres
-          ? "select string_agg(distinct proname, ', ') from pg_catalog.pg_proc where provolatile = 'v' and pronamespace <> 'pg_catalog'::regnamespace and "
-            "lower(proname) in (" + names + ")"
-          : "select cast(group_concat(distinct routine_name separator ', ') as char) from information_schema.routines where routine_type = 'FUNCTION' and "
-            "lower(routine_name) in (" + names + ") and coalesce(routine_definition, 'call') regexp 'insert|update|delete|replace|call'");
+  const std::string in_postgres =
+      "select string_agg(distinct proname, ', ') from pg_catalog.pg_proc where provolatile = 'v' and pronamespace <> 'pg_catalog'::regnamespace and "
+      "lower(proname) in (" +
+      names + ")";
+  const std::string in_mysql =
+      "select cast(group_concat(distinct routine_name separator ', ') as char) from information_schema.routines where routine_type = 'FUNCTION' and "
+      "lower(routine_name) in (" +
+      names + ") and coalesce(routine_definition, 'call') regexp 'insert|update|delete|replace|call'";
+  const std::string found = (*connection)->TextOf(dialect == mcp::adbc::Dialect::kPostgres ? in_postgres : in_mysql);
   if (found.empty()) return {};
   return std::format(" The statement was stopped there. If a function in it changes data ({}), that was undone. With a larger maxRows it runs to its end.", found);
 }
@@ -1995,10 +1998,13 @@ Status CheckHuge(mcp::adbc::Connection& connection, const std::string& sql, bool
   if (places.empty()) return Status::OK();
   // "=" tells an answer without columns from no answer. "!" is before a column that can only have such numbers, and "?"
   // before one that has other numbers of 38 digits as well, which may be the negative ones.
-  const std::string found = !can_ask ? std::string() : connection.TextOf(std::format(
-      "select '=' || coalesce(string_agg(case when replace(column_type, 'UHUGEINT', '') like '%HUGEINT%' or column_type like '%DECIMAL(38,0)%' then '?' else '!' end "
-      "|| column_name, ', '), '') from (select *, row_number() over () as place from (describe {}\n)) where column_type like '%UHUGEINT%' and place in ({})",
-      mcp::adbc::WithoutEnd(mcp::adbc::LastStatement(sql)), places));
+  std::string found;
+  if (can_ask) {
+    found = connection.TextOf(std::format(
+        "select '=' || coalesce(string_agg(case when replace(column_type, 'UHUGEINT', '') like '%HUGEINT%' or column_type like '%DECIMAL(38,0)%' then '?' else '!' end "
+        "|| column_name, ', '), '') from (select *, row_number() over () as place from (describe {}\n)) where column_type like '%UHUGEINT%' and place in ({})",
+        mcp::adbc::WithoutEnd(mcp::adbc::LastStatement(sql)), places));
+  }
   if (found == "=") return Status::OK();
   if (found.find('!') != std::string::npos) {
     std::string names;
@@ -2012,8 +2018,10 @@ Status CheckHuge(mcp::adbc::Connection& connection, const std::string& sql, bool
     suspects = found.substr(1);
     std::erase(suspects, '?');
   }
-  fetched.remark += std::format(" There are negative numbers of 38 digits in {}. If they are of DuckDB's type UHUGEINT, they are 2^128 too small: its driver gives that type so from 2^127 on, "
-                                "and CAST(... AS VARCHAR) in the SQL gives them whole.", suspects);
+  fetched.remark += std::format(
+      " There are negative numbers of 38 digits in {}. If they are of DuckDB's type UHUGEINT, they are 2^128 too small: its driver gives that type so from 2^127 on, "
+      "and CAST(... AS VARCHAR) in the SQL gives them whole.",
+      suspects);
   return Status::OK();
 }
 
@@ -2824,7 +2832,7 @@ class ParquetRows {
     // any of it is decoded, unless that takes too much memory, or is a lot for a few rows.
     const bool few = reading_.batch.max_rows < kBatchRows;
     const int64_t count = std::max<int64_t>(static_cast<int64_t>(columns.size()), 1);
-    const int64_t part = std::clamp<int64_t>(reading_.room / count, 64 << 10, !reading_.remote ? 64 << 10 : few ? 1 << 20 : 8 << 20);
+    const int64_t part = std::clamp<int64_t>(reading_.room / count, 64 << 10, !reading_.remote ? 64 << 10 : (few ? 1 << 20 : 8 << 20));
     const bool in_parts = size.stored > (reading_.remote && !few ? reading_.room : part * count);
     const auto how = std::make_shared<arrow::dataset::ParquetFragmentScanOptions>();
     how->arrow_reader_properties->set_pre_buffer(false);
@@ -3346,7 +3354,7 @@ std::shared_ptr<arrow::DataType> CommonType(const std::shared_ptr<arrow::DataTyp
     const auto is_local = [](const arrow::DataType& type) {
       return type.id() == arrow::Type::TIMESTAMP && static_cast<const arrow::TimestampType&>(type).timezone().empty();
     };
-    return arrow::is_date(a->id()) && is_local(*b) ? b : arrow::is_date(b->id()) && is_local(*a) ? a : nullptr;
+    return arrow::is_date(a->id()) && is_local(*b) ? b : (arrow::is_date(b->id()) && is_local(*a) ? a : nullptr);
   }
   const auto type = (*merged)->type();
   for (const auto& given : {a, b}) {
@@ -3516,7 +3524,7 @@ Result<Fetched> ScanFiles(std::string uri, std::string_view format_name, const s
   std::string kind(format_name);
   if (kind.empty()) {
     const std::string name = NameOf(path).first;
-    kind = name.ends_with(".csv") || name.ends_with(".tsv") ? "csv" : name.ends_with(".arrow") || name.ends_with(".arrows") || name.ends_with(".feather") || name.ends_with(".ipc") ? "ipc" : "parquet";
+    kind = name.ends_with(".csv") || name.ends_with(".tsv") ? "csv" : (name.ends_with(".arrow") || name.ends_with(".arrows") || name.ends_with(".feather") || name.ends_with(".ipc") ? "ipc" : "parquet");
   }
   std::shared_ptr<arrow::dataset::FileFormat> format;
   const auto csv = std::make_shared<arrow::dataset::CsvFileFormat>();
@@ -3589,7 +3597,7 @@ Result<Fetched> ScanFiles(std::string uri, std::string_view format_name, const s
   std::copy_if(filter.begin(), filter.end(), std::back_inserter(by_place), [&](const auto& condition) { return places->GetFieldIndex(condition.first) >= 0; });
   ARROW_ASSIGN_OR_RAISE(const auto place, RowsWanted(by_place, *places));
   ARROW_ASSIGN_OR_RAISE(auto files, files_with(place));
-  const size_t at_once = static_cast<size_t>(!remote ? arrow::GetCpuThreadPoolCapacity() : turn->alone ? kFewFiles : kManyFiles);
+  const size_t at_once = static_cast<size_t>(!remote ? arrow::GetCpuThreadPoolCapacity() : (turn->alone ? kFewFiles : kManyFiles));
   ARROW_ASSIGN_OR_RAISE(const auto known, ColumnsOf(files, first, *places, kind == "csv", remote, at_once, turn, stop));
   std::string remark;
   if (known.answered < files.size()) {
@@ -3641,7 +3649,7 @@ Result<Fetched> ScanFiles(std::string uri, std::string_view format_name, const s
       .notes = std::make_shared<ScanNotes>(),
   };
   // Where a few rows are wanted, the first pieces have them. Otherwise memory says how many are read side by side.
-  const size_t readers = turn->alone || (few && !remote) ? 1 : !remote ? at_once : few ? kFewFiles : kManyFiles;
+  const size_t readers = turn->alone || (few && !remote) ? 1 : (!remote ? at_once : (few ? kFewFiles : kManyFiles));
   auto fetched = ReadFiles(reading, std::move(files), limits, readers, every_row);
   if (fetched.status().IsNotImplemented() && !filter.empty()) {
     return Status::Invalid("'filter' does not work on these files, perhaps because a column does not have the same type in all of them (", fetched.status().message(),
@@ -3841,7 +3849,11 @@ bool Has(simdjson::simdjson_result<dom::element> value, dom::element* out) {
   return value.get(*out) == simdjson::SUCCESS && !out->is_null();
 }
 
-enum class Arg { kMissing, kGiven, kWrong };
+enum class Arg {
+  kMissing,
+  kGiven,
+  kWrong
+};
 
 Arg StringArg(dom::element args, std::string_view key, std::string_view* out) {
   dom::element value;
@@ -4485,8 +4497,10 @@ class Server {
       if (target.own_limits != nullptr && *target.own_limits) return said;  // it is not this server's limit
       const int64_t bytes = target.granted != nullptr ? target.granted->load() : target.engine_bytes;  // 0 if another call has opened the database
       return said.substr(0, said.find('\n', full)) +
-             std::format(". This server gave DuckDB {} for this call: {}, less while other calls need memory, and 64 MB at least. "
-                         "It has no directory for temporary files. A statement that sorts, groups or joins fewer rows at a time needs less.", bytes > 0 ? HumanBytes(bytes) : "a share of its memory", most);
+             std::format(
+                 ". This server gave DuckDB {} for this call: {}, less while other calls need memory, and 64 MB at least. "
+                 "It has no directory for temporary files. A statement that sorts, groups or joins fewer rows at a time needs less.",
+                 bytes > 0 ? HumanBytes(bytes) : "a share of its memory", most);
     }
     if (SchemeOf(uri) == "sqlite" && said.find("out of memory") != std::string::npos) {
       return said + std::format(". This server gives SQLite {} for all that it does at one time. A database in memory counts as a whole: put less into it, or use a file",
@@ -4875,9 +4889,10 @@ class Server {
 
   static constexpr std::string_view kAsText = " What is text compares and sorts as text there, so 10 comes before 2: CAST it in the SQL, to DOUBLE or to a DECIMAL.";
   // Whoever saw such a table before saw text in it, and would write '10' for a number.
-  static constexpr std::string_view kAsDecimal = " Text that meets such a decimal in the SQL, a number in quotes or a column of text: where the two are compared or joined, the text "
-                                                 "becomes the decimal's type, and is rounded to that or refused. In a UNION the decimal becomes text. Write numbers without quotes, "
-                                                 "and CAST a column of text to DOUBLE or to a DECIMAL that holds its digits.";
+  static constexpr std::string_view kAsDecimal =
+      " Text that meets such a decimal in the SQL, a number in quotes or a column of text: where the two are compared or joined, the text "
+      "becomes the decimal's type, and is rounded to that or refused. In a UNION the decimal becomes text. Write numbers without quotes, "
+      "and CAST a column of text to DOUBLE or to a DECIMAL that holds its digits.";
 
   /// Runs SQL over tables that are behind handles, whatever sources they came from: this is how those are joined.
   ///
@@ -5004,7 +5019,8 @@ class Server {
       return ExecuteSql(*target, std::string(sql), {max_rows, config_.max_result_bytes}, call.stop);
     }();
     if (!fetched.ok()) return ToolError(call, WithEngineHint("duckdb://", *target, fetched.status().message(),
-                                                                "four times what the tables take, and at most half of --max-held-bytes and --max-result-bytes together. Tables with fewer rows or columns need less") + typed);
+                                                             "four times what the tables take, and at most half of --max-held-bytes and --max-result-bytes together. Tables with fewer rows or columns need less") +
+                                                  typed);
     target->opened.reset();
     target->share.reset();  // the database is closed, and the rows may need the memory
     tables.clear();
@@ -5381,8 +5397,10 @@ class Server {
     std::string summary = std::format("Wrote {} {} from {} into table {}{} ({}) of {}", Grouped(outcome->rows_written), outcome->rows_written == 1 ? "row" : "rows", id, within,
                                       options.table, options.mode, Redact(std::string(uri), uri));
     if (outcome->connections > 1) summary += std::format(", over {} connections", outcome->connections);
-    summary += outcome->staged ? ". It was written beside the table of that name, and took its place when it was complete."
-               : outcome->transactional ? ", in one transaction." : outcome->connections > 1 ? " and without a transaction." : ". The database did not offer a transaction.";
+    summary += outcome->staged            ? ". It was written beside the table of that name, and took its place when it was complete."
+               : outcome->transactional   ? ", in one transaction."
+               : outcome->connections > 1 ? " and without a transaction."
+                                          : ". The database did not offer a transaction.";
     summary += outcome->remark;
     if (outcome->truncated) summary += std::format(" The source has more: only the first {} rows were written (maxRows).", Grouped(options.max_rows));
     if (source->local && source->local->truncated) {
@@ -5471,7 +5489,13 @@ class Server {
 
   /// What a client gets besides the description of a table: nothing, its rows alone, or an envelope that says where they
   /// are. The rows of a small table can come with an envelope too.
-  enum class Route { kSummary, kInline, kSharedMemory, kFlightUds, kFlightTcp };
+  enum class Route {
+    kSummary,
+    kInline,
+    kSharedMemory,
+    kFlightUds,
+    kFlightTcp
+  };
 
   /// `text` as a part of an IRI. Characters that no IRI has are percent-encoded, and so are white space and those in `also`.
   static std::string ForIri(std::string_view text, std::string_view also = {}) {
@@ -5625,11 +5649,14 @@ class Server {
       text = std::format("{} {} in {} {} ({}), held as Arrow handle {} until {}.", Grouped(held->rows), held->rows == 1 ? "row" : "rows",
                          held->schema->num_fields(), held->schema->num_fields() == 1 ? "column" : "columns", HumanBytes(held->bytes), held->id,
                          Iso(lease.expires));
-      if (fetched.truncated) {
-        text += held->rows >= max_rows ? std::format(" The source has more: the result was cut at maxRows={}.", max_rows)
-                : fetched.no_memory    ? std::string(" The source has more: the result was cut here because the memory of this server is full."
-                                                        " The statement's changes remain; only its returned rows are incomplete.")
-                                       : std::format(" The source has more: the result was cut at this server's limit of {}.", HumanBytes(config_.max_result_bytes));
+      if (fetched.truncated && held->rows >= max_rows) {
+        text += std::format(" The source has more: the result was cut at maxRows={}.", max_rows);
+      } else if (fetched.truncated && fetched.no_memory) {
+        text +=
+            " The source has more: the result was cut here because the memory of this server is full."
+            " The statement's changes remain; only its returned rows are incomplete.";
+      } else if (fetched.truncated) {
+        text += std::format(" The source has more: the result was cut at this server's limit of {}.", HumanBytes(config_.max_result_bytes));
       }
       text += remark;
       std::string fields;
@@ -5669,9 +5696,9 @@ class Server {
       if (!rows.empty()) {
         text += "\nEvery row is in structuredContent.rows.";
       } else if (shown < held->rows) {
-        text += !no_room.ok() && route == Route::kSummary ? "\nThe other rows are not in this message, because the memory of this server is full."
+        text += !no_room.ok() && route == Route::kSummary        ? "\nThe other rows are not in this message, because the memory of this server is full."
                 : call.offer.present && route == Route::kSummary ? "\nThis client accepts no way of passing rows that this server has for it, and they are too long for this message."
-                                                               : "\nThe other rows are not in this message.";
+                                                                 : "\nThe other rows are not in this message.";
         text += " Pass the handle to a tool that accepts one";
         if (config_.handle_tickets && !FlightLocation().empty()) {
           text += std::format(", or read them all with Arrow Flight: DoGet at {} with the handle as the ticket", FlightLocation());
@@ -5833,7 +5860,7 @@ class Output {
   void SendAll(std::vector<std::string> members) {
     if (members.empty()) return;
     const std::lock_guard lock(mutex_);
-    for (bool first = true; std::string& member : members) {
+    for (bool first = true; auto& member : members) {
       Write(std::exchange(first, false) ? "[" : ",");
       Write(std::exchange(member, {}));
     }
@@ -5903,7 +5930,12 @@ class BatchAnswers {
 /// Reads newline-delimited messages, until the client closes the stream or a signal says to stop.
 class LineReader {
  public:
-  enum class Next { kLine, kTooLong, kEnd, kStopped };
+  enum class Next {
+    kLine,
+    kTooLong,
+    kEnd,
+    kStopped
+  };
 
   LineReader(int fd, int stop_fd, size_t max_line) : fd_(fd), stop_fd_(stop_fd), max_line_(max_line) {}
 
@@ -6148,8 +6180,11 @@ the rows are served from sealed shared memory and over Arrow Flight.
   --drain-seconds N        How long running calls and clients fetching rows may go on after the input has ended.
                            Default 30.
   --inline-threshold N     Results smaller than N bytes go to data-plane clients as plain rows. Default 32768.
+                           The larger of this and the client's applies.
   --max-result-bytes N     One result keeps at most about this much; the answer says when it was cut. Default 1.55 GiB.
+                           The batch that crosses it is cut, and partitions read side by side share it.
   --max-held-bytes N       All handles together keep at most this much; the oldest go first. Default 6.2 GiB.
+                           One result can have no more than this either.
   --memory-limit N         A budget in bytes for the process as a whole. 256 MiB of it are set aside for the process
                            itself. --max-held-bytes and --max-result-bytes have to fit into the rest, or the server
                            does not start. Where they are not given, they are worked out from the rest, four parts
