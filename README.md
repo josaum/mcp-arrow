@@ -11,7 +11,16 @@
 
 **Model Context Protocol (MCP) and Apache Arrow together — in TypeScript, Python (with a C++20 core), and a standalone C++23 ADBC/object-storage server.**
 
-**[Explore the Landing Page & Live Interactive Demo →](https://josaum.github.io/mcp-arrow/)** · **[Jump straight to the Wire Inspector →](https://josaum.github.io/mcp-arrow/#demo)**
+A table that a tool returns as JSON passes through the model's context: 5,000 embeddings of 1,024 floats are 104 million characters. Answered with a summary and a handle they are under 900, and the rows wait where a program can fetch them.
+
+| You want to | Go to |
+|---|---|
+| See it work without installing anything | The [live demo](https://josaum.github.io/mcp-arrow/), and its [wire inspector](https://josaum.github.io/mcp-arrow/#demo) |
+| Give a model your databases and files | [cpp/README.md](cpp/README.md): one C++ server for Linux, built from source |
+| Answer with handles from your own MCP server | [docs/data-plane.md](docs/data-plane.md), and [python/README.md](python/README.md) for the Python package |
+| Carry MCP messages themselves as Arrow | [Use the transport](#use-the-transport) in TypeScript, [python/README.md](python/README.md) in Python |
+| Read the wire format of handles | [docs/data-plane.md](docs/data-plane.md) |
+| Change the code | [AGENTS.md](AGENTS.md): how each package is set up and tested, and which document says what. For the server, [cpp/ARCHITECTURE.md](cpp/ARCHITECTURE.md) |
 
 Two ways to use it:
 
@@ -24,14 +33,19 @@ Uses MCP **2026-07-28** (and the **2025** handshake for older peers), the offici
 
 > **Note:** MCP specifies JSON-RPC text on the wire. Out-of-band handles keep standard JSON MCP; carrying MCP messages themselves as Arrow IPC is an experiment, so both ends must use this transport.
 
+**How to get it.** The TypeScript package is private, so it is not on npm: clone the repository, run `npm install`, and import from `src/arrow/` ([Run it locally](#run-it-locally)). The Python package is built from a checkout with `pip install ./python`, which takes a C++20 compiler, or comes as a wheel from a run of the "Build and test" workflow ([python/README.md](python/README.md#install)). The C++ server is built from source, on Linux ([cpp/README.md](cpp/README.md#build)).
+
 ## Components
 
-| Package | Stack | What it provides | Docs |
+| Where | Stack | What it provides | Docs |
 |---|---|---|---|
-| `src/arrow/` | TypeScript · Node 22+ & Browser | Arrow IPC codec, LZ4/Zstd, `ArrowTransport`, HTTP negotiation, Flight client, Node `DataPlane`, and the interactive wire inspector | [Below](#use-the-transport) |
-| `python/` | Python 3.11+ · C++20 core (PyArrow 27) | `DataPlane`, `DataClient`, `FlightServer`, ASGI HTTP middleware, `columns_in`/`columns_out` for Arrow, Polars, pandas, and DuckDB | [python/README.md](python/README.md) |
-| `cpp/` | C++23 · Linux (`arrow_mcp_server`) | Single-binary MCP server putting ADBC SQL databases (PostgreSQL, DuckDB, SQLite, MySQL, MSSQL, Databricks, Flight SQL) and S3/Azure/local Parquet, IPC & CSV behind Arrow handles | [cpp/README.md](cpp/README.md), [cpp/ARCHITECTURE.md](cpp/ARCHITECTURE.md) |
+| `package.json`, `src/`, `test/`, `examples/`, `index.html`: the TypeScript package is the top of the repository | TypeScript · Node 22+ & Browser | The library in `src/arrow/`: Arrow IPC codec, LZ4/Zstd, `ArrowTransport`, HTTP negotiation, Flight client and Node `DataPlane`. The page that GitHub Pages serves in the rest of `src/`, with the interactive wire inspector. It is not published to npm | [Below](#use-the-transport) |
+| `python/` | Python 3.11+ · C++20 core (PyArrow 27) | The package `mcp-arrow`, imported as `mcp_arrow`: `DataPlane`, `DataClient`, `FlightServer`, ASGI HTTP middleware, `columns_in`/`columns_out` for Arrow, Polars, pandas, and DuckDB | [python/README.md](python/README.md) |
+| `cpp/` | C++23 · Linux (`arrow_mcp_server`) | Single-binary MCP server putting ADBC SQL databases (PostgreSQL, DuckDB, SQLite, MySQL, MSSQL, Databricks, Flight SQL) and S3/Azure/local Parquet, IPC & CSV behind Arrow handles. MCP clients see it under the name `arrow-mcp-hyperplane` | [cpp/README.md](cpp/README.md), [cpp/ARCHITECTURE.md](cpp/ARCHITECTURE.md), [cpp/TOOLS.md](cpp/TOOLS.md) |
 | `docs/` | Specification & JSON Schema | Wire format, security checks, lease lifecycle, and measurements for out-of-band handles | [docs/data-plane.md](docs/data-plane.md) |
+| `.github/workflows/` | GitHub Actions | `build.yml` builds and tests all three on every push. `pages.yml` puts the page online from `main` | |
+
+The tests of one package start the examples of another, and the `$id` of the JSON Schema is its address in this repository on `main`. So these paths, and the name of the branch, do not move.
 
 ## Live demo
 
