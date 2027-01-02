@@ -66,7 +66,7 @@ Override with `ARROW_TARGETS` (JSON, in the bridge process env, e.g. via
 
 Other env: `MCP_ARROW_HOME`, `ARROW_FLIGHT_HOSTS` (default loopback),
 `ARROW_MAX_FETCH_BYTES`, `ARROW_LOCAL_MAX_ENTRIES`, `ARROW_LOCAL_MAX_BYTES`,
-`ARROW_INLINE_HANDLE_ROWS`. See `skills/arrow-dataplane/SKILL.md`.
+`ARROW_INLINE_HANDLE_ROWS`. See [skills/arrow-dataplane/SKILL.md](skills/arrow-dataplane/SKILL.md).
 
 ## Platform notes
 
