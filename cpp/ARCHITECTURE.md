@@ -104,6 +104,8 @@ The README's [Notes on the design](README.md#notes-on-the-design) lists further 
 
 ## Memory: one budget
 
+The requirements and the decisions behind this section are in [docs/specs/memory-limits.md](../docs/specs/memory-limits.md).
+
 `--max-held-bytes` and `--max-result-bytes` add up to one budget, which `BudgetPool` keeps. Two things count in it:
 
 - **What Arrow allocates through it**, which is what files are read into.

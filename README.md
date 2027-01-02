@@ -20,7 +20,9 @@ A table that a tool returns as JSON passes through the model's context: 5,000 em
 | Answer with handles from your own MCP server | [docs/data-plane.md](docs/data-plane.md), and [python/README.md](python/README.md) for the Python package |
 | Carry MCP messages themselves as Arrow | [Use the transport](#use-the-transport) in TypeScript, [python/README.md](python/README.md) in Python |
 | Read the wire format of handles | [docs/data-plane.md](docs/data-plane.md) |
-| Change the code | [AGENTS.md](AGENTS.md): how each package is set up and tested, and which document says what. For the server, [cpp/ARCHITECTURE.md](cpp/ARCHITECTURE.md) |
+| Change the code | [AGENTS.md](AGENTS.md): how each package is set up and tested, and which document says what. [CONTRIBUTING.md](CONTRIBUTING.md): branches, merging and releases. For the server, [cpp/ARCHITECTURE.md](cpp/ARCHITECTURE.md) |
+| See what changed for those who use it | [CHANGELOG.md](CHANGELOG.md) |
+| Report a security problem | [SECURITY.md](SECURITY.md) |
 
 Two ways to use it:
 
@@ -42,7 +44,7 @@ Uses MCP **2026-07-28** (and the **2025** handshake for older peers), the offici
 | `package.json`, `src/`, `test/`, `examples/`, `index.html`: the TypeScript package is the top of the repository | TypeScript · Node 22+ & Browser | The library in `src/arrow/`: Arrow IPC codec, LZ4/Zstd, `ArrowTransport`, HTTP negotiation, Flight client and Node `DataPlane`. The page that GitHub Pages serves in the rest of `src/`, with the interactive wire inspector. It is not published to npm | [Below](#use-the-transport) |
 | `python/` | Python 3.11+ · C++20 core (PyArrow 27) | The package `mcp-arrow`, imported as `mcp_arrow`: `DataPlane`, `DataClient`, `FlightServer`, ASGI HTTP middleware, `columns_in`/`columns_out` for Arrow, Polars, pandas, and DuckDB | [python/README.md](python/README.md) |
 | `cpp/` | C++23 · Linux (`arrow_mcp_server`) | Single-binary MCP server putting ADBC SQL databases (PostgreSQL, DuckDB, SQLite, MySQL, MSSQL, Databricks, Flight SQL) and S3/Azure/local Parquet, IPC & CSV behind Arrow handles. MCP clients see it under the name `arrow-mcp-hyperplane` | [cpp/README.md](cpp/README.md), [cpp/ARCHITECTURE.md](cpp/ARCHITECTURE.md), [cpp/TOOLS.md](cpp/TOOLS.md) |
-| `docs/` | Specification & JSON Schema | Wire format, security checks, lease lifecycle, and measurements for out-of-band handles | [docs/data-plane.md](docs/data-plane.md) |
+| `docs/` | Specification & JSON Schema | Wire format, security checks, lease lifecycle, and measurements for out-of-band handles. Specs of work that takes more than one pull request, and the faults of other projects that the code works around | [docs/data-plane.md](docs/data-plane.md), [docs/specs/](docs/specs/), [docs/upstream/](docs/upstream/) |
 | `.github/workflows/` | GitHub Actions | `build.yml` builds and tests all three on every push. `pages.yml` puts the page online from `main` | |
 
 The tests of one package start the examples of another, and the `$id` of the JSON Schema is its address in this repository on `main`. So these paths, and the name of the branch, do not move.
@@ -192,7 +194,7 @@ Columns are Int32, Float64, Bool, Dictionary (repetitive text) or Utf8View (othe
 - **Speed:** fetching 10,000 sample orders and adding up one column took about 23 ms as JSON, 40 ms as Arrow turned back into rows, and 1.7 ms as columns (Node 22, one machine; the [live demo](https://josaum.github.io/mcp-arrow/#benchmarks) measures yours). So Arrow without the column helpers is slower than JSON. At 100 rows JSON was fastest.
 - **Compression:** `lz4` or `zstd`, for tables. Both are always readable. Sending `zstd` from Node needs `enableZstd()`; browsers can only send `lz4`.
 - **Limits:** messages from other programs are bounded in wire size, in decompressed size, and in the size of the rows they turn into.
-- **Upstream bugs worked around:** apache-arrow (JS) 21.2.0 writes the compressed length where the format requires the uncompressed length, and PyArrow rejects the result (`src/arrow/compression.ts`). Arrow C++ 27's list-view to list cast writes one offset too few, and PyArrow 27's `nbytes` ends the process at a union without rows that was read from a file or a stream (`python/src/mcp_arrow/codec.py`). `toNodeHandler` in the MCP SDK reads bodies as text, which destroys binary requests (`src/arrow/node.ts`).
+- **Upstream bugs worked around:** apache-arrow (JS) 21.2.0 writes the compressed length where the format requires the uncompressed length, and PyArrow rejects the result (`src/arrow/compression.ts`). Arrow C++ 27's list-view to list cast writes one offset too few, and PyArrow 27's `nbytes` ends the process at a union without rows that was read from a file or a stream (`python/src/mcp_arrow/codec.py`). `toNodeHandler` in the MCP SDK reads bodies as text, which destroys binary requests (`src/arrow/node.ts`). [docs/upstream/](docs/upstream/) has the reports that are drafted for the other projects, and says what holds each workaround.
 
 ## License
 

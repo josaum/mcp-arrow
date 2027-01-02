@@ -1,14 +1,15 @@
 # Working in this repository
 
-Three packages in one repository, tested against each other. CI (`.github/workflows/build.yml`) tests all of them on every push, and `pages.yml` puts the site online from `main`.
+Three packages in one repository, tested against each other. CI (`.github/workflows/build.yml`) tests all of them on every push, and `pages.yml` puts the site online from `main`. Branches, commits, merging, versions and releases are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 | Where | What it is | Set up | Test |
 |---|---|---|---|
 | `package.json`, `src/`, `test/`, `examples/`, `index.html` | The TypeScript package: the Arrow transport and the Node data plane (`src/arrow/`), and the site (the rest of `src/`) | `npm ci` | `PYTHON=python npx vitest run`, then `npm run build`, which also checks the types |
 | `python/` | The `mcp-arrow` package. Its core, `_core.cpp`, is compiled against the Arrow inside pyarrow | `pip install "./python[dev]"`, and again after any change under `python/src`: the tests of all three packages import the installed copy | `python -m pytest python/tests` |
 | `cpp/` | `arrow_mcp_server`, for Linux | [The verify skill](.claude/skills/verify/SKILL.md): how to build it, start it and drive it | `ctest --test-dir cpp/build`, then `python -m pytest cpp/tests -n 4 --dist loadfile`. `ARROW_MCP_SERVER=<binary>` tests another build |
-| `docs/` | The wire format of handles, and its JSON Schema, which two test suites read | | |
+| `docs/` | The wire format of handles, and its JSON Schema, which two test suites read. Specs in `docs/specs/`, faults of other projects in `docs/upstream/` | | |
 | everywhere | What the documents say | | `python3 scripts/check_docs.py` |
+| everywhere | What the job `lint` of CI checks | `npm ci`, for the check of the types | `uvx pre-commit@4.7.0 run --all-files`, before a push |
 
 ## Reviewing a pull request
 
@@ -22,7 +23,10 @@ Three packages in one repository, tested against each other. CI (`.github/workfl
 
 - its tests pass, and a change in behaviour has a test that was seen to fail without it;
 - for `cpp/`, the server was driven by hand as the verify skill shows, and not only tested;
-- the documents say what the code now does, in the same commit, and `python3 scripts/check_docs.py` passes.
+- the documents say what the code now does, in the same commit, and `python3 scripts/check_docs.py` passes;
+- a change that a user or an operator would notice has its line in `CHANGELOG.md` under "Unreleased";
+- the body of the pull request follows `.github/PULL_REQUEST_TEMPLATE.md`, which GitHub fills in only in the browser;
+- what it leaves undone is a GitHub issue, and the pull request that does it says `Closes #N`.
 
 A rule of access (`--allow`, what SQL may reach, who can fetch a handle) and a limit on memory, size or time are for the owner to decide. Say so in the pull request, and leave the thread open for him.
 
@@ -37,8 +41,15 @@ A rule of access (`--allow`, what SQL may reach, who can fetch a handle) and a l
 | A version that is needed (Arrow, pyarrow, Python, Node, MCP) | `README.md`, `cpp/README.md`, `python/README.md` |
 | What CI runs and what it requires | `cpp/README.md`, "Tested". How to read a run is in the verify skill |
 | How the server works inside, a decision and what it costs | `cpp/ARCHITECTURE.md` |
-| What an operator has to know before a model uses the server | `cpp/README.md`, "Before you give it to a model" |
+| What an operator has to know before a model uses the server | `cpp/README.md`, "Before you give it to a model", and `SECURITY.md` if what the server withstands changed |
+| Work that takes more than one pull request, or a decision of the owner | A spec: `docs/specs/README.md` says how |
+| A fault of another project that the code works around | `docs/upstream/` |
 | Anything that the top of `README.md` says in short | also `src/ui/Landing.tsx`, which is the page at josaum.github.io/mcp-arrow |
+
+## Writing code
+
+- The code keeps the line breaks of its authors. Do not run `ruff format`, Black or Prettier, and do not wrap again the lines that you did not change. C++ is formatted by the hooks, which leave line breaks alone.
+- A pytest fixture that is imported from another test file needs `# noqa: F401` on the import and `# noqa: F811` on each test that takes it. A reason goes after ` - `, as in `# noqa: F401 - a fixture`: after a second colon Ruff ignores the whole comment.
 
 ## Writing documents
 
