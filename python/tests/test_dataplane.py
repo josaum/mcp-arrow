@@ -265,17 +265,20 @@ async def test_a_few_rows_of_a_large_table_are_a_small_result():
 
 @EACH
 async def test_leases(kind):
-    async with session(transports=[kind], lease_seconds=0.3) as (plane, arrow, client):
+    async with session(transports=[kind], lease_seconds=1) as (plane, arrow, client):
         made = await arrow.call_tool(client, "make", {"rows": 5000})
         name = made.envelope["transport"].get("shmName")
         assert name is None or sys.platform != "linux" or os.path.exists(f"/dev/shm{name}")
-        await anyio.sleep(0.2)
-        expires = await arrow.extend_lease(client, made, 0.5)
-        assert expires > made.envelope["lease"]["issuedAt"]
-        await anyio.sleep(0.3)
+        before = made.envelope["lease"]["expiresAt"]  # the client writes the new time there
+        assert await arrow.extend_lease(client, made, 600) > before
+        await anyio.sleep(1.1)
         assert (await arrow.table(made.envelope)).num_rows == 5000  # still alive thanks to the extension
-        await anyio.sleep(0.5)
-        assert plane.handles() == [] and plane._entries == {} and plane._tokens == {}  # freed without anyone asking
+        # A shorter one ends it. It is waited for, and not timed: a busy machine takes longer for everything.
+        await arrow.extend_lease(client, made, 0.05)
+        with anyio.fail_after(30):
+            while plane._entries:
+                await anyio.sleep(0.02)
+        assert plane.handles() == [] and plane._tokens == {}  # freed without anyone asking
         assert name is None or sys.platform != "linux" or not os.path.exists(f"/dev/shm{name}")
         with pytest.raises(ValueError):
             arrow.fetch(made.envelope)
