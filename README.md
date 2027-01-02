@@ -64,6 +64,16 @@ Visit **[josaum.github.io/mcp-arrow](https://josaum.github.io/mcp-arrow/)** to t
 
 ## Install and quick start
 
+### Run `leio-sql` with `uvx` (no clone needed)
+
+Requires [uv](https://docs.astral.sh/uv/) and a C++ compiler:
+
+```bash
+uvx --from "mcp-arrow[leio] @ git+https://github.com/josaum/mcp-arrow#subdirectory=python" leio-sql --where
+```
+
+See [integrations/leio-code/README.md](integrations/leio-code/README.md#set-up) to wire `leio-sql` into Claude Code or any MCP client, set `LEIO_REPO`, and query Lean 4 tables.
+
 ### Python package (`mcp-arrow`)
 
 Needs Python 3.11+ and [uv](https://docs.astral.sh/uv/) (plus a C++20 compiler when building from source; prebuilt wheels are attached to GitHub Releases and runs of "Build and test"):
@@ -105,7 +115,6 @@ PYTHON=python uv run npm test                            # also tests against th
 ### C++23 server and integrations
 
 - **C++23 ADBC and object-storage server (`arrow_mcp_server`):** Linux only, built from source against Apache Arrow C++ 27 and ADBC 25. See [Build](cpp/README.md#build) for system packages, CMake/Ninja, and `dbc` drivers, and [Connect a client](cpp/README.md#connect-a-client) for MCP client configuration with `--allow` and `--memory-limit`.
-- **Codebase SQL (`leio-sql`):** starts in one line with [uv](https://docs.astral.sh/uv/) and a C++ compiler (no clone needed). See [integrations/leio-code/README.md](integrations/leio-code/README.md#set-up) for the setup command, other MCP clients, `LEIO_REPO`, prebuilding with `leio-sql --where`, and Lean 4 tables.
 - **Qwen Code data-plane bridge (`integrations/qwen-code`):** requires Node 22+ and root `npm install` completed first. See [integrations/qwen-code/README.md](integrations/qwen-code/README.md#install) to link the extension and configure `ARROW_TARGETS`.
 
 ## Handles: large tables without large messages
