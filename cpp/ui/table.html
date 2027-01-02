@@ -203,6 +203,8 @@
     const block = blocks.find((one) => one !== null && typeof one === "object" && one.type === "text" && typeof one.text === "string");
     if (result.isError === true) return say(block === undefined ? "The call failed." : block.text, true);
     const described = result.structuredContent;
+    const meta = result._meta !== null && typeof result._meta === "object" ? result._meta[PREVIEW] : undefined;
+    const remark = meta !== null && typeof meta === "object" && typeof meta.remark === "string" ? meta.remark : "";
     if (described === null || typeof described !== "object" || !Array.isArray(described.columns)) return say("This answer has no table.");
     const columns = described.columns.map((column) => {
       const given = column !== null && typeof column === "object" ? column : {};
@@ -210,7 +212,8 @@
     });
     if (columns.length === 0) {
       const changed = described.rowsAffected;
-      return say(Number.isSafeInteger(changed) ? "The statement ran and changed " + counted(changed, "row") + ". It returned no table." : "The statement ran. It returned no table.");
+      const ran = Number.isSafeInteger(changed) ? "The statement ran and changed " + counted(changed, "row") + "." : "The statement ran.";
+      return say(ran + " " + (remark || "It returned no table."));
     }
 
     const names = document.createElement("tr");
@@ -228,7 +231,6 @@
     }
     head.append(names);
 
-    const meta = result._meta !== null && typeof result._meta === "object" ? result._meta[PREVIEW] : undefined;
     const rows = meta !== null && typeof meta === "object" && Array.isArray(meta.rows) ? meta.rows.filter(Array.isArray) : [];
     for (const row of rows) {
       const line = document.createElement("tr");
@@ -248,6 +250,7 @@
     if (rows.length === 0 && total > 0) text += " The rows are not in this answer.";
     else if (rows.length < total) text += rows.length === 1 ? " This is the first." : " These are the first " + rows.length.toLocaleString(locale) + ".";
     if (described.truncated === true) text += " The source has more rows: the result was cut.";
+    if (remark !== "") text += " " + remark; // what else the answer says of these rows
     say(text);
   }
 

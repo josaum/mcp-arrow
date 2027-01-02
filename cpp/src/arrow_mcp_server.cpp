@@ -5804,10 +5804,15 @@ class Server {
     // ---- content: what the model reads in place of the data
     std::string text;
     std::string page_rows;  // the rows that the text shows, as a JSON list of lists. Empty where there is no table, or no page
+    // What the text says of the result beyond its numbers, for the page too: that a table it was made of was cut, that a
+    // driver rounded, that the rows of a change cannot be shown. A person would take a part for the whole without it.
+    std::string beside;
     if (held->schema->num_fields() == 0) {
       text = fetched.rows_affected >= 0 ? std::format("The statement ran and changed {} rows.", Grouped(fetched.rows_affected)) : std::string("The statement ran.");
-      text += fetched.lost.empty() ? " It returned no table." : std::format(" What it changed stays changed, but the rows it returned cannot be shown: {}", fetched.lost);
-      text += remark;
+      std::string said = fetched.lost.empty() ? std::string(" It returned no table.") : std::format(" What it changed stays changed, but the rows it returned cannot be shown: {}", fetched.lost);
+      said += remark;
+      text += said;
+      if (!fetched.lost.empty() || !remark.empty()) beside = std::move(said);
     } else {
       text = std::format("{} {} in {} {} ({}), held as Arrow handle {} until {}.", Grouped(held->rows), held->rows == 1 ? "row" : "rows",
                          held->schema->num_fields(), held->schema->num_fields() == 1 ? "column" : "columns", HumanBytes(held->bytes), held->id,
@@ -5822,6 +5827,7 @@ class Server {
         text += std::format(" The source has more: the result was cut at this server's limit of {}.", HumanBytes(config_.max_result_bytes));
       }
       text += remark;
+      beside = remark;
       std::string fields;
       for (int i = 0; i < held->schema->num_fields(); ++i) {
         if (i > 0) fields += ", ";
@@ -5947,15 +5953,25 @@ class Server {
     // ---- _meta: what a host reads and a model does not. The rows of the text for the page of a client that shows pages:
     // a page that read them out of the text could be told by the name of a column where the rows begin. And where the
     // bytes are: this server's own sockets, tokens and signed tickets appear only here.
-    FastJsonWriter meta(page_rows.size() + 1024);
-    if (!page_rows.empty()) {
+    FastJsonWriter meta(page_rows.size() + beside.size() + 1024);
+    const size_t said_from = call.pages ? beside.find_first_not_of(' ') : std::string::npos;
+    const bool previewed = !page_rows.empty() || said_from != std::string::npos;
+    if (previewed) {
       meta.WriteKey(kPreviewMeta);
-      meta.WriteRaw("{\"rows\":");
-      meta.WriteRaw(page_rows);
+      meta.WriteByte('{');
+      if (!page_rows.empty()) {
+        meta.WriteRaw("\"rows\":");
+        meta.WriteRaw(page_rows);
+      }
+      if (said_from != std::string::npos) {
+        if (!page_rows.empty()) meta.WriteByte(',');
+        meta.WriteRaw("\"remark\":");
+        meta.WriteJsonString(std::string_view(beside).substr(said_from));
+      }
       meta.WriteByte('}');
     }
     if (route != Route::kSummary && route != Route::kInline) {
-      if (!page_rows.empty()) meta.WriteByte(',');
+      if (previewed) meta.WriteByte(',');
       meta.WriteKey(kExt);
       WriteEnvelope(meta, *held, lease, route);
     }

@@ -336,11 +336,30 @@ describe('R3: the page shows the result that it was opened for', () => {
     expect(await shown.table()).toEqual({ head: ['i : int64', 'label : string'], rows: [] });
     expect(await shown.status()).toBe('8 rows in 2 columns. The rows are not in this answer.');
     await shown.result(await server.sql('select 1 as one where 1 = 0'));
-    expect(await shown.status()).toBe('0 rows in 1 column.');
+    expect(await shown.status()).toBe('0 rows in 1 column. SQLite has no types for its columns, and without rows they all read as int64.');
     await shown.result(await server.sql(EIGHT, { maxRows: 3 }));
     expect((await shown.table()).rows).toHaveLength(3);
     expect(await shown.status()).toBe('3 rows in 2 columns. The source has more rows: the result was cut.');
     await shown.clean();
+  });
+
+  it('says what the answer says of its rows beyond their number', async () => {
+    // A sum over a table that was cut: one row, which is not cut itself. Without the remark it would look like the whole sum.
+    const shown = await show();
+    const cut = await server.sql(EIGHT, { maxRows: 3 });
+    const summed = await server.call('query_handles', { tables: { t: cut.structuredContent.handleId }, sql: 'select count(*) as n from t' });
+    await shown.result(summed);
+    expect(await shown.status()).toBe("1 row in 1 column. 't' does not have all rows of its source: it was cut when it was made.");
+    // A change whose rows make no table. The answer says that it returned rows, so the page does not say that there were none.
+    const lost = 'What it changed stays changed, but the rows it returned cannot be shown: they are not UTF8';
+    await shown.result({ ...summed, structuredContent: { columns: [], rowsAffected: 10 }, _meta: { 'io.github.josaum/arrow-preview': { remark: lost } } });
+    expect(await shown.status()).toBe(`The statement ran and changed 10 rows. ${lost}`);
+    // A remark that is no text is not shown, and one with markup is shown as its characters.
+    await shown.result({ ...summed, _meta: { ...summed._meta, 'io.github.josaum/arrow-preview': { rows: [[3]], remark: { toString: 1 } } } });
+    expect(await shown.status()).toBe('1 row in 1 column.');
+    await shown.result({ ...summed, _meta: { ...summed._meta, 'io.github.josaum/arrow-preview': { rows: [[3]], remark: '<img src=x onerror=alert(1)>' } } });
+    expect(await shown.status()).toBe('1 row in 1 column. <img src=x onerror=alert(1)>');
+    expect(shown.errors).toEqual([]);
   });
 
   it('shows every kind of value as what the answer has', async () => {
@@ -513,7 +532,7 @@ describe('R1: the page asks no other site for anything', () => {
     // A host that gives the page its own origin, which no host should. The page's own policy still holds.
     const shown = await show({}, { sandbox: 'allow-scripts allow-same-origin allow-forms allow-popups' });
     // First, that this test would see a request: a frame beside the page, which has no policy, asks for something.
-    // The addresses are of https, as in a host: there a page is of https, and what it asked of http would be refused without any policy.
+    // The addresses are of https: where a host is served over https, a browser refuses a frame or a script of http whatever the policy.
     await shown.page.evaluate(() => window.host.stranger('await fetch("https://other.test/from-a-stranger").catch(() => {})'));
     expect(shown.requests).toEqual([HOST, 'https://other.test/from-a-stranger']);
 

@@ -4,6 +4,7 @@ What the page does with an answer is tested in a browser, in cpp/tests/view. doc
 """
 
 import json
+import sqlite3
 import re
 import subprocess
 from pathlib import Path
@@ -268,7 +269,7 @@ def test_an_answer_has_its_rows_for_the_page(start, tmp_path, version):
     none = server.ok("query_database", {"uri": "sqlite://", "sql": EIGHT, "previewRows": 0}, **options)
     assert none["_meta"][PREVIEW] == {"rows": []} and "rows:" not in text_of(none)
     empty = server.ok("query_database", {"uri": "sqlite://", "sql": "select 1 as one where 1 = 0"}, **options)
-    assert empty["_meta"][PREVIEW] == {"rows": []} and empty["structuredContent"]["rowCount"] == 0
+    assert empty["_meta"][PREVIEW] == {"rows": [], "remark": "SQLite has no types for its columns, and without rows they all read as int64."} and empty["structuredContent"]["rowCount"] == 0
 
     # The other two tools that answer with a table.
     (tmp_path / "t.csv").write_text("a,b\n1,x\n2,y\n")
@@ -276,6 +277,24 @@ def test_an_answer_has_its_rows_for_the_page(start, tmp_path, version):
     assert scanned["_meta"][PREVIEW]["rows"] == [[1, "x"], [2, "y"]] == rows_of(text_of(scanned))
     joined = server.ok("query_handles", {"tables": {"t": scanned["structuredContent"]["handleId"]}, "sql": "select max(a) as most, count(*) as all_of_them from t"}, **options)
     assert joined["_meta"][PREVIEW]["rows"] == [[2, 2]] == rows_of(text_of(joined))
+
+    # What the text says of a result beyond its rows is there for the page too: the largest of a table that was cut looks like the largest of all without it.
+    cut = server.ok("scan_object_storage", {"uri": str(tmp_path / "t.csv"), "maxRows": 1}, **options)
+    summed = server.ok("query_handles", {"tables": {"t": cut["structuredContent"]["handleId"]}, "sql": "select max(a) as most from t"}, **options)
+    assert summed["structuredContent"]["truncated"] is False and summed["_meta"][PREVIEW]["rows"] == [[1]]
+    assert summed["_meta"][PREVIEW]["remark"] == "'t' does not have all rows of its source: it was cut when it was made."
+    assert " " + summed["_meta"][PREVIEW]["remark"] in text_of(summed) and set(summed["_meta"][PREVIEW]) == {"rows", "remark"}
+    assert "remark" not in cut["_meta"][PREVIEW] and "remark" not in joined["_meta"][PREVIEW]
+
+    # A change whose rows make no table: it returned rows, and the page would otherwise say that it returned none.
+    loose = tmp_path / "loose.db"
+    with sqlite3.connect(loose) as connection:
+        connection.execute("create table t (note)")
+    returned = "with recursive n(i) as (select 0 union all select i + 1 from n limit 10) insert into t select cast(x'ff' as text) from n returning note"
+    lost = server.ok("query_database", {"uri": f"sqlite:///{loose}", "sql": returned}, **options)
+    said = lost["_meta"][PREVIEW]["remark"]
+    assert said.startswith("What it changed stays changed, but the rows it returned cannot be shown: ") and "UTF8" in said
+    assert lost["structuredContent"]["columns"] == [] and " " + said in text_of(lost) and set(lost["_meta"][PREVIEW]) == {"remark"}
 
     # Nothing for the page where there is no table: a statement that returns none, a refusal, and the tools that have no page.
     made = server.ok("query_database", {"uri": "sqlite://", "sql": "create table t (a)"}, **options)
