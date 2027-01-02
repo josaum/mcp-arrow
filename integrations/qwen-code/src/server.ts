@@ -117,7 +117,7 @@ const NON_NUMERIC_IDS = new Set([
   arrow.Type.Utf8, arrow.Type.LargeUtf8, arrow.Type.Utf8View, arrow.Type.Bool,
   arrow.Type.Binary, arrow.Type.LargeBinary, arrow.Type.FixedSizeBinary,
   arrow.Type.Struct, arrow.Type.List, arrow.Type.LargeList, arrow.Type.FixedSizeList,
-  arrow.Type.Map, arrow.Type.Null, arrow.Type.Dictionary,
+  arrow.Type.Map, arrow.Type.Null,
 ].filter(v => v !== undefined));
 
 const errResult = (text: string) => ({ content: [{ type: 'text', text }], isError: true as const });
@@ -226,7 +226,11 @@ function schemaOf(table: any) {
   return table.schema.fields.map((f: any) => ({ name: f.name, arrowType: String(f.type), nullable: f.nullable }));
 }
 
-function summarize(entry: LocalEntry, clean: any) {
+// How much of a target's own text goes on beside the bridge's summary. A target says there what its result does
+// not show: that a source was cut, that a type was guessed.
+const SAID_MAX_CHARS = 2000;
+
+function summarize(entry: LocalEntry, clean: any, rowsKey = 'rows') {
   const fields = entry.columns.map(f => `${f.name}: ${f.arrowType}`).join(', ');
   let preview = '';
   try {
@@ -235,10 +239,12 @@ function summarize(entry: LocalEntry, clean: any) {
         : typeof v === 'string' && v.length > 40 ? `${v.slice(0, 37)}...` : v,
     ).slice(0, 800);
   } catch { preview = '(preview unavailable)'; }
-  const firstLine = typeof clean?.content?.[0]?.text === 'string' ? clean.content[0].text.split('\n')[0].slice(0, 200) : '';
+  const all = (clean?.content ?? []).map((c: any) => (typeof c?.text === 'string' ? c.text : '')).filter(Boolean).join('\n');
+  const said = all.length <= SAID_MAX_CHARS ? all
+    : `${all.slice(0, SAID_MAX_CHARS)}\n[The target's text went on: ${all.length} characters, of which the first ${SAID_MAX_CHARS} are above.]`;
   const text = [
-    firstLine,
-    `${entry.table.numRows} rows x ${entry.table.numCols} columns (~${(entry.bytes / 1e6).toFixed(2)} MB) held by the bridge as ${entry.id}. The rows are not in this message.`,
+    said,
+    `${entry.table.numRows} rows x ${entry.table.numCols} columns (~${(entry.bytes / 1e6).toFixed(2)} MB) held by the bridge as ${entry.id}. The rows are not in this message, also where the target's text above points to them: ask arrow_head or arrow_slice.`,
     `Schema: [${fields.length > 600 ? fields.slice(0, 597) + '...' : fields}]`,
     `First rows: ${preview}`,
     entry.remoteLive
@@ -250,7 +256,7 @@ function summarize(entry: LocalEntry, clean: any) {
   // 'rows'; a small payload under a custom key would pass through.
   const kept: Record<string, unknown> = {};
   for (const [k, v] of Object.entries((clean?.structuredContent ?? {}) as Record<string, unknown>)) {
-    if (k === 'rows') continue;
+    if (k === 'rows' || k === rowsKey) continue;
     try { if (JSON.stringify(v).length <= 2048) kept[k] = v; } catch { /* unserializable: drop */ }
   }
   return {
@@ -295,6 +301,16 @@ async function forward(targetName: string, toolName: string, args: any) {
     const why = fetchError ? `the out-of-band fetch failed (${fetchError?.message ?? fetchError})` : 'the server returned no rows';
     return errResult(`${targetName}__${toolName}: the server returned a handle but ${why}. No rows are available; retry or check the target's transport.`);
   }
+  // Rows that the target sent in the message under a key of its own are rows all the same: the widest list of
+  // objects in the result is taken for them.
+  let rowsKey = 'rows';
+  if (!table && !found.handle) {
+    let most = 0;
+    for (const [k, v] of Object.entries((result.structuredContent ?? {}) as Record<string, unknown>)) {
+      if (Array.isArray(v) && v.length > most && v.every(r => r !== null && typeof r === 'object' && !Array.isArray(r))) { rowsKey = k; most = v.length; }
+    }
+    if (most) { try { table = await dataClient.table(result, rowsKey); } catch (e) { log(`the rows under ${rowsKey} of ${toolName} are no table:`, e); } }
+  }
   const clean: any = { ...result };
   if (clean._meta) {
     const m = { ...clean._meta };
@@ -302,8 +318,10 @@ async function forward(targetName: string, toolName: string, args: any) {
     delete m[dp.INPUTS_META];
     clean._meta = Object.keys(m).length ? m : undefined;
   }
-  if (table && table.numRows > 0 && (found.handle || bigInline(result, table))) {
-    return summarize(storeLocal(targetName, found, table), clean);
+  // A table that came with a handle is kept whatever its size, also an empty one: the model could not use the
+  // server's own id with arrow_* tools, and nothing would release it.
+  if (table && (found.handle || (table.numRows > 0 && bigInline(result, table)))) {
+    return summarize(storeLocal(targetName, found, table), clean, rowsKey);
   }
   return clean;
 }
@@ -370,6 +388,15 @@ async function connectTarget(spec: TargetSpec) {
     // environment, not over the bridge's full process.env.
     ...(spec.env ? { env: { ...getDefaultEnvironment(), ...spec.env } } : {}),
     stderr: 'pipe',
+  });
+  // What the target writes there is read, or the pipe fills and a target that waits to write its log answers no
+  // more. It goes on to the bridge's own error output, a line at a time, under the target's name.
+  let rest = '';
+  transport.stderr?.on('data', (chunk: Buffer) => {
+    const lines = (rest + chunk.toString('utf8')).split('\n');
+    rest = lines.pop() ?? '';
+    if (rest.length > 8192) { lines.push(rest); rest = ''; }
+    for (const line of lines) if (line.trim()) log(`${spec.name}: ${line.length > 2000 ? line.slice(0, 2000) + ' ...' : line}`);
   });
   const client = new Client({ name: 'qwen-arrow-bridge', version: '0.1.0' }, { extensions: [dataClient] });
   await client.connect(transport);
@@ -460,16 +487,33 @@ server.registerTool('arrow_stats', {
     if (!col) return errResult(`unknown column: ${name}`);
     // nullCount is a cached, offset-aware popcount of the validity bitmap.
     const nulls = col.nullCount;
-    if (NON_NUMERIC_IDS.has(col.typeId)) {
+    // A dictionary has the type of its values: numbers behind one are numbers.
+    const typeId = col.type?.typeId === arrow.Type.Dictionary ? col.type.dictionary?.typeId : col.type?.typeId;
+    if (NON_NUMERIC_IDS.has(typeId)) {
       out.push({ column: name, count: col.length, nulls, numeric: 0 });
       continue;
     }
+    // 64-bit integers are added up as they are. As a double, 9007199254740993 would be 9007199254740992.
     let numeric = 0, min = Infinity, max = -Infinity, sum = 0;
+    let whole = 0, least = 0n, most = 0n, total = 0n;
     for (let i = 0; i < col.length; i++) {
       const v = col.get(i);
       if (v === null || v === undefined) continue;
-      const num = typeof v === 'bigint' ? Number(v) : typeof v === 'number' ? v : NaN;
+      if (typeof v === 'bigint') {
+        if (!whole || v < least) least = v;
+        if (!whole || v > most) most = v;
+        total += v;
+        whole++;
+        continue;
+      }
+      const num = typeof v === 'number' ? v : NaN;
       if (Number.isFinite(num)) { numeric++; if (num < min) min = num; if (num > max) max = num; sum += num; }
+    }
+    if (whole) {
+      // What a double holds exactly is a number in the answer, and the rest is text, as arrow_head writes it.
+      const exact = (v: bigint) => (v >= BigInt(Number.MIN_SAFE_INTEGER) && v <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(v) : v.toString());
+      out.push({ column: name, count: col.length, nulls, numeric: whole, min: exact(least), max: exact(most), sum: exact(total), mean: Number(total) / whole });
+      continue;
     }
     out.push({ column: name, count: col.length, nulls, numeric, ...(numeric ? { min, max, sum, mean: sum / numeric } : {}) });
   }

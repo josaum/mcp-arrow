@@ -21,7 +21,8 @@ function bridge(env: Record<string, string> = {}) {
     waiting.get(message.id)?.({ message, bytes: Buffer.byteLength(line) });
     waiting.delete(message.id);
   });
-  child.stderr.resume();
+  const said: string[] = [];
+  createInterface({ input: child.stderr }).on('line', (line) => said.push(line));
   const ask = (method: string, params: unknown = {}) => new Promise<{ message: any; bytes: number }>((resolve) => {
     waiting.set(++id, resolve);
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
@@ -33,14 +34,14 @@ function bridge(env: Record<string, string> = {}) {
   };
   const ended = new Promise<number | null>((resolve) => child.once('exit', resolve));
   return {
-    child, call, notJson, ended,
+    child, call, notJson, said, ended,
     /** The handshake, and then the tools once the target has been mirrored. */
-    async start(): Promise<string[]> {
+    async start(tool = 'orders__orders'): Promise<string[]> {
       await ask('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
       child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
       for (let tries = 0; tries < 200; tries++) {
         const names: string[] = ((await ask('tools/list')).message.result?.tools ?? []).map((tool: any) => tool.name);
-        if (names.includes('orders__orders')) return names;
+        if (names.includes(tool)) return names;
         await new Promise((r) => setTimeout(r, 100));
       }
       throw new Error('the target was not mirrored');
@@ -50,6 +51,12 @@ function bridge(env: Record<string, string> = {}) {
 }
 
 const text = (answer: Answer) => answer.content?.[0]?.text ?? '';
+const linux = process.platform === 'linux';
+/** The bridge with test/qwen-target.ts as its one target, named odd. */
+const odd = (env: Record<string, string> = {}) => bridge({
+  ARROW_TARGETS: JSON.stringify([{ name: 'odd', command: process.execPath, args: ['--import', 'tsx', 'test/qwen-target.ts'], cwd: process.cwd() }]),
+  ARROW_EXPORT_DIR: join(scratch, 'odd'), ...env,
+});
 const scratch = mkdtempSync(join(tmpdir(), 'qwen-bridge-'));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
@@ -153,6 +160,55 @@ describe('the bridge for Qwen Code', { timeout: 60_000 }, () => {
       expect(readFileSync(join(root, 'orders.json'), 'utf8').startsWith('[{')).toBe(true);
       expect((await b.call('arrow_export', { handle: 'ah_1', path: 'orders.json', format: 'csv', overwrite: true })).isError).toBeUndefined();
       expect(readFileSync(join(root, 'orders.json'), 'utf8').startsWith('order_id,')).toBe(true);
+    } finally { await b.stop(); }
+  });
+
+  it('keeps what a target says beside its rows, and keeps large rows under any key out of the answer', async () => {
+    const b = odd();
+    try {
+      await b.start('odd__warned');
+      // The remark is past the 200th character of the first line, and there is a second line.
+      const warned = await b.call('odd__warned');
+      expect(text(warned)).toContain('does not have all rows of its source: it was cut when it was made.');
+      expect(text(warned)).toContain('And the prices are from yesterday.');
+      expect(text(warned)).toContain('held by the bridge as ah_1');
+      // Rows that the tool keeps under a key of its own are rows all the same.
+      const keyed = await b.call('odd__keyed', { rows: 5000 });
+      expect(keyed.bytes).toBeLessThan(4000);
+      expect(keyed.structuredContent).toMatchObject({ localHandle: 'ah_2', rowCount: 5000, remoteLive: false, source: 'sample' });
+      expect(keyed.structuredContent.orders).toBeUndefined();
+      expect((await b.call('arrow_slice', { handle: 'ah_2', offset: 4999, columns: ['order_id'] })).structuredContent.rows).toEqual([{ order_id: 45_000 }]);
+      // And a few of them stay where they were.
+      const few = await b.call('odd__keyed', { rows: 3 });
+      expect(few.structuredContent.orders).toHaveLength(3);
+      expect(few.structuredContent.localHandle).toBeUndefined();
+    } finally { await b.stop(); }
+  });
+
+  // A pipe that nobody reads fills up, and a target that waits to write its log answers no more.
+  it('reads what a target writes to its error output, and passes it on to its own', async () => {
+    const b = odd();
+    try {
+      await b.start('odd__noisy');
+      for (let round = 0; round < 3; round++) expect(text(await b.call('odd__noisy'))).toBe('said a lot');
+      for (let tries = 0; tries < 50 && b.said.filter((line) => line.includes('a warning for its operator')).length < 3; tries++) await new Promise((r) => setTimeout(r, 100));
+      expect(b.said.filter((line) => line === '[arrow-bridge] odd: the target has a warning for its operator')).toHaveLength(3);
+    } finally { await b.stop(); }
+  });
+
+  // The types are Arrow's only when the table comes out of band, which the TypeScript server does on Linux.
+  it.skipIf(!linux)('counts numbers behind a dictionary, and adds integers up exactly', async () => {
+    const b = odd();
+    try {
+      await b.start('odd__typed');
+      await b.call('odd__typed');
+      const stats = (await b.call('arrow_stats', { handle: 'ah_1' })).structuredContent.stats;
+      expect(stats).toEqual([
+        { column: 'code', count: 4, nulls: 0, numeric: 4, min: 10, max: 30, sum: 70, mean: 17.5 },
+        // What a double cannot hold is written as text, as arrow_head writes it.
+        { column: 'big', count: 4, nulls: 1, numeric: 3, min: 1, max: '9007199254740993', sum: '9007199254740996', mean: 3002399751580332 },
+        { column: 'small', count: 4, nulls: 1, numeric: 3, min: -7, max: 5, sum: 0, mean: 0 },
+      ]);
     } finally { await b.stop(); }
   });
 
