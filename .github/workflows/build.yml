@@ -1,16 +1,25 @@
 name: Build and test
 on:
   push:
+    branches: [main]
+  # A pull request is tested as it would be after the merge, and one from a fork is tested here too. A branch without a
+  # pull request is not run.
+  pull_request:
   workflow_dispatch:
+  # Mondays at 05:17 UTC. What this build takes from outside without a version (runner images, the Arrow APT source,
+  # packages with only a lower bound) moves by itself; this run finds that on a day when no one changed the code.
+  schedule:
+    - cron: "17 5 * * 1"
 
 # Nothing here writes to the repository, and no step is handed a token that could.
 permissions:
   contents: read
 
-# A newer push to a branch ends the run of the one before it. Every commit of main is tested to its end.
+# A newer push to a pull request ends the run of the one before it. Each commit of main has a group of its own, so
+# none waits for another and none is cancelled: every commit of main is tested to its end.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: true
 
 # Actions are named by the commit that was run and read, with its tag beside it: a tag can be moved to other code.
 jobs:
