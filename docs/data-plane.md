@@ -116,12 +116,14 @@ The server picks, per result, the first transport on its own list that the clien
 
 ### Transports
 
-| Kind | Where it works | How the client gets the bytes |
+| Transport | Where it works | How the client gets the bytes |
 |---|---|---|
 | `shm-memfd` | Same machine, Linux | Connect to `udsAncillaryPath`, send the 16 token bytes, receive one status byte (`0` is success) with the file descriptor attached (`SCM_RIGHTS`). Map it. The memory is an Arrow IPC file, sealed so that nobody can change it |
 | `shm-posix` | Same machine, Linux and macOS | `shm_open(shmName)`, then read `lengthBytes`. The producer unlinks the name on release or expiry |
 | `flight-uds` | Same machine | `DoGet(ticket)` on a `grpc+unix://` location |
 | `flight-grpc` | Anywhere | `DoGet(ticket)` on a `grpc://` or `grpc+tls://` location |
+
+These are the names that a client offers and a server chooses from. In an envelope, `transport.kind` is that name for shared memory, and `flight` for both Flight transports: the location of each endpoint says which of the two it is.
 
 Flight tickets are signed by the server (HMAC-SHA256) and are good for as long as their handle is. A result can be split over several tickets, which a client fetches side by side. A `RecordBatchReader` is not read until a client fetches it, so the first batches arrive while later ones are still being produced, and a client that stops reading stops the producer.
 

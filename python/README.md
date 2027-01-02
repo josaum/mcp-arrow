@@ -10,6 +10,8 @@ pip install ".[dev]"     # with what the examples and the tests need as well
 python -m pytest tests   # the tests; those that start the TypeScript package are skipped until `npm install` was run at the top
 ```
 
+The tests import the installed package and not this folder, here and in the other two packages: run `pip install ".[dev]"` again after any change under `src/`.
+
 Or install a ready-made wheel. The "Build and test" workflow attaches them to each run, for Linux, macOS and Windows.
 
 Needs Python 3.11 or later and `pyarrow` 27. The compiled part links to the Arrow library inside pyarrow, so each new pyarrow major version needs a new wheel.

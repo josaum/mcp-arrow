@@ -28,7 +28,7 @@ flowchart LR
     subgraph server["arrow_mcp_server (one process)"]
         stdio["stdio loop<br/>JSON-RPC, cancellation"]
         calls["Running calls<br/>8 worker threads"]
-        tools["Tools<br/>query / scan / query_handles / ingest / export"]
+        tools["Tools<br/>query_database<br/>scan_object_storage<br/>query_handles<br/>ingest_arrow_handle<br/>export_handle_jsonld"]
         store["Handle store<br/>leases, eviction"]
         pool["Budget pool<br/>memory limit"]
         flight["Flight service"]
@@ -57,7 +57,7 @@ Almost everything is in one translation unit, `src/arrow_mcp_server.cpp`, divide
 |---|---|---|
 | stdio loop | `arrow_mcp_server.cpp`, "stdio" | Reads newline-delimited JSON-RPC, answers handshakes and pings itself, hands tool calls to workers, hears cancellations and signals. |
 | Running calls | `RunningCalls` | Eight worker threads. A cancelled call that a driver will not let go of gets a replacement thread, so others do not wait for it. |
-| Tools | "MCP" section, `class Server` | Argument checking, the source allow-list, the five tools, the text and JSON-LD of an answer. |
+| Tools | "MCP" section, `class Server` | Argument checking, the source allow-list, the tools, the text and JSON-LD of an answer. |
 | Databases | `include/adbc_session.hpp`, "ADBC" section | Opens connections by driver name or profile, runs a statement, imports the result stream, cancels. |
 | Loading | `include/adbc_ingest.hpp` | Plans how a table's types fit the destination, rewrites what Arrow or a driver cannot carry, binds the stream, commits or rolls back. |
 | Files | "object storage" section | Finds files with Arrow's dataset layer, reads Parquet and IPC batch by batch with Arrow's readers, unifies differing schemas. |
@@ -144,10 +144,10 @@ Not in the budget: one batch for each call before the server has it, the memory 
 
 ## How it is tested
 
-- **Unit tests** (`tests/test_*.cpp`) for the three headers.
+- **Unit tests** (`tests/test_*.cpp`) for what is in the headers.
 - **Server tests** (`tests/test_*.py`) start the real binary and speak JSON-RPC to it, against SQLite, DuckDB, PostgreSQL, MySQL, Flight SQL, and S3 and Azure emulators.
 - **Client tests** in `python/tests` and `test/` check that the Python and TypeScript clients read the same rows.
-- **CI** builds with GCC and Clang with warnings as errors, runs the suite under AddressSanitizer and UBSan, runs the unit tests under ThreadSanitizer, and fails below 95% line coverage of the server.
+- **CI** runs all of them. The README says on which builds, and what it requires: [Tested](README.md#tested).
 
 ## Known limitations
 
