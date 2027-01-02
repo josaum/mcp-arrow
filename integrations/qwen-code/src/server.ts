@@ -513,12 +513,14 @@ function columnStats(table: any, at: number) {
   // union can have both kinds, and JavaScript compares the two exactly.
   let n = 0, nan = 0, doubles = 0, sum = 0, total = 0n;
   let least: number | bigint = 0, most: number | bigint = 0;
+  const union = DataType.isUnion(type);
   for (let i = 0; i < col.length; i++) {
     const v = col.get(i);
     if (typeof v === 'number') {
       if (Number.isNaN(v)) { nan++; continue; }
-      sum += v;
-      doubles++;
+      // In a union, a whole number is added to the whole numbers, so that it does not make a double of their sum.
+      if (union && Number.isInteger(v)) total += BigInt(v);
+      else { sum += v; doubles++; }
     } else if (typeof v === 'bigint') {
       total += v;
     } else {

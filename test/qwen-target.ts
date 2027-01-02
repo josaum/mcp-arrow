@@ -65,6 +65,12 @@ serveStdio(() => {
       typeIds: Int8Array.from([0, 1, 0, 0]), valueOffsets: Int32Array.from([0, 0, 1, 2]),
       children: [vectorFromArray([1, 7, 9], new Int32()).data[0], vectorFromArray([2n], new Int64()).data[0]],
     } as any)])],
+    // 9007199254740993 and -9007199254740992, of which a double holds only the second, and twice nothing.
+    ['far', new Vector([makeData({
+      type: new DenseUnion([0, 1], [new Field('double', new Float64()), new Field('large', new Int64())]), length: 4,
+      typeIds: Int8Array.from([1, 0, 0, 0]), valueOffsets: Int32Array.from([0, 0, 1, 2]),
+      children: [vectorFromArray([-9007199254740992, 0, 0], new Float64()).data[0], vectorFromArray([9007199254740993n], new Int64()).data[0]],
+    } as any)])],
   ])));
   server.registerTool('wide', { inputSchema: none }, async (_args, ctx) => plane.result(ctx, named(list(3000, (i) => [`column_${i}`, vectorFromArray([i, i], new Int32())]))));
   server.registerTool('leased', { inputSchema: z.object({ seconds: z.number() }) }, async ({ seconds }, ctx) => plane.result(ctx, ordersTable(120), { leaseSeconds: seconds }));

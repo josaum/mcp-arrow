@@ -249,6 +249,7 @@ describe('the bridge for Qwen Code', { timeout: 60_000 }, () => {
         { column: 'at', count: 4, nulls: 1, numeric: 3, unit: 'milliseconds since 1970-01-01', min: 1_700_000_000_123, max: 1_700_000_000_999 },
         { column: 'price', count: 4, nulls: 1, numeric: 3, min: '-0.05', max: '2.00', sum: '3.45', mean: expect.closeTo(1.15, 9) },
         { column: 'either', count: 4, nulls: 0, numeric: 4, min: 1, max: 9, sum: 19, mean: 4.75 },
+        { column: 'far', count: 4, nulls: 0, numeric: 4, min: -9007199254740992, max: '9007199254740993', sum: 1, mean: 0.25 },
       ]);
       // 3000 columns: no answer about them is longer than it may be, and all of them can be read.
       const wide = await b.call('odd__wide');
