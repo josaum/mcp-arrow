@@ -56,7 +56,7 @@ Stdio JSON MCP with the `io.github.josaum/arrow` data-plane extension. Env:
 
 ## Wire into a bridge
 
-With a Qwen Code bridge installed (not included in this repository), add this
+With the [Qwen Code bridge](../qwen-code/README.md) installed, add this
 server as a target so its tools are mirrored as `leio__*` and large results
 become local handles. Set the `ARROW_TARGETS` environment variable of the
 arrow-bridge process to:
