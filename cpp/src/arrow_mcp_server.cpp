@@ -2512,7 +2512,8 @@ class ArrowFileInput final : public arrow::io::RandomAccessFile {
  public:
   using Coming = arrow::Future<std::shared_ptr<arrow::Buffer>>;
 
-  explicit ArrowFileInput(std::shared_ptr<arrow::io::RandomAccessFile> file) : file_(std::move(file)) {}
+  /// `context` has the threads that the file is to be read on in the background: those of its scan, where it is on a store.
+  ArrowFileInput(std::shared_ptr<arrow::io::RandomAccessFile> file, arrow::io::IOContext context) : file_(std::move(file)), context_(std::move(context)) {}
 
   /// Waits for what has been asked for so far. What is asked for afterwards is not looked after here.
   void Settle() {
@@ -2532,17 +2533,21 @@ class ArrowFileInput final : public arrow::io::RandomAccessFile {
   Result<int64_t> ReadAt(int64_t position, int64_t size, void* out) override { return file_->ReadAt(position, size, out); }
   Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t position, int64_t size, bool may_be_short) override { return file_->ReadAt(position, size, may_be_short); }
   Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t position, int64_t size) override { return file_->ReadAt(position, size); }
-  Coming ReadAsync(const arrow::io::IOContext& context, int64_t position, int64_t size, bool may_be_short) override {
-    return Counted(file_->ReadAsync(context, position, size, may_be_short));
+  // On the threads of the scan, whatever the reader names. Arrow's reader of some columns (27.0.0) asks the file which
+  // threads to use and is told those that all scans share, if the file does not know better: a store that did not
+  // answer then kept every other scan of an Arrow file waiting, also of one on the local disk.
+  Coming ReadAsync(const arrow::io::IOContext&, int64_t position, int64_t size, bool may_be_short) override {
+    return Counted(file_->ReadAsync(context_, position, size, may_be_short));
   }
-  Coming ReadAsync(const arrow::io::IOContext& context, int64_t position, int64_t size) override { return Counted(file_->ReadAsync(context, position, size)); }
-  std::vector<Coming> ReadManyAsync(const arrow::io::IOContext& context, const std::vector<arrow::io::ReadRange>& ranges) override {
-    auto read = file_->ReadManyAsync(context, ranges);
+  Coming ReadAsync(const arrow::io::IOContext&, int64_t position, int64_t size) override { return Counted(file_->ReadAsync(context_, position, size)); }
+  std::vector<Coming> ReadManyAsync(const arrow::io::IOContext&, const std::vector<arrow::io::ReadRange>& ranges) override {
+    auto read = file_->ReadManyAsync(context_, ranges);
     for (auto& one : read) one = Counted(std::move(one));
     return read;
   }
   Status WillNeed(const std::vector<arrow::io::ReadRange>& ranges) override { return file_->WillNeed(ranges); }
   Result<std::shared_ptr<const arrow::KeyValueMetadata>> ReadMetadata() override { return file_->ReadMetadata(); }
+  const arrow::io::IOContext& io_context() const override { return context_; }
 
  private:
   struct Asked {
@@ -2571,6 +2576,7 @@ class ArrowFileInput final : public arrow::io::RandomAccessFile {
   }
 
   const std::shared_ptr<arrow::io::RandomAccessFile> file_;
+  const arrow::io::IOContext context_;
   const std::shared_ptr<Asked> asked_ = std::make_shared<Asked>();
 };
 
@@ -2591,7 +2597,7 @@ struct OpenArrow {
   static Result<OpenArrow> Open(const arrow::dataset::FileSource& source, const arrow::ipc::IpcReadOptions& options, int64_t buffer_bytes = 64 << 10) {
     OpenArrow open;
     ARROW_ASSIGN_OR_RAISE(open.raw, source.Open());
-    open.read = std::make_shared<ArrowFileInput>(open.raw);
+    open.read = std::make_shared<ArrowFileInput>(open.raw, source.filesystem() != nullptr ? source.filesystem()->io_context() : arrow::io::default_io_context());
     auto file = arrow::ipc::RecordBatchFileReader::Open(open.read, options);
     if (file.ok()) {
       open.file = std::move(*file);
@@ -3658,8 +3664,10 @@ Result<Fetched> ScanFiles(std::string uri, std::string_view format_name, const s
   }
   {
     const std::lock_guard lock(reading.notes->mutex);
-    // By the name of the file, and with as many of its directories as tell it from the others that are named.
-    const auto named = [](const std::set<std::string>& paths) {
+    // By the name of the file, and with as many of its directories as tell it from every other file of the scan.
+    std::vector<std::string> every;
+    for (const auto& file : all) every.push_back(file->source().path());
+    const auto named = [&every](const std::set<std::string>& paths) {
       const auto end_of = [](const std::string& path, size_t parts) {
         size_t from = path.size();
         for (; parts > 0 && from != std::string::npos && from > 0; --parts) from = path.rfind('/', from - 1);
@@ -3670,7 +3678,7 @@ Result<Fetched> ScanFiles(std::string uri, std::string_view format_name, const s
         std::string name = *path;
         for (size_t parts = 1; parts < 64; ++parts) {
           const std::string end = end_of(*path, parts);
-          if (end == *path || std::ranges::count_if(paths, [&](const std::string& other) { return end_of(other, parts) == end; }) == 1) {
+          if (end == *path || std::ranges::count_if(every, [&](const std::string& other) { return end_of(other, parts) == end; }) <= 1) {
             name = end;
             break;
           }
@@ -4863,8 +4871,9 @@ class Server {
 
   static constexpr std::string_view kAsText = " What is text compares and sorts as text there, so 10 comes before 2: CAST it in the SQL, to DOUBLE or to a DECIMAL.";
   // Whoever saw such a table before saw text in it, and would write '10' for a number.
-  static constexpr std::string_view kAsDecimal = " Text that meets such a decimal in the SQL, a number in quotes or a column of text, becomes its type: it is rounded to that, or "
-                                                 "refused. Write numbers without quotes, and CAST a column of text to DOUBLE or to a DECIMAL that holds its digits.";
+  static constexpr std::string_view kAsDecimal = " Text that meets such a decimal in the SQL, a number in quotes or a column of text: where the two are compared or joined, the text "
+                                                 "becomes the decimal's type, and is rounded to that or refused. In a UNION the decimal becomes text. Write numbers without quotes, "
+                                                 "and CAST a column of text to DOUBLE or to a DECIMAL that holds its digits.";
 
   /// Runs SQL over tables that are behind handles, whatever sources they came from: this is how those are joined.
   ///

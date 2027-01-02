@@ -993,7 +993,12 @@ inline std::string RemarkOn(const arrow::Field& column, bool made_decimal, Diale
   if ((destination == Dialect::kPostgres || destination == Dialect::kMySql) && HasNanoseconds(*column.type())) {
     return " Column " + column.name() + " has nanoseconds in its type, and this database keeps microseconds: finer digits are cut off.";
   }
-  if (IsOpaqueBytes(*field.type())) return start + name + ", and was written as the bytes that PostgreSQL has for it. To get text, cast it in the SQL.";
+  if (IsOpaqueBytes(*field.type())) {
+    if (!name.empty()) return start + name + ", and was written as the bytes that PostgreSQL has for it. To get text, cast it in the SQL.";
+    // A type that some other source could not say more of. It is not PostgreSQL's, and nothing is known of its bytes.
+    return " Column " + column.name() + (list ? " has lists of values" : " is") + " of a type that only its source knows (" + OpaqueName(*field.type()) +
+           "), and was written as the bytes that the source has for it.";
+  }
   if (name == "money") return start + "money, and was written as a whole number of its smallest unit. To get the amount, cast it to numeric in the SQL.";
   return {};
 }

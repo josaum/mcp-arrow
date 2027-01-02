@@ -296,12 +296,21 @@ def test_numbers_that_were_text_work_as_numbers(server, tmp_path):
     found = server.ok("query_handles", {"tables": {"a": a}, "sql": "select count(*) as rows from a where n = 2.55"})
     assert rows_of(found) == [{"rows": 0}]
     said = ("In 'a', what PostgreSQL has as numeric is a decimal here: n (DECIMAL(13,1)), r (DECIMAL(20,20)), m (DECIMAL(4,2)). Text that meets such a decimal in the SQL, a number in "
-            "quotes or a column of text, becomes its type: it is rounded to that, or refused. Write numbers without quotes, and CAST a column of text to DOUBLE or to a DECIMAL")
+            "quotes or a column of text: where the two are compared or joined, the text becomes the decimal's type, and is rounded to that or refused. In a UNION the decimal becomes text. "
+            "Write numbers without quotes, and CAST a column of text to DOUBLE or to a DECIMAL")
     assert said in text_of(found)
     assert said in server.refused("query_handles", {"tables": {"a": a}, "sql": "select n from a where m = '1000'"})
     pa.parquet.write_table(pa.table({"n": ["2.5", "2.55", "1000"]}), tmp_path / "texts.parquet")
     texts = keep(server, "scan_object_storage", {"uri": str(tmp_path / "texts.parquet")})
     assert ask("select texts.n from a join texts on a.n = texts.n::decimal(20, 10) order by 1", a=a, texts=texts) == [{"n": "1000"}, {"n": "2.5"}]
+    assert ask("select distinct typeof(v) as kind from (select n as v from a union all select n from texts)", a=a, texts=texts) == [{"kind": "VARCHAR"}]  # as the answer says
+    # A type that only its source knows has nothing to do with PostgreSQL, and is not said to be one of its types.
+    known = pa.opaque(pa.binary(), "geom", "elsewhere")
+    with pa.ipc.new_file(tmp_path / "opaque.arrow", pa.schema({"id": pa.int64(), "shape": known})) as writer:
+        writer.write_table(pa.table({"id": [1, 2], "shape": pa.ExtensionArray.from_storage(known, pa.array([b"\x01", b"\x02"], pa.binary()))}))
+    held = keep(server, "scan_object_storage", {"uri": str(tmp_path / "opaque.arrow")})
+    found = server.ok("query_handles", {"tables": {"t": held}, "sql": "select count(*) as rows from t"})
+    assert rows_of(found) == [{"rows": 2}] and "PostgreSQL" not in text_of(found) and "Column shape is of a type that only its source knows (geom)" in text_of(found), text_of(found)
     # The handle itself is what it was: text, as the file has it. As the decimal that the statements saw, 1000 would be 1000.0.
     kept = json.loads(text_of(server.ok("export_handle_jsonld", {"handleId": a})))["@graph"]
     assert [row.get("n") for row in kept] == ["1000", "2.5", "123456789012", "-7", None] and kept[0]["r"] == "0.33333333333333333333"

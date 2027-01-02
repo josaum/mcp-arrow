@@ -22,6 +22,7 @@ import pyarrow.ipc
 import pyarrow.parquet
 import pytest
 from conftest import BINARY, EXT, Raw, text_of
+from test_databases import answers_to
 from mcp_arrow.fetch import fetch as fetch_envelope
 from mcp_arrow.envelope import host_id
 from test_databases import until
@@ -468,6 +469,11 @@ def test_an_arrow_stream_that_was_cut(server, tmp_path):
         (tmp_path / "months" / f"year={year}" / "month=1" / "part.arrows").write_bytes(first[:-8])
     (tmp_path / "months" / "other.arrows").write_bytes(first[:-8])
     assert "lack rows: other.arrows, year=2024/month=1/part.arrows, year=2025/month=1/part.arrows." in text_of(scan("months", format="ipc"))
+    # Also where the others of its name are whole: the name has to tell it from every file of the scan.
+    for year, month in ((2023, 1), (2023, 2), (2024, 1), (2024, 2)):
+        (tmp_path / "whole" / f"year={year}" / f"month={month}").mkdir(parents=True)
+        (tmp_path / "whole" / f"year={year}" / f"month={month}" / "part.arrows").write_bytes(first[:-8] if (year, month) == (2024, 2) else first)
+    assert "An Arrow stream has no end marker, so it may have been cut short and lack rows: year=2024/month=2/part.arrows." in text_of(scan("whole", format="ipc"))
 
 
 def test_what_is_no_arrow_takes_no_memory(start, tmp_path):
@@ -616,6 +622,41 @@ def test_some_columns_of_an_arrow_file_on_a_store(server, s3, monkeypatch):
     found = server.ok("scan_object_storage", {"uri": s3("batched/many.arrow"), "columns": ["i"], "maxRows": 3, "previewRows": 0})
     assert found["structuredContent"]["rowCount"] == 3 and most[0] >= 4, most[0]
     assert fetch(server.ok("scan_object_storage", {"uri": s3("batched/many.arrow"), "columns": ["i"]})).equals(table.select(["i"]))
+
+
+def test_a_store_that_does_not_answer_holds_up_no_other_scan(server, s3, tmp_path, monkeypatch):
+    """Some columns of Arrow files on a store are asked for on the threads of their own scan. On Arrow's threads for reading, which all scans share, they kept every other scan of an Arrow file waiting, also of one on the local disk."""
+    from moto.moto_server.werkzeug_app import DomainDispatcherApplication
+
+    table = pa.table({"a": pa.array(range(24_000), pa.int64()), "b": [f"row {n}" for n in range(24_000)]})
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_file(sink, table.schema) as writer:
+        writer.write_table(table, max_chunksize=2000)  # twelve batches, each too large for its place to be asked for with its neighbours'
+    for n in range(40):
+        with s3.files.open_output_stream(f"lake/silent/{n:02}.arrow") as out:
+            out.write(sink.getvalue())
+    (tmp_path / "here.arrow").write_bytes(sink.getvalue())
+    answer, free = DomainDispatcherApplication.__call__, threading.Event()
+
+    size = len(sink.getvalue())
+
+    def call(app, environ, start_response):
+        # What is at the end of a file says where its batches are, and is given. Of the batches nothing comes until the test lets it.
+        asked_from = int(environ.get("HTTP_RANGE", "bytes=-1").removeprefix("bytes=").split("-")[0] or size)
+        if "/silent/" in environ["PATH_INFO"] and asked_from < size - 4096:
+            free.wait(30)
+        return answer(app, environ, start_response)
+
+    monkeypatch.setattr(DomainDispatcherApplication, "__call__", call)
+    asked = server.post("tools/call", {"name": "scan_object_storage", "arguments": {"uri": s3("silent"), "format": "ipc", "columns": ["a"], "previewRows": 0}})
+    try:
+        time.sleep(1.5)
+        began = time.monotonic()
+        found = server.ok("scan_object_storage", {"uri": str(tmp_path / "here.arrow"), "columns": ["a"], "previewRows": 0}, timeout=20)
+        assert found["structuredContent"]["rowCount"] == 24_000 and time.monotonic() - began < 5, time.monotonic() - began
+    finally:
+        free.set()
+    assert answers_to(server, {asked: 0})[asked]["structuredContent"]["rowCount"] == 960_000
 
 
 def test_a_batch_of_a_stream_that_does_not_fit(start, tmp_path):
