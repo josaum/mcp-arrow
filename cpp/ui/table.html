@@ -356,18 +356,43 @@
     if (chosen >= 0 && chosen < columns.length) column.selectedIndex = chosen;
   }
 
+  // A number that a person types, and nothing else: it can stand in a statement as it is.
+  const NUMBER = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/;
+
   function condition(where) {
     const [label, sql] = COMPARED[where.how];
-    const name = quotedName(table.columns[where.at].name);
-    if (label === "contains") return "contains(lower(CAST(" + name + " AS VARCHAR)), lower(" + quotedText(where.value) + "))";
-    return sql.startsWith("IS") ? name + " " + sql : name + " " + sql + " " + quotedText(where.value);
+    const { name, type } = table.columns[where.at];
+    const kind = type.replace(/^dictionary<values=([^,]+),.*$/, "$1");
+    let column = quotedName(name);
+    if (label === "contains") {
+      const has = (of) => "contains(lower(" + of + "), lower(" + quotedText(where.value) + "))";
+      const text = has("CAST(" + column + " AS VARCHAR)");
+      // The page writes a T between the day and the time of a timestamp, and the engine a space.
+      return /^timestamp\[(s|ms|us|ns)\]$/.test(kind) ? "(" + text + " OR " + has("strftime(" + column + ", '%Y-%m-%dT%H:%M:%S.%f')") + ")" : text;
+    }
+    if (sql.startsWith("IS")) return column + " " + sql;
+    // As text, the engine would first make the value the column's kind of number: 1.5 would be 2 for whole numbers.
+    const typed = where.value.trim();
+    if (numeric(kind) && NUMBER.test(typed)) return column + " " + sql + " " + typed;
+    // In the same way a column of days would drop a time, and one of seconds a fraction: both are compared as moments.
+    if ((/^date/.test(kind) && !/^\d{4}-\d\d-\d\d$/.test(typed)) || /^timestamp\[(s|ms)\]$/.test(kind)) column = "CAST(" + column + " AS TIMESTAMP)";
+    return column + " " + sql + " " + quotedText(where.value);
+  }
+
+  // Rows that sort alike are put in order by their place in the table, which the engine has as "rowid". Without that it
+  // puts them in another order each time it is asked, and one page repeats rows of another and leaves rows out. Where a
+  // column has that name, all columns settle the order: rows that are alike in all of them look the same.
+  function order(sort) {
+    const first = quotedName(table.columns[sort.at].name) + (sort.down ? " DESC" : " ASC") + " NULLS LAST";
+    const taken = table.columns.some((one) => one.name.toLowerCase() === "rowid");
+    return " ORDER BY " + first + ", " + (taken ? table.columns.map((one) => quotedName(one.name)).join(", ") : "rowid");
   }
 
   // The table behind the handle has the name "result" in a statement, which a sentence of the server may repeat.
   function statement({ sort, where }, from) {
     let sql = "SELECT * FROM result";
     if (where !== null) sql += " WHERE " + condition(where);
-    if (sort !== null) sql += " ORDER BY " + quotedName(table.columns[sort.at].name) + (sort.down ? " DESC" : " ASC") + " NULLS LAST";
+    if (sort !== null) sql += order(sort);
     return from > 0 ? sql + " OFFSET " + from : sql;
   }
 

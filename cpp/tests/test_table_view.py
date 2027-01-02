@@ -482,6 +482,15 @@ def test_one_answer_for_the_page_has_its_limits(server):
     assert "too many columns" in server.refused(VIEW, {"tables": {"t": handle}, "sql": many}, meta=SHOWS)
 
 
+def test_what_is_said_of_the_rows_counts_as_it_is_written(server):
+    """The remark has the names that the statement gives its tables, and a name can take six times its length in JSON."""
+    odd = "\x01" * 3000
+    tables = {f"{odd}{n}": numbered(server, 100, maxRows=1) for n in range(9)}
+    sql = "select i, " + ", ".join(f"repeat('x', 150) as c{n}" for n in range(12)) + f' from "{odd}0", range(1000)'
+    got = view(server, tables, sql)
+    assert len(got["_meta"][PREVIEW]["remark"]) > 27_000 and len(json.dumps(got, separators=(",", ":"))) <= 256_000
+
+
 def test_the_rows_of_the_first_view_stay_under_their_limit(server):
     """At exactly 5,462 columns of -inf the last name was written after the last look at the size (found on #34)."""
     letters = "abcdefghijklmnopqrstuvwxyz"
@@ -498,6 +507,11 @@ def test_the_page_can_reach_nothing_but_its_tables(server, tmp_path):
     for sql in (f"select * from '{tmp_path}/secret.csv'", f"copy t to '{tmp_path}/out.csv'", f"attach '{tmp_path}/other.db' as other", "install httpfs"):
         assert "disabled by configuration" in refused(sql), sql
     assert "is for this server to say" in refused("set memory_limit = '9GB'; select 1")
+    assert "Cannot enable external access" in refused("set enable_external_access = true")
+    assert "is for this server to say" in refused("set temp_directory = '/tmp'; select 1")
+    # A change whose rows cannot be handed out: the answer says why, and not that there was no table.
+    lost = view(server, tables, "insert into t select 1, 'x' returning 170141183460469231731687303715884105727::hugeint")
+    assert lost["_meta"][PREVIEW]["remark"].startswith("Its rows cannot be shown: ") and "It returned no table" not in lost["_meta"][PREVIEW]["remark"]
     # A model's arguments of query_handles are not the page's.
     assert "has no argument 'maxRows'" in server.refused(VIEW, {"tables": tables, "sql": "select 1", "maxRows": 5}, meta=SHOWS)
     assert "Unknown or expired" in server.refused(VIEW, {"tables": {"t": "hdl_00000000000000000000000000"}, "sql": "select 1"}, meta=SHOWS)

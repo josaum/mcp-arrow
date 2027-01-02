@@ -5275,12 +5275,19 @@ class Server {
     }
     columns.WriteByte(']');
     const std::string listed = columns.Finish();
-    std::string said = (schema.num_fields() == 0 ? std::string(" It returned no table.") : std::string()) + std::string(remark);
+    std::string said = !fetched.lost.empty()      ? std::format(" Its rows cannot be shown: {}", fetched.lost)
+                       : schema.num_fields() == 0 ? std::string(" It returned no table.")
+                                                  : std::string();
+    said += remark;
     said.erase(0, said.find_first_not_of(' '));
-    // What the answer has beside the rows: the columns, the remark, and some hundred bytes of names around them.
-    const size_t around = listed.size() + said.size() + 1024;
+    // What the answer has beside the rows, as it is written: the columns, what is said, and some hundred bytes of names.
+    FastJsonWriter quoted;
+    if (!said.empty()) quoted.WriteJsonString(said);
+    const std::string said_written = quoted.Finish();
+    const size_t around = listed.size() + said_written.size() + 1024;
     if (around >= kViewBytes) {
-      return ToolError(call, std::format("The result has too many columns to show here: their names and types alone are more than one answer may have, {}. Choose fewer columns.",
+      return ToolError(call, std::format("The result has too many columns to show here, or too much is to be said of it: that alone is more than one answer may have, {}. "
+                                         "Choose fewer columns, or shorter names for the tables.",
                                          HumanBytes(kViewBytes)));
     }
     JsonValueOptions shown{200, 16, 4};
@@ -5308,13 +5315,13 @@ class Server {
     w.WriteRaw(",\"rowCount\":");
     w.WriteInt64(fetched.seen);
     w.WriteRaw(",\"truncated\":false},\"isError\":false");
-    FastJsonWriter meta(page_rows.size() + said.size() + 128);
+    FastJsonWriter meta(page_rows.size() + said_written.size() + 128);
     meta.WriteKey(kPreviewMeta);
     meta.WriteRaw("{\"rows\":");
     meta.WriteRaw(page_rows);
-    if (!said.empty()) {
+    if (!said_written.empty()) {
       meta.WriteRaw(",\"remark\":");
-      meta.WriteJsonString(said);
+      meta.WriteRaw(said_written);
     }
     meta.WriteByte('}');
     return End(std::move(w), call, meta.Finish());

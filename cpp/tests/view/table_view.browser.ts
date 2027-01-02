@@ -114,8 +114,8 @@ interface Options {
   behindProxy?: boolean;
   /** The host passes the page's calls of the server's tools on. */
   tools?: boolean;
-  /** How many milliseconds the host takes over the answer to a statement. */
-  slow?: (sql: string) => number;
+  /** The host answers a statement only once this is done. */
+  held?: (sql: string) => Promise<unknown> | undefined;
 }
 
 /** The hosts that a test opened. They are closed after it, whether or not the page got ready in them. */
@@ -155,7 +155,7 @@ class Shown {
     if (options.tools) {
       await shown.page.exposeFunction('callServer', (name: string, args: Json) => {
         shown.calls.push({ name, ...args });
-        return new Promise((resolve) => setTimeout(resolve, options.slow?.(args.sql) ?? 0)).then(() => server.call(name, args));
+        return Promise.resolve(options.held?.(args.sql)).then(() => server.call(name, args));
       });
     }
     await shown.page.addScriptTag({ content: bundle });
@@ -784,10 +784,13 @@ describe('R4: the page reads more rows, sorts and filters', () => {
   });
 
   it('asks by what is shown, and not by what was clicked and never came', async () => {
-    const shown = await opened(THOUSAND, {}, { slow: (sql) => (sql.includes('ORDER BY') ? 700 : 0) });
-    await header(shown, 'i').first().click(); // a sort that takes long
-    await filter(shown, 'i', '=', 'not a number'); // and before it is here, a statement that is refused
+    let come = () => {};
+    const late = new Promise<void>((resolve) => (come = resolve));
+    const shown = await opened(THOUSAND, {}, { held: (sql) => (sql.includes('ORDER BY') ? late : undefined) });
+    await header(shown, 'i').first().click(); // a sort whose answer does not come
+    await filter(shown, 'i', '=', 'not a number'); // and meanwhile a statement that is refused
     await expect.poll(() => shown.view.locator('#status').getAttribute('class'), { timeout: 10_000 }).toBe('failed');
+    come(); // the sort's answer, after all: nobody waits for it
     await button(shown, 'Show more rows').click();
     await says(shown, 'Rows 1\u2013200 of 1,000 rows in 2 columns.');
     expect(shown.calls.at(-1)!.sql).toBe('SELECT * FROM result');
@@ -800,6 +803,56 @@ describe('R4: the page reads more rows, sorts and filters', () => {
     await filter(shown, 'y', '=', '3');
     await expect.poll(() => shown.view.locator('#status').innerText(), { timeout: 10_000 }).toContain('Filtered.');
     expect(await shown.view.locator('#column').inputValue()).toBe('y');
+    await shown.clean();
+  });
+
+  it('shows every row once when rows that sort alike are more than one page', async () => {
+    // Found in review: the engine sorts again for every page, and it puts rows that are alike in another order each time.
+    const shown = await show({}, { tools: true });
+    await shown.result(await server.call('query_database', { uri: 'duckdb://', sql: 'select i, i % 100 as k from range(600000) t(i)' }));
+    await header(shown, 'k').click();
+    const seen: string[] = [];
+    for (let page = 0; page < 8; page++) {
+      if (page > 0) await button(shown, 'Next').click();
+      await expect.poll(() => shown.status(), { timeout: 10_000 }).toContain(`Rows ${(page * 200 + 1).toLocaleString('en-US')}\u2013`);
+      seen.push(...(await first(shown)));
+    }
+    expect(new Set(seen).size).toBe(1600);
+    await shown.clean();
+  }, 60_000);
+
+  it('sorts by every column where one of them has the name that the engine gives the place of a row', async () => {
+    const shown = await opened('select 2 as k, 1 as rowid union all select 1, 2');
+    await header(shown, 'k').click();
+    await says(shown, 'Rows 1\u20132 of 2 rows in 2 columns.');
+    expect(shown.calls.at(-1)!.sql).toBe('SELECT * FROM result ORDER BY "k" ASC NULLS LAST, "k", "rowid"');
+    await shown.clean();
+  });
+
+  it('compares a number as the number that was typed, and a day with a time as that moment', async () => {
+    const shown = await show({}, { tools: true });
+    await shown.result(await server.call('query_database', { uri: 'duckdb://', sql: "select i::bigint as i, (i + 0.01)::decimal(11,2) as d, date '2027-01-01' + i::integer as day from range(1, 4) t(i)" }));
+    await filter(shown, 'i', '>', '1.5'); // not rounded to 2
+    await expect.poll(() => first(shown), { timeout: 10_000 }).toEqual(['2', '3']);
+    await filter(shown, 'i', '=', ' 1.5 ');
+    await says(shown, '0 rows in 3 columns. Filtered.');
+    await filter(shown, 'd', '=', '1.005'); // not rounded to 1.01
+    await says(shown, '0 rows in 3 columns. Filtered.');
+    await filter(shown, 'd', '=', '1.01');
+    await expect.poll(() => first(shown), { timeout: 10_000 }).toEqual(['1']);
+    await filter(shown, 'day', '\u2265', '2027-01-02 12:00'); // the second of January begins before that
+    await expect.poll(() => first(shown), { timeout: 10_000 }).toEqual(['2', '3']);
+    await filter(shown, 'day', '=', '2027-01-02');
+    await expect.poll(() => first(shown), { timeout: 10_000 }).toEqual(['1']);
+    await shown.clean();
+  });
+
+  it('finds a timestamp by the way the page writes it', async () => {
+    const shown = await show({}, { tools: true });
+    await shown.result(await server.call('query_database', { uri: 'duckdb://', sql: "select timestamp '2020-01-02 12:00:00' as at union all select timestamp '2021-05-05 08:30:00'" }));
+    const written = (await shown.table()).rows[0][0];
+    await filter(shown, 'at', 'contains', written.slice(0, 13)); // 2020-01-02T12
+    await says(shown, 'Rows 1\u20131 of 1 row in 1 column. Filtered.');
     await shown.clean();
   });
 
