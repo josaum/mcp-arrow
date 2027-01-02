@@ -19,7 +19,7 @@ from mcp import Client, StdioServerParameters
 from mcp_arrow import DataClient
 
 ROOT = Path(__file__).resolve().parents[2]
-SERVER = ROOT / "integrations/leio-code/server.py"
+SERVER = ROOT / "integrations/leio-code/server.py"  # the same as `python -m mcp_arrow.leio` and the command leio-sql
 pytestmark = [pytest.mark.anyio, pytest.mark.skipif(sys.platform == "win32", reason="the stand-in for leio-code is a script with a first line that names its interpreter")]
 
 # What `leio-code ... --json` prints, by what it is asked. {"sleep": seconds} waits first.

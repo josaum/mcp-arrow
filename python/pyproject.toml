@@ -13,7 +13,11 @@ license-files = ["LICENSE"]  # the same as at the top of the repository: a packa
 # The extension links to the Arrow C++ library inside pyarrow, which changes with each major version.
 dependencies = ["mcp>=2.4.1", "pyarrow==27.*", "anyio>=4"]
 
+[project.scripts]
+leio-sql = "mcp_arrow.leio:main"
+
 [project.optional-dependencies]
+leio = ["duckdb>=1"]  # what the command leio-sql needs besides
 dev = ["pytest>=8", "uvicorn>=0.30", "jsonschema>=4", "numpy>=1.26", "pandas>=2.2", "polars>=1", "duckdb>=1"]
 
 [tool.setuptools]
