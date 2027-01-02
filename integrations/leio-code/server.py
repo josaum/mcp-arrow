@@ -35,6 +35,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import anyio
 import pyarrow as pa
 import pyarrow.compute as pc
 from mcp.server.mcpserver import Context, MCPServer
@@ -62,20 +63,66 @@ SYMBOLS = _load_ipc(REPO / ".leio-code/search.arrow", stream=False)
 ARTICLES = _load_ipc(EXPORTS / "knowledge-v1/articles.arrow", stream=True)
 
 
-def _cli(args: list[str], timeout: int = 180) -> dict:
-    proc = subprocess.run([LEIO, *args, "--repo", str(REPO), "--json"],
-                          capture_output=True, text=True, timeout=timeout, cwd=str(REPO))
-    out = proc.stdout.strip()
+class Refused(Exception):
+    """What a tool answers in place of a result, as a sentence for the model."""
+
+
+def _refusal(why: object) -> CallToolResult:
+    return CallToolResult(content=[{"type": "text", "text": str(why)}], isError=True)
+
+
+async def _cli(args: list[str], timeout: int = 180) -> dict:
+    """Runs `leio-code <args> --repo <repo> --json` and returns what it printed as JSON.
+
+    The command runs beside the server and not in it: other calls are answered meanwhile, and a call that is
+    cancelled ends its command. What a caller passes on stands after the name of the subcommand, where the command
+    would read a word that begins with a dash as one of its own options, so such a word is refused.
+    """
+    asked = " ".join(args[:2])
+    for word in args:
+        if word.startswith("-"):
+            raise Refused(f"leio-code {asked}: {word[:40]!r} begins with a dash, which the command would read as one of its options")
+    try:
+        with anyio.fail_after(timeout):
+            proc = await anyio.run_process([LEIO, *args, "--repo", str(REPO), "--json"], check=False, cwd=str(REPO),
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except TimeoutError:
+        raise Refused(f"leio-code {asked} did not answer within {timeout} seconds") from None
+    except OSError as error:
+        raise Refused(f"leio-code could not be started ({LEIO}: {error.strerror or error}). LEIO_BIN names the binary") from None
+    out = proc.stdout.decode("utf-8", "replace")
+    said = proc.stderr.decode("utf-8", "replace").strip()[-400:]
+    if proc.returncode != 0:
+        raise Refused(f"leio-code {asked} ended with {proc.returncode}: {said or out.strip()[-400:] or 'it said nothing'}")
     start = out.find("{")
     if start < 0:
-        raise RuntimeError(f"leio-code {' '.join(args[:2])} produced no JSON: {proc.stderr[-400:]}")
-    return json.loads(out[start:])
+        raise Refused(f"leio-code {asked} produced no JSON: {said}")
+    try:
+        data, _ = json.JSONDecoder().raw_decode(out[start:])  # the command may print more after its answer
+    except ValueError as error:
+        raise Refused(f"leio-code {asked} printed JSON that does not parse: {error}") from None
+    if not isinstance(data, dict):
+        raise Refused(f"leio-code {asked} printed JSON that is no object")
+    return data
 
 
 def _table(rows: list[dict]) -> pa.Table:
+    """A table with every field that any row has. A row that lacks one has null there.
+
+    Where the values of one field do not agree on a type, as a line number that is a number in one row and "unknown"
+    in another, the column is text: numbers and nested values as JSON writes them.
+    """
     if not rows:
         return pa.table({"empty": pa.array([], type=pa.string())})
-    return pa.Table.from_pylist(rows)
+    names = list(dict.fromkeys(name for row in rows for name in row))
+    columns = {}
+    for name in names:
+        values = [row.get(name) for row in rows]
+        try:
+            columns[name] = pa.array(values)
+        except (pa.ArrowInvalid, pa.ArrowTypeError):
+            columns[name] = pa.array([None if value is None else value if isinstance(value, str) else json.dumps(value) for value in values], type=pa.string())
+    return pa.table(columns)
 
 
 def _contains(col: pa.ChunkedArray, needle: str) -> pa.ChunkedArray:
@@ -104,7 +151,10 @@ async def symbols(ctx: Context, name: str = "", kind: str = "", language: str = 
 async def graph(ctx: Context, kind: str, needle: str) -> CallToolResult:
     """Code-graph query: callers-of, callees-of, callsites-of, symbols-in, imports-in, importers-of, resolved-imports-in, resolved-importers-of, dead-code (needle empty)."""
     args = ["graph", kind] + ([needle] if needle else [])
-    data = _cli(args)
+    try:
+        data = await _cli(args)
+    except Refused as why:
+        return _refusal(why)
     rows = []
     for e in data.get("entities", []):
         if isinstance(e, dict):
@@ -136,18 +186,28 @@ async def articles(ctx: Context, topic: str = "", text: str = "", limit: int = 2
 @server.tool()
 async def sparql(ctx: Context, query: str) -> CallToolResult:
     """Raw SPARQL over the formal knowledge graph (wiki citations/headers). Returns bindings as a table."""
-    data = _cli(["knowledge", "sparql", query])
+    try:
+        data = await _cli(["knowledge", "sparql", query])
+    except Refused as why:
+        return _refusal(why)
     rows = [e for e in data.get("entities", []) if isinstance(e, dict)]
     t = _table(rows)
     return plane.result(ctx, t, text=data.get("summary", "sparql"),
                         rest={"grounded": data.get("meta", {}).get("grounded"), "warnings": data.get("warnings", [])})
 
 
+EXPLAIN_ITEMS = 50
+EXPLAIN_CHARS = 32_000
+
+
 @server.tool()
 async def explain(ctx: Context, needle: str) -> CallToolResult:
     """SPARQL-grounded explanation with the FCA lattice trail: functors (wiki_heading_to_lattice, identity_cover_to_owl), coherence, reasoning steps. Refuses when unbound."""
-    data = _cli(["knowledge", "explain", needle])
-    meta = data.get("meta", {})
+    try:
+        data = await _cli(["knowledge", "explain", needle])
+    except Refused as why:
+        return _refusal(why)
+    meta = data.get("meta") or {}
     payload = {
         "summary": data.get("summary"),
         "confidence": data.get("confidence"),
@@ -159,8 +219,25 @@ async def explain(ctx: Context, needle: str) -> CallToolResult:
         "evidence": data.get("evidence", []),
         "warnings": data.get("warnings", []),
     }
-    return CallToolResult(content=[{"type": "text", "text": json.dumps(payload, indent=1)}],
-                          structuredContent=payload)
+    # This answer is read whole, with no handle behind it, so it is kept to what a context can take: the first
+    # EXPLAIN_ITEMS of each list, and how many there were besides.
+    left_out = {}
+    for name, value in payload.items():
+        if isinstance(value, list) and len(value) > EXPLAIN_ITEMS:
+            left_out[name] = len(value) - EXPLAIN_ITEMS
+            payload[name] = value[:EXPLAIN_ITEMS]
+    if left_out:
+        payload["left_out"] = left_out
+    text = json.dumps(payload, indent=1)
+    if len(text) > EXPLAIN_CHARS:
+        text = text[:EXPLAIN_CHARS] + f"\n... cut here: the answer has {len(text)} characters, and all of it is in structuredContent"
+    return CallToolResult(content=[{"type": "text", "text": text}], structuredContent=payload)
+
+
+# One statement of N-Quads: a subject, a predicate, an object and, unless it is in the default graph, a graph.
+_NODE = r"(?:<[^>]*>|_:[^\s]+)"
+_LITERAL = r'"(?:[^"\\]|\\.)*"(?:@[A-Za-z]+(?:-[A-Za-z0-9]+)*|\^\^<[^>]*>)?'
+STATEMENT = re.compile(rf"^({_NODE})\s+(<[^>]*>)\s+({_NODE}|{_LITERAL})(?:\s+({_NODE}))?\s*\.$")
 
 
 @server.tool()
@@ -169,23 +246,30 @@ async def triples(ctx: Context, subject: str = "", predicate: str = "", limit: i
     path = EXPORTS / "knowledge-v1/formal.nq"
     if not path.exists():
         return CallToolResult(content=[{"type": "text", "text": f"{path} not found — run `leio-code knowledge compile`"}], isError=True)
-    rows = []
-    pat = re.compile(r'^(\S+)\s+(\S+)\s+("(?:[^"\\]|\\.)*"(?:@\w+|\^\^\S+)?|\S+)\s+(\S+)\s*\.\s*$')
+    most = max(1, min(limit, 50000))
+    rows, unread = [], 0
     with open(path, encoding="utf-8") as fh:
         for line in fh:
-            m = pat.match(line.strip())
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            m = STATEMENT.match(line)
             if not m:
+                unread += 1  # said below: a statement that is left out without a word reads as one that is not there
                 continue
             s, p, o, g = m.groups()
             if subject and subject.lower() not in s.lower():
                 continue
             if predicate and predicate.lower() not in p.lower():
                 continue
-            rows.append({"s": s, "p": p, "o": o, "graph": g})
-            if len(rows) >= max(1, min(limit, 50000)):
+            rows.append({"s": s, "p": p, "o": o, "graph": g or ""})
+            if len(rows) >= most:
                 break
     t = _table(rows)
-    return plane.result(ctx, t, text=f"{t.num_rows} triples")
+    text = f"{t.num_rows} triples" + (", which is the limit that was asked for: there may be more." if len(rows) >= most else ".")
+    if unread:
+        text += f" {unread} line{'' if unread == 1 else 's'} of formal.nq {'is' if unread == 1 else 'are'} no statement that this reads, and {'is' if unread == 1 else 'are'} left out."
+    return plane.result(ctx, t, text=text, rest={"unread_lines": unread})
 
 
 if __name__ == "__main__":
