@@ -76,7 +76,7 @@ See [integrations/leio-code/README.md](integrations/leio-code/README.md#set-up) 
 
 ### Python package (`mcp-arrow`)
 
-Needs Python 3.11+ and [uv](https://docs.astral.sh/uv/) (plus a C++20 compiler when building from source; prebuilt wheels are attached to GitHub Releases and runs of "Build and test"):
+Needs Python 3.11+ and [uv](https://docs.astral.sh/uv/) (plus a C++20 compiler when building from source; prebuilt wheels are attached to GitHub Releases and runs of "Build and test"). In an existing `uv` project (or use `uv venv && uv pip install` outside one):
 
 ```bash
 uv add "mcp-arrow @ git+https://github.com/josaum/mcp-arrow#subdirectory=python"   # or "mcp-arrow[leio] @ ..."
