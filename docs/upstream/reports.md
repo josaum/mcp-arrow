@@ -137,3 +137,21 @@ Segmentation fault
 **Workaround in this repository:** `ArrowFileInput` in `cpp/src/arrow_mcp_server.cpp` stands between the reader and the file, and counts what the reader asks for while the generator is made. The scan waits until all of that has come and Arrow has done its work with it (`Settle`), so none of it is left when the reader goes; the requests still run side by side. The destructor of `ArrowRows` keeps the reader until the batches that were asked for have come. `test_a_file_of_many_batches_of_which_few_rows_are_wanted` in `cpp/tests/test_sources.py` holds both, and `test_some_columns_of_an_arrow_file_on_a_store` that the requests are not made one after the other.
 
 **No way round it:** `ReadRecordBatch(i)`, which leaves nothing behind, reads the whole body of a batch for some of its columns. Reading at once on the thread that asks makes one request after the other where the file is on a store.
+
+## 8. The reference host of MCP Apps does not say that it shows pages
+
+**Where:** modelcontextprotocol/ext-apps, `examples/basic-host`, at commit `28501ce9f6db6f3adf170915ebdbb2dac6915da3`, with `@modelcontextprotocol/ext-apps` 2.2.0 and `@modelcontextprotocol/client` 2.3.1.
+
+**Script:** none. The host was built as its README says and pointed at `arrow_mcp_server`, through a program that passes each HTTP request to the server's standard input as one line and changes nothing.
+
+**Output:** the first line that the host sent, and it sends no capabilities later either:
+
+```
+{"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"MCP Apps Host","version":"1.0.0"}},"jsonrpc":"2.0","id":0}
+```
+
+`examples/basic-host/src/implementation.ts` makes its client with `new Client(IMPLEMENTATION)`, which gives it no capabilities.
+
+**Expected:** `"capabilities":{"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}}`. The specification of 2026-01-26 says under "Client<>Server Capability Negotiation" that clients advertise MCP Apps support in the `initialize` request with that extension, and that servers should check it before they register a tool with a page. A server that checks is shown no page in the reference host. The example servers of that repository register their tools without the check, which is why the host shows theirs.
+
+**Workaround in this repository:** `--table-view all` tells every client of the page. Without it the server goes by what a client says.

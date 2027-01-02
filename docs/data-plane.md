@@ -82,6 +82,8 @@ A handle result has three parts, for three readers:
 
 Socket paths, tokens and tickets appear only in the envelope, so they stay out of the model's context. The envelope's JSON Schema is [`schemas/transport-envelope.schema.json`](schemas/transport-envelope.schema.json).
 
+The C++ server puts one more key into `_meta` for a client that shows MCP Apps, `io.github.josaum/arrow-preview`: the first rows, for the server's own page. It is no part of this format. [cpp/README.md](../cpp/README.md#a-result-as-a-table-in-the-chat) says what is in it.
+
 An envelope for shared memory, as `python/examples/data_server.py` gave it for 50,000 embeddings. `schemaIpcBase64` is shortened here.
 
 ```json

@@ -16,6 +16,7 @@ The envelope of the data plane has a version of its own, 1.0.0 ([docs/data-plane
 - cpp: `--memory-limit`, one limit in bytes for the whole process. 256 MiB of it are set aside for the process itself, and `--max-held-bytes` and `--max-result-bytes` share the rest ([#9])
 - cpp: `query_handles` runs one SQL statement over any number of earlier results, wherever they came from. python, ts: the clients find a handle of another server inside an argument as well, which is where `query_handles` has them ([#14])
 - cpp: `scan_object_storage` reads Arrow streams as well as Arrow files. A stream that ends without an end marker is said to be one, and several streams in one file are one table when they have the same columns ([#15])
+- cpp: in a host that shows MCP Apps, the answer of `query_database`, `scan_object_storage` and `query_handles` comes with its first rows as a table in the conversation. The server has a page for that, as its one resource, and tells only the clients of it that say that they show such pages: for every other client the list of tools and every answer of a tool are what they were. `--table-view all` is for a host that shows pages and does not say so, and `--table-view none` leaves the page out. The page shows the rows of the answer. To page through the others, to sort and to filter comes later ([#33])
 - cpp: an architecture document, `cpp/ARCHITECTURE.md` ([#7])
 - site: a landing page, badges in the README, and deployment to GitHub Pages (`41e0b77`, which was pushed to `main` without a pull request)
 - all: the project is licensed under Apache 2.0 ([#12])
@@ -59,3 +60,4 @@ The envelope of the data plane has a version of its own, 1.0.0 ([docs/data-plane
 [#15]: https://github.com/josaum/mcp-arrow/pull/15
 [#22]: https://github.com/josaum/mcp-arrow/pull/22
 [#31]: https://github.com/josaum/mcp-arrow/pull/31
+[#33]: https://github.com/josaum/mcp-arrow/pull/33

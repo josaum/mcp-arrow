@@ -6,7 +6,7 @@ Three packages in one repository, tested against each other. CI (`.github/workfl
 |---|---|---|---|
 | `package.json`, `src/`, `test/`, `examples/`, `index.html` | The TypeScript package: the Arrow transport and the Node data plane (`src/arrow/`), and the site (the rest of `src/`) | `npm ci`, and the Python package of the next row: six of the tests start it | `PYTHON=python npx vitest run`, then `npm run build`, which also checks the types. Without `PYTHON` those six are skipped, which CI takes for a failure |
 | `python/` | The `mcp-arrow` package. Its core, `_core.cpp`, is compiled against the Arrow inside pyarrow | `pip install "./python[dev]"`, and again after any change under `python/src`: the tests of all three packages import the installed copy | `python -m pytest python/tests` |
-| `cpp/` | `arrow_mcp_server`, for Linux | [The verify skill](.claude/skills/verify/SKILL.md): how to build it, start it and drive it | `cmake --build cpp/build`, which builds the unit tests too, then `ctest --test-dir cpp/build` and `python -m pytest cpp/tests -n 4 --dist loadfile`. `ARROW_MCP_SERVER=<binary>` tests another build |
+| `cpp/` | `arrow_mcp_server`, for Linux | [The verify skill](.claude/skills/verify/SKILL.md): how to build it, start it and drive it | `cmake --build cpp/build`, which builds the unit tests too, then `ctest --test-dir cpp/build` and `python -m pytest cpp/tests -n 4 --dist loadfile`. `ARROW_MCP_SERVER=<binary>` tests another build. The page in `cpp/ui/` has a test in a browser as well: [Tested](cpp/README.md#tested) |
 | `docs/` | The wire format of handles, and its JSON Schema, which three test suites read. Specs in `docs/specs/`, faults of other projects in `docs/upstream/` | | |
 | everywhere | What the documents say | | `python3 scripts/check_docs.py` |
 | everywhere | What the job `lint` of CI checks | `npm ci`, for the check of the types | `uvx pre-commit@4.7.0 run --all-files`, before a push |
@@ -45,6 +45,7 @@ Where each of these records goes is in [CONTRIBUTING.md](CONTRIBUTING.md#where-t
 | When this changes | it is said here |
 |---|---|
 | A tool, an argument, a description | `cpp/README.md`, "Tools". Then write `cpp/TOOLS.md` again: `python3 cpp/tests/tools_reference.py cpp/TOOLS.md` |
+| The page that a host shows beside a result (`cpp/ui/`), who is told of it, what an answer carries for it | `cpp/README.md`, "A result as a table in the chat", and `SECURITY.md` if what a page can reach changed |
 | An option of the server | Its usage text. "Options" in `cpp/README.md` is what `--help` prints: paste it again. `cpp/tests/test_docs.py` compares both with the server |
 | The envelope, a transport, a lease, what a reader checks, a term of a result | `docs/data-plane.md` and `docs/schemas/transport-envelope.schema.json` |
 | What `mcp_arrow` or `src/arrow/` exports | `python/README.md`, `README.md` |

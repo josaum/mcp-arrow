@@ -66,6 +66,7 @@ Almost everything is in one translation unit, `src/arrow_mcp_server.cpp`, divide
 | Memory | `BudgetPool`, "memory" section | Arrow's pool behind a limit; asks the store to make room before refusing. |
 | Data plane | "Flight" section, `SentRows`, memfd code | Serves a handle over Arrow Flight, or as a sealed memfd handed over a Unix socket. |
 | JSON-LD | `include/jsonld_arrow.hpp` | Writes rows as JSON (previews) and as JSON-LD 1.1, and checks that a context fits the table. |
+| The table in the chat | `ui/table.html`, "the page" section, `ToolsForPages` | The page that a host of MCP Apps shows beside a result, given out as a resource, and what the tools and the answers say to a client that shows pages. |
 
 ## One call, end to end
 
@@ -77,7 +78,7 @@ Almost everything is in one translation unit, `src/arrow_mcp_server.cpp`, divide
 4. **Run.** The statement runs through ADBC. Batches arrive as an Arrow C stream and are collected until `maxRows` or `--max-result-bytes`. A question that is cut is stopped in the database. A statement that changes data has already run when its rows arrive, so cutting what is shown of them neither stops nor undoes it.
 5. **Check.** Driver-specific faults are looked for (see [Decisions and their costs](#decisions-and-their-costs)). A result that cannot be trusted is refused.
 6. **Hold.** The table becomes a handle, and a transport is chosen from what the client accepts and how large the result is. If that is shared memory, the table is copied into a sealed memfd first and the handle points into it. A result small enough to travel in the message names Flight instead, because a memfd costs a file descriptor per handle.
-7. **Answer.** The model gets the summary text; `structuredContent` carries the same as JSON-LD; the extension's envelope in `_meta` tells the client how to fetch.
+7. **Answer.** The model gets the summary text; `structuredContent` carries the same as JSON-LD; the extension's envelope in `_meta` tells the client how to fetch. A client that shows pages gets the first rows in `_meta` too, as data for the page.
 8. **Fetch.** The client claims the memfd or calls Flight `DoGet` with the handle id. Neither path goes through the stdio loop.
 
 `query_handles` joins what is behind several handles. It writes each table into a DuckDB in memory with the same code as a load (`IngestStream`), and runs the statement there as any other query. Every opening of a database in memory makes another one, so the call opens it once and passes it on (`Target::opened`). To copy the tables costs memory and a few tenths of a second per hundred megabytes. DuckDB can read Arrow in place, but not through ADBC, which is how this server reaches every database ([#14]).
@@ -97,6 +98,12 @@ Almost everything is in one translation unit, `src/arrow_mcp_server.cpp`, divide
 **The allow-list is compared as text, conservatively.** A URI is refused if it is not written plainly enough to check (`..`, percent-escapes of separators) or carries a parameter that could redirect it. Relative entries are made absolute at start. The cost is that some harmless spellings are refused ([#1]).
 
 **Parquet and Arrow files are read by the server's own loop, not Arrow's scanner.** Arrow streams too, which Arrow's dataset layer does not read at all: `ArrowFileOrStream` tries a file first and reads what does not begin as one as a stream. The scanner reads ahead by row count regardless of size. Reading batch by batch lets the memory limit apply; it costs code that Arrow would otherwise provide. CSV has a loop of its own as well, around Arrow's streaming reader. The scanner takes what it needs for a CSV file from Arrow's own pool, where nobody counts it: ten scans at once took 867 to 978 MB of the 798 that were allowed ([#1], CSV in [#10], streams in [#15]).
+
+**The table in the chat is one page, written by hand and compiled in.** A host of MCP Apps shows it beside a result ([README](README.md#a-result-as-a-table-in-the-chat)). It has no library and no build of its own: CMake writes `ui/table.html` into the program as an array of bytes (`cmake/embed.cmake`), and the server gives those out as they are. So what is served is what was reviewed, all of it can be read in one sitting, and its address carries a hash of its bytes (`PageUri`). The page never makes markup out of text. Its own content policy has the browser refuse that (`require-trusted-types-for`), and refuse every request to another site, whatever a host allows. The costs: what a library would bring, such as a grid that draws only the rows in view, has to be written here. And the policy is stricter than a host asks of a page, so a host that loads a page in another way, or puts something of its own into one, could find that refused. The reference host writes the page into a frame in one piece, which works, and no other host was tried ([#33]).
+
+**Only a client that says that it shows pages is told of the page.** For every other client `tools/list`, `server/discover` and every answer are byte for byte what they were, which [the spec](../docs/specs/live-table.md) asked for. So two answers to the same method differ by the capabilities that came with the request, and both are still marked as cacheable for everybody (`cacheScope` is `public`): the capabilities are parameters of the request, and no answer depends on who asks. A cache that keyed them by the method alone would give one kind of client the list of the other, for the 5 minutes of `ttlMs`: a client that shows no pages ignores what is there for one, and one that shows pages would show none. `resources/list` and `resources/read` answer every client, because a host of 2026-07-28 says what it can do with each request, and need not say it with these. The capability `resources` is only declared to a client that shows pages, so that no other host offers a person the page as something to attach. The cost of all this: a host that shows pages and does not say so shows none. The reference host is one, and `--table-view all` is for it ([#33]).
+
+**The rows for the page are in the answer a second time.** They are in `_meta`, where a model does not read, and each row is a list of values. The page could have read them out of the text instead. It would then parse what is written for a model, every change to that text would break it, and a host that shortens the text for the model would shorten the table. A row is a list and not an object, so that two columns of one name, a column named `2` and a column named `__proto__` cost the page nothing: an object in JavaScript keeps the last of two equal names, puts a name that is a number before the others, and is a trap for whatever copies it where a name is `__proto__`. What the text remarks on the rows, as that a table they were made of had been cut, is beside them for the same reason, as one text: a table without it shows a part as if it were the whole. The costs: up to 64 KiB more in an answer and its remark twice, for the clients that show pages. And a host that kept `_meta` from its pages would show the names of the columns and no rows, and the page would say that the rows are not in the answer ([#33]).
 
 **No encoder from JSON-LD, no shape validation.** The server describes tables and refuses contexts that would make readers drop data. It does not parse JSON-LD into Arrow or check SHACL ([#1]).
 
@@ -151,6 +158,7 @@ Not in the budget: one batch for each call before the server has it, the memory 
 - **Unit tests** (`tests/test_*.cpp`) for what is in the headers.
 - **Server tests** (`tests/test_*.py`) start the real binary and speak JSON-RPC to it, against SQLite, DuckDB, PostgreSQL, MySQL, Flight SQL, and S3 and Azure emulators.
 - **Client tests** in `python/tests` and `test/` check that the Python and TypeScript clients read the same rows.
+- **The page** is shown in Chromium (`tests/view`), by the host's end of MCP Apps as its official SDK has it, with answers of the real binary.
 - **CI** runs all of them. The README says on which builds, and what it requires: [Tested](README.md#tested).
 
 ## Known limitations
@@ -159,6 +167,7 @@ Not in the budget: one batch for each call before the server has it, the memory 
 - A legacy JSON-RPC batch is answered only when its last member is, so one stuck member holds back the others' answers.
 - A driver that cannot be interrupted (SQLite) runs on after a cancellation until its statement ends.
 - The JSON-LD checks do not follow every feature of a context; what they do not cover is exported unchecked.
+- The table in the chat shows the rows of the answer and no others: the page cannot ask for more yet.
 
 [#1]: https://github.com/josaum/mcp-arrow/pull/1
 [#4]: https://github.com/josaum/mcp-arrow/pull/4
@@ -168,3 +177,4 @@ Not in the budget: one batch for each call before the server has it, the memory 
 [#14]: https://github.com/josaum/mcp-arrow/pull/14
 [#15]: https://github.com/josaum/mcp-arrow/pull/15
 [#31]: https://github.com/josaum/mcp-arrow/pull/31
+[#33]: https://github.com/josaum/mcp-arrow/pull/33

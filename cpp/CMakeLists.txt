@@ -81,7 +81,17 @@ if(ARROW_MCP_WERROR)
   target_compile_options(arrow_mcp_options INTERFACE -Werror)
 endif()
 
-add_executable(arrow_mcp_server src/arrow_mcp_server.cpp)
+# The page that a host of MCP Apps shows beside a result is compiled in, byte for byte.
+set(ARROW_MCP_TABLE_PAGE ${CMAKE_CURRENT_BINARY_DIR}/generated/table_page.inc)
+add_custom_command(
+  OUTPUT ${ARROW_MCP_TABLE_PAGE}
+  COMMAND ${CMAKE_COMMAND} -DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/ui/table.html -DOUTPUT=${ARROW_MCP_TABLE_PAGE} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed.cmake
+  DEPENDS ui/table.html cmake/embed.cmake
+  COMMENT "Writing ui/table.html as a C++ array"
+  VERBATIM)
+
+add_executable(arrow_mcp_server src/arrow_mcp_server.cpp ${ARROW_MCP_TABLE_PAGE})
+target_include_directories(arrow_mcp_server PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_compile_definitions(arrow_mcp_server PRIVATE ARROW_MCP_SERVER_VERSION="${PROJECT_VERSION}")
 target_link_libraries(
   arrow_mcp_server

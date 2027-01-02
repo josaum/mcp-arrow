@@ -214,6 +214,16 @@ The answers of several calls make one graph in PROV-O. A handle `prov:wasDerived
 - **A table that is being fetched** stays in memory until the client has all of it or hangs up, also when its handle is released or runs out meanwhile, and beyond `--max-held-bytes`. A client that has taken nothing for as long as a lease lasts loses the rest if a scan needs the memory, and gets an error when it goes on. Rows are sent about 4 MB at a time for that.
 - **A small result** whose rows are in the message has its envelope as well, so that its handle can be passed on too. The envelope names Flight if the client takes that, because shared memory costs a file descriptor for each handle.
 
+## A result as a table in the chat
+
+A host that shows MCP Apps (`io.modelcontextprotocol/ui`) can show the answer of `query_database`, `scan_object_storage` and `query_handles` as a table inside the conversation. The server has one page for that. Today the page shows the first rows, which are the ones in the text of the answer: `previewRows` says how many. To page through all rows behind the handle, to sort them and to filter them is the next step of [the spec](../docs/specs/live-table.md).
+
+- **The page** is the one resource of the server (`resources/list`, `resources/read`): an HTML document of the type `text/html;profile=mcp-app`, compiled into the program from `cpp/ui/table.html` and given out as it is. Its address begins with `ui://mcp-arrow/table-` and carries a hash of the document, so a host that keeps pages by their address does not show the page of another build. The document is one file of 64 kB at most, with its script and its style in it and no library. It asks no other site for anything and asks the host for no domain and no permission: a host has to allow it nothing, and the page's own content policy forbids it the rest.
+- **Who is told of it.** A client says that it shows such pages in its capabilities, with `text/html;profile=mcp-app` among the `mimeTypes` of `extensions["io.modelcontextprotocol/ui"]`: once in `initialize` or, in the protocol of 2026-07-28, with every request. For such a client the three tools name the page in `tools/list` (`_meta.ui.resourceUri`), every tool says that only the model may call it (`_meta.ui.visibility` is `["model"]`, and the page calls none), `resources` is among the capabilities of the server, and an answer with a table has its rows for the page. For every other client, what the server says of itself, its list of tools and the answers of its tools are byte for byte what they are without the page. The page itself is given to any client that asks for it: a host need not say what it shows when it reads a resource.
+- **The rows for the page** are in the answer's `_meta["io.github.josaum/arrow-preview"]`, as `{"rows": [[1, "tea"], [2, "coffee"]]}`: each row is the list of its values in the order of `structuredContent.columns`, where the page finds their names and types. They are the rows and the values of the text, cut where the text cuts them, so the page shows a person what the model was shown. Where the text says something of the rows beyond their number, as that a table they were made of had been cut or that a driver rounded a column, the same sentences are beside them as `"remark"`: without them a person would take a part for the whole. So is the sentence about a statement that changed data and whose rows cannot be shown, where there is no table and no `rows`. The page reads nothing out of the text. An answer carries those rows twice for that. The second time they are 64 KiB at most.
+- **A host that shows pages and does not say so** is told of none. The reference host of MCP Apps is one ([docs/upstream](../docs/upstream/README.md), row 8). `--table-view all` tells every client what a client that says it is told. `--table-view none` tells nobody: the server then has no resources, and `resources/list` is a method that it does not have.
+- **What the page says:** how many rows and columns the result has, how many of them it shows, whether the source had more rows than the result kept, and what else the answer remarks on these rows. A statement that returned no table, an error and a call that was cancelled are each said in a sentence. It takes its colours and its font from the host, in the light and in the dark theme, and tells the host how much room it needs.
+
 ## Options
 
 What `arrow_mcp_server --help` prints, from its first option on:
@@ -251,6 +261,11 @@ What `arrow_mcp_server --help` prints, from its first option on:
                            options stand alone.
   --input-timeout-seconds N
                            Give up on a handle of another server that sends nothing for so long. Default 60.
+  --table-view WHO         Who is offered the page that shows a result as a table in a host of MCP Apps.
+                           declared: the clients that say that they show such pages. This is the default.
+                           all: every client. Some hosts show such pages and do not say so.
+                           none: nobody. The server then has no resources, and nothing for a page with the
+                           tools or in their answers.
   --version, --help
 ```
 
@@ -284,6 +299,7 @@ At the end of its input the server answers the calls that are still running, let
 - Handles are bearer references with 80 random bits. Flight listens on loopback unless you say otherwise, without TLS. On a shared machine, `--flight-uri grpc+unix:///path` keeps other users out.
 - Everything read from files, from other servers and from Flight is validated in full before it is used.
 - The first rows of a result are shown to the model. They are data from your sources, and the server does not judge what they say.
+- In a host that shows MCP Apps, a person sees those rows as a table too ([A result as a table in the chat](#a-result-as-a-table-in-the-chat)). The page that draws it runs in the host's sandbox, asks no other site for anything and calls no tool. It writes every name and every value as text: nothing in a table is read as markup. `--table-view none` leaves the page out.
 - **The process stays within its limit.** `--max-held-bytes` and `--max-result-bytes` are one budget, and everything counts against it: what is read from files, the rows of databases, shared memory, tables that a client is still fetching, answers with many rows in them until the client has read them, and what DuckDB may take for itself. When something does not fit, the oldest handles that nobody is fetching go. A new result that takes the handles beyond `--max-held-bytes` pushes out the same ones first, and one that is being fetched only when no other is left: its client still gets all rows. If that is not enough the call is refused, and the answer says so. It does not wait, and a question is not cut short for it. A statement that changes data has run by then: it is answered with the rows that there was room for, or with none in the message if they did not fit there. With limits of 530 MB, and so 798 MB with what is set aside for the process, 27 ways to use the server, ten calls at once among them, took 755 MB at most in several runs; CI runs them. A CSV file is read a few megabytes ahead, so a large one needs a `--max-held-bytes` of 10 MB or more. Not in the budget: what a driver holds of one batch before the server has it, the memory of drivers written in Go (Flight SQL, Snowflake, BigQuery), what a profile gives DuckDB with a `memory_limit` of its own, and the requests that wait or run: their messages are kept to 64 MiB in all (parsed they take more), and a call beyond that is answered with an error. For tool calls, the reservation also counts 4,096 bytes per message, or per item in a batch. A standalone message may exceed the reservation limit by at most 4,096 bytes when no other reservation is held; a batch has no such exception. The answers of a `2025-03-26` batch, which are kept until the last one is there, count, and a call whose answer does not fit is answered with an error. Nor is shared memory of another server that a load reads from: it is that server's. Clients that have mapped a table keep its pages, also when its handle is gone.
 - Ten large questions at once do not all fit into a small budget, and those that do not are refused. DuckDB needs 64 MB for each call and its rows need room as well.
 - Shared memory counts in whole system pages; the handle and transport still report the logical IPC file length.
@@ -307,9 +323,21 @@ This starts the server as a process and checks it from outside: the protocol wit
 
 CI (`.github/workflows/build.yml`) builds with GCC and Clang with warnings as errors, runs this suite on a build with AddressSanitizer and UBSan and the unit tests with ThreadSanitizer, and fails below 95% line coverage of the server.
 
+The page of the table is tested in a browser:
+
+```bash
+npm ci                                                              # at the top of the repository: Playwright and the SDK of MCP Apps
+npx playwright install chromium                                     # the browser, once
+npx vitest run --config cpp/tests/view/vitest.config.ts
+```
+
+This starts the server, reads the page from it with `resources/read` and shows it in Chromium, with the host's end of MCP Apps as the official SDK has it (`AppBridge` of `@modelcontextprotocol/ext-apps`): once in a sandboxed frame of its own, and once the way the reference host loads a page, through a document of another origin that writes it into a frame. The results that it shows are answers of the server. The test fails on a request that the page makes, on a value that is read as markup, and on a message of the page that the SDK does not accept. CI runs it. `ARROW_MCP_SERVER=<binary>` tests another build.
+
 Where the memory of the process goes: `python3 cpp/tests/memory_profile.py` runs its 27 scenarios with fixed limits (files, SQLite and DuckDB, ten calls at once, shared memory and Flight), most of them with more than one allocator, and prints for each run the peak of resident memory, what it was made of, and what was left after every handle was released. With `--allocator system --ceiling BYTES` it runs the server as it is, in half a minute, and fails if it took more than that. All of it takes a minute and a half, and needs the drivers of SQLite and DuckDB. The top of the file says what the columns are. It reads more from a server that was started with `ARROW_MCP_MEMORY_TRACE=<file>`, which makes the server write its own counts to that file every 10 ms; nothing else uses that.
 
 Not exercised against a live service: SQL Server and Databricks (their drivers load and try to connect), real AWS and Azure accounts, and Google Cloud Storage. macOS and Windows are not supported: the shared-memory route is Linux's.
+
+Of the hosts of MCP Apps, the page was shown in one: the reference host, `examples/basic-host` of [modelcontextprotocol/ext-apps](https://github.com/modelcontextprotocol/ext-apps) at its commit `28501ce`, by hand on 2027-01-02, with `--table-view all`, in the light and in the dark theme. It was tried in no product: not in Claude, ChatGPT or VS Code.
 
 ## Notes on the design
 
