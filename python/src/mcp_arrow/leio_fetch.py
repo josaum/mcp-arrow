@@ -30,13 +30,13 @@ LEIO_CODE = Program("leio-code", "2.8.0", "https://github.com/josaum/leio-code/r
     ("Windows", "AMD64"): ("leio-code-windows-amd64.exe", "dafe1de97f8aa0229dbd9ad81352efdb4f31933ea46eefad302a24016236933b"),
 }, "LEIO_BIN")
 
-# Not one before 0.2.0: those accept a proof of False.
-LEANBC_ARROW = Program("leanbc-arrow", "0.2.0", "https://github.com/josaum/leanbc/releases/download/v0.2.0", {
-    ("Linux", "x86_64"): ("leanbc-arrow-linux-amd64", "73f8b8975f124d3e59d462e9ad2ffbefef49357aece6e46b886e2299df06eaeb"),
-    ("Linux", "aarch64"): ("leanbc-arrow-linux-arm64", "efd351ad8292fd76462724167372ade3b97c2119ae360c400c4838cd106f7334"),
-    ("Darwin", "arm64"): ("leanbc-arrow-darwin-arm64", "53384a0f1cf4467a04f4717f71cd0cfe409f84b398746511ae1481532fd004bc"),
-    ("Darwin", "x86_64"): ("leanbc-arrow-darwin-amd64", "b24dc03c9a5b9480eed8176470460cdf5c46c2444d3af0958d9972f41cc46825"),
-    ("Windows", "AMD64"): ("leanbc-arrow-windows-amd64.exe", "da6ee4506ef93e88b7f649940939d0910dbdbdc7a0cec9c15525f716898b09ab"),
+# Not one before 0.2.1: earlier versions accept proofs of False.
+LEANBC_ARROW = Program("leanbc-arrow", "0.2.1", "https://github.com/josaum/leanbc/releases/download/v0.2.1", {
+    ("Linux", "x86_64"): ("leanbc-arrow-linux-amd64", "1a8d946f138e55b4fff6e707804ab7ae991e534d58426a5d101052c65c1657b9"),
+    ("Linux", "aarch64"): ("leanbc-arrow-linux-arm64", "73f285688ec7dba536ae0eb8e793e82af7c4b634c7b3db3387b4050886411a91"),
+    ("Darwin", "arm64"): ("leanbc-arrow-darwin-arm64", "06705cd55e1109ee17a7903ad1715f7f0db67d222c7f52b587a371e826792a43"),
+    ("Darwin", "x86_64"): ("leanbc-arrow-darwin-amd64", "811856a9beb6bf1c2834e09afad21f5964491dccff010445e19e21fa42a29207"),
+    ("Windows", "AMD64"): ("leanbc-arrow-windows-amd64.exe", "bef3d2187d6bd602596adc255cd65368188bac8ce5b8862f55f29be9adeb8e03"),
 }, "LEANBC_ARROW")
 
 
