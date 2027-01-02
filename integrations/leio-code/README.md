@@ -137,38 +137,57 @@ What the model reads, and how long the answer takes, for the same question asked
 in each of four ways. `command` is the output of `leio-code … --json`, where it
 has that question. `rows` is this server with a client that has no data plane,
 `handle` with one that has it, until the table is in its memory, and `bridge` is
-behind `integrations/qwen-code`.
+behind `integrations/qwen-code`. In `rows` the limit on an answer was taken away:
+with it, 65536 bytes of rows are the most. Every time has the refresh in it.
 
 | Question | Rows | command | rows | handle | bridge |
 |---|---:|---:|---:|---:|---:|
-| mcp-arrow: every symbol | 3,885 |  | 903,071 B, 35 ms | 846 B, 5 ms | 1,998 B, 5 ms |
-| mcp-arrow: functions with "test" in the name | 446 |  | 153,126 B, 5 ms | 843 B, 4 ms | 2,237 B, 6 ms |
-| mcp-arrow: every section of the wiki | 174 |  | 264,135 B, 3 ms | 671 B, 4 ms | 1,840 B, 3 ms |
-| mcp-arrow: dead code | 637 | 120,382 B, 41 ms | 360,423 B, 52 ms | 1,316 B, 47 ms | 2,866 B, 44 ms |
-| mcp-arrow: callers of text_of | 4 | 910 B, 35 ms | 1,579 B, 36 ms | 1,579 B, 36 ms | 1,579 B, 36 ms |
-| leio-code: every symbol | 11,790 |  | 2,930,632 B, 123 ms | 850 B, 6 ms | 2,217 B, 6 ms |
-| leio-code: functions with "test" in the name | 33 |  | 10,681 B, 2 ms | 10,681 B, 3 ms | 2,288 B, 6 ms |
-| leio-code: every section of the wiki | 701 |  | 924,924 B, 13 ms | 671 B, 6 ms | 1,912 B, 5 ms |
-| leio-code: dead code | 435 | 86,590 B, 83 ms | 254,133 B, 95 ms | 1,316 B, 89 ms | 2,860 B, 88 ms |
-| leio-code: callers of canonical_repo | 5 | 1,018 B, 77 ms | 2,216 B, 80 ms | 2,216 B, 78 ms | 2,216 B, 78 ms |
+| mcp-arrow: every symbol | 3,885 |  | 903,075 B, 67 ms | 850 B, 15 ms | 2,002 B, 15 ms |
+| mcp-arrow: functions with "test" in the name | 446 |  | 153,131 B, 18 ms | 848 B, 14 ms | 2,242 B, 15 ms |
+| mcp-arrow: every section of the wiki | 174 |  | 264,140 B, 46 ms | 676 B, 43 ms | 1,845 B, 40 ms |
+| mcp-arrow: dead code | 637 | 120,382 B, 45 ms | 360,423 B, 64 ms | 1,316 B, 56 ms | 2,866 B, 54 ms |
+| mcp-arrow: callers of text_of | 4 | 910 B, 42 ms | 1,579 B, 42 ms | 1,579 B, 44 ms | 1,579 B, 43 ms |
+| leio-code: every symbol | 11,790 |  | 2,930,635 B, 192 ms | 853 B, 23 ms | 2,220 B, 23 ms |
+| leio-code: functions with "test" in the name | 33 |  | 10,687 B, 20 ms | 10,687 B, 20 ms | 2,294 B, 22 ms |
+| leio-code: every section of the wiki | 701 |  | 924,929 B, 89 ms | 676 B, 69 ms | 1,917 B, 65 ms |
+| leio-code: dead code | 435 | 86,590 B, 94 ms | 254,133 B, 105 ms | 1,316 B, 98 ms | 2,860 B, 93 ms |
+| leio-code: callers of canonical_repo | 5 | 1,018 B, 83 ms | 2,216 B, 82 ms | 2,216 B, 85 ms | 2,216 B, 82 ms |
 
 On Intel(R) Xeon(R) Processor @ 2.30GHz, 4 CPUs, Linux, in a container, on 2027-01-02, with leio-code 2.8.0: the median of 5
-runs, for this repository at `94e9e26` and leio-code at `2ef1e3e`. Indexing took
-1.2 s and 2.9 s, and the wiki 30 ms and 52 ms.
+runs of this server as it is since answers are refreshed, for this repository at
+`94e9e26` and leio-code at `2ef1e3e`. Indexing took
+1.6 s and 3.1 s, and the wiki 34 ms and 58 ms.
 
 - **A large answer costs the model about the same whatever its size:** a handle
   is less than 1,400 bytes for 174 rows and for 11,790.
 - **A small answer gains nothing.** Below 32 kB the rows are in the message, and
   the callers of one symbol are longer here than from the command.
-- **Without the data plane this server is the dearer way.** Dead code is three
+- **Without the data plane `graph` is the dearer way.** Dead code is three
   times as long as the output of the command, because each row has its fields
   and the whole entity as JSON beside them.
 - **Most of the time of a graph question is the command's own.** Each one starts
   it anew.
 - A question about all symbols in SQL, over their handle in `arrow_mcp_server`,
-  was 2,387 bytes and 35 ms for leio-code.
+  was 2,387 bytes and 37 ms for leio-code.
 
-leio-code's own MCP server is not in the table. It chooses and ranks a small
+### With a model
+
+Claude Code was asked three questions about leio-code at
+`2ef1e3e`, twice each, on 2027-01-02: with this server alone, and with Bash, Grep,
+Read and the `leio-code` command.
+
+| Question | This server | Its own tools and `leio-code` |
+|---|---|---|
+| Which dead code do the documents mention in backticks? 11 names | 11 and 11, 14 s, $0.06 | 15 and 12, 31 s, $0.16 |
+| Which 5 files under `src/` define the most functions? | right twice, 8 s, $0.05 | right twice, 19 s, $0.12 |
+| Who calls `canonical_repo`? | right twice, 4 s, $0.04 | right twice and with both lines, 11 s, $0.06 |
+
+Times and costs are means of the two runs. Twelve runs of one model, on questions
+that suit SQL, say that it can be used well, and not how often it is the better way.
+The tool's description names the values of `language` and `kind` since then, which
+the model had to look up for the second question: it took 4 s in two more runs.
+
+leio-code's own MCP server is in neither table. It chooses and ranks a small
 context, which is another question than these.
 
 ```bash

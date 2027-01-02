@@ -312,6 +312,7 @@ async def sql(ctx: Context, query: str, graph_kind: str = "", graph_needle: str 
     """SQL (DuckDB) over the repository as it is now. Use it to count, rank or join instead of reading rows.
 
     Tables: symbols(name, qual_name, kind, path, line, language), articles(title, body, topic, source_path, heading_path, line) from the documentation, triples(s, p, o, graph).
+    language and kind are in lower case: 'rust', 'python', 'typescript'; 'function', 'method', 'class', 'struct', 'enum', 'constant', 'variable', 'module'. A method is no 'function': for all functions take both.
     With graph_kind, and graph_needle where it needs one, the answer of the `graph` tool is a table too, named graph. For dead-code it has symbol_name, file, line, caller_count.
     Example, dead code that the documentation still names, with graph_kind "dead-code":
     select distinct g.symbol_name, g.file, a.source_path from graph g join articles a on contains(a.body, '`' || g.symbol_name || '`')
