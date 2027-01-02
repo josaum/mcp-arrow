@@ -24,6 +24,8 @@ The envelope of the data plane has a version of its own, 1.0.0 ([docs/data-plane
 
 - cpp: **the server opens only what is listed.** Started without `--allow`, it opens only databases in memory. Before, it opened every database and path that its process could reach. A setup without `--allow` needs `--allow` for its sources, or `--allow '*'` ([#4])
 - cpp: a directory is scanned as a whole only if it was listed with `/` at its end. To scan one that was listed without it, list it with the `/` ([#5])
+- cpp: a path that is given to `--allow` from where the server is started may have no `..` in it. The server stops at start and says so: write the path without it ([#5])
+- ts: `rowsFromTable` gives the keys of a map as text, and nested lists and structs as the Python client does. A decimal or a timestamp inside a union is read by the place of its value, where it came as digits or with a fraction ([#1])
 - cpp: **the process stays within one budget**, which `--max-held-bytes` and `--max-result-bytes` make together. What does not fit is refused, and is not queued. A question that runs out of memory is an error, where it used to answer with its first rows. The defaults are larger, 8 GiB in all on every machine: one with less memory, or a container with a lower limit, needs `--memory-limit` ([#9])
 - cpp: DuckDB gets a share of the budget and writes nothing to disk, so a large sort fails. SQL that names `memory_limit`, `max_memory` or `temp_directory` and has `SET`, `RESET` or `PRAGMA` anywhere is refused. A DuckDB profile with `lock_configuration` has to set `memory_limit` and `temp_directory` itself, or it is refused. SQLite has 64 MB for all its connections ([#9])
 - cpp: a JSON-RPC batch has at most 4,096 messages, its answers count as memory, and tool calls that wait or run may have 64 MiB of messages in all ([#9])
@@ -34,6 +36,7 @@ The envelope of the data plane has a version of its own, 1.0.0 ([docs/data-plane
 ### Fixed
 
 - cpp: what three readers reproduced in the server as it was merged. Among it: a Parquet row group without rows is not read any more, where Arrow ended the process over one whose column is a dictionary of an extension type. A call that is cancelled keeps no handle. A table of small batches goes over Flight batch by batch, and not a few rows a message. A JSON-LD context that makes a keyword of a column is refused: readers gave up on such documents, or dropped statements without a word. ts: a timestamp was read up to 1 ms forward, and a dictionary with 64-bit indices threw. The pull request has the whole list ([#5])
+- python: the client takes unions and tables without rows. The data plane puts its sockets in `/tmp` when the temporary directory is too deep for the path of a Unix socket, where it offered no shared memory at all ([#1])
 - cpp: the keys of a JSON-LD map are not read as properties. The English text of a map by language was refused as "not an IRI" ([#6])
 - cpp: the server ended when some columns of an Arrow file with some hundred record batches were read for a few rows, after a few such scans ([#15])
 - cpp: the server ended on a table whose numeric column declares no digits at all, which a file can claim ([#15])

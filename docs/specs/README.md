@@ -29,4 +29,4 @@ The line under the title says the status, in one of five words.
 - A measured figure names the commit that it was measured at and the command that gives it. So does a count that will move, such as the number of tests.
 - A decision of the owner is written into the spec, under the question that it answers, and is marked as the owner's. What it costs in the design goes into [cpp/ARCHITECTURE.md](../../cpp/ARCHITECTURE.md#decisions-and-their-costs) with the work.
 - An implemented spec has no box that is not ticked. What was not done is named under "Outcome", and is a box no longer.
-- An implemented spec is not edited again, but to keep its links alive. Work that is left over gets an issue that names the spec when somebody takes it up, or a spec of its own.
+- An implemented spec is not edited again, but to keep its links alive and to name the issues of what it left over. Work that is left over gets an issue that names the spec, once the owner has agreed to it, or a spec of its own. Look under "Left over" for the issue before opening one.

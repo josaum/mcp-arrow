@@ -20,7 +20,9 @@ warning that passes here fails there: build with it once before a push. After ed
 
 The server is a process that reads one JSON-RPC message per line on stdin and answers on stdout. It needs
 `ADBC_DRIVER_PATH` to point at installed drivers (`dbc install sqlite` is enough for the calls below). Started
-without `--allow` it opens only databases in memory; give it `--allow <path>/` or `--allow '*'` for anything else.
+without `--allow` it opens only databases in memory, `sqlite://` and `duckdb://`. A list replaces that: with
+`--allow <path>/` alone those two are refused as well. A flow that needs a file and a database in memory has both in its
+list, `--allow <path>/ --allow sqlite://:memory:`, and uses that name as the URI. `--allow '*'` opens everything.
 
 ```bash
 export ADBC_DRIVER_PATH=<directory with the drivers>

@@ -135,7 +135,7 @@ Every server of this repository writes these for a result with a handle. A tool 
 | `handleId` | The handle: `hdl_` and a ULID. The model passes it to other tools |
 | `rowCount` | How many rows the table has. The Python server says `-1` for a `RecordBatchReader`, which it has not read yet |
 | `byteSize` | How many bytes the table takes where the server holds it. `-1` as for `rowCount` |
-| `columns` | The columns in their order. Each has its `name`, its `arrowType`, which is the Arrow type as text (`decimal128(3, 2)`), and `nullable` |
+| `columns` | The columns in their order. Each has its `name`, its `arrowType` and `nullable`. `arrowType` is the Arrow type as the server's Arrow library writes it: `decimal128(3, 2)` from the Python and C++ servers, `Decimal[3e+2]` from the Node data plane. It is there to be read, and not for a program to parse |
 | `expiresAt` | When the lease ends, unless it is extended |
 
 The C++ server adds these to a result with a handle:

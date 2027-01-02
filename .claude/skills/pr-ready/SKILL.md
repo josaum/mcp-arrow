@@ -16,10 +16,11 @@ git diff --stat origin/main...HEAD
 gh api repos/{owner}/{repo}/pulls/N --jq '{head: .head.sha, mergeable_state, draft}'
 gh api "repos/{owner}/{repo}/commits/<head>/check-runs?per_page=100" --jq '.check_runs[] | "\(.conclusion // .status)  \(.name)"'
 gh api "repos/{owner}/{repo}/pulls/N/reviews?per_page=100" --jq '.[] | "\(.user.login)  \(.state)  \(.commit_id[0:7])"'
-gh api "repos/{owner}/{repo}/pulls/N/comments?per_page=100" --jq '.[] | "\(.user.login)  \(.commit_id[0:7])  \(.path):\(.line)  \(.body[0:120])"'
+gh api "repos/{owner}/{repo}/pulls/N/comments?per_page=100" --jq '.[] | "\(.user.login)  \(.original_commit_id[0:7])  \(.path):\(.line)  \(.body[0:120])"'
+gh api "repos/{owner}/{repo}/issues/N/comments?per_page=100" --jq '.[] | select(.body | contains("codex-review-state")) | .body' | grep -o 'codex-review-state[^>]*'
 ```
 
-A review counts for the commit that it read. One of an earlier commit says nothing of the last one.
+A review counts for the commit that it read. One of an earlier commit says nothing of the last one. For a comment that commit is `original_commit_id`: GitHub moves `commit_id` along to the last commit for as long as the line is there. Codex writes no review when it finds nothing, so what it read last, and whether it found anything, is in the state that the last command prints from its summary in the conversation.
 
 ## 2. Read the diff as its reviewer
 
@@ -42,9 +43,9 @@ Write the test, see it fail for the reason that was reported, then fix. A fix wi
 
 For everything: `uvx pre-commit@4.7.0 run --all-files` and `python3 scripts/check_docs.py`. Then by what the diff touches, with the commands of the table at the top of `AGENTS.md`:
 
-- TypeScript: `PYTHON=python npx vitest run`, then `npm run build`.
-- Python: `pip install "./python[dev]"`, then `python -m pytest python/tests`.
-- `cpp/`: the unit tests and the server's tests on a build with `-DARROW_MCP_SANITIZE=ON -DARROW_MCP_WERROR=ON` and on one with `-DCMAKE_CXX_COMPILER=clang++-18 -DARROW_MCP_WERROR=ON`. If it touches what the server keeps in memory, `python cpp/tests/memory_profile.py --allocator system --ceiling 798435456`. Then drive the server by hand, as the verify skill shows: tests are no substitute for that.
+- Python: `pip install "./python[dev]"`, then `ARROW_MCP_TESTS_NO_SKIPS=1 python -m pytest python/tests`. CI takes a skipped test for a failure, and so does that variable.
+- TypeScript, after the Python package is installed: `PYTHON=python npx vitest run`, which has to end with no test skipped, then `npm run build`.
+- `cpp/`: `cmake --build` all of each build, then the unit tests and the server's tests on a build with `-DARROW_MCP_SANITIZE=ON -DARROW_MCP_WERROR=ON` and on one with `-DCMAKE_CXX_COMPILER=clang++-18 -DARROW_MCP_WERROR=ON`. If it touches what the server keeps in memory, `python cpp/tests/memory_profile.py --allocator system --ceiling 798435456`. Then drive the server by hand, as the verify skill shows: tests are no substitute for that. CI also measures how many lines the tests run, and runs the unit tests with ThreadSanitizer: a change that adds code without a test, or that is about threads, is built for those too (`cpp/README.md`, "Build").
 
 ## 6. Write it down
 

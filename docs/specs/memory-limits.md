@@ -14,7 +14,7 @@ The process stays within one limit that the operator sets, and CI fails when it 
 | R2 One ceiling | Done: `--memory-limit`. Without a memory option the limits are those of 8 GiB in all. |
 | R3 Count all that a handle keeps | Done. Rows of databases are copied into the pool, and every buffer counts by the pool that it came from. A result that the budget has no room for is refused, and is not cut for it any more. |
 | R4 Calls at one time share the budget | Done. What does not fit is refused, and does not wait. Of ten DuckDB results of 100 MB at once on 530 MB, about seven are refused (#9). |
-| R5 Give memory back | Done. Four fifths of what handles took is back within 10 seconds (`test_memory_of_handles_that_are_gone_goes_back` in `cpp/tests/test_limits.py`). No allowance in bytes was set. |
+| R5 Give memory back | Done, with a reservation. Four fifths of what handles took is back within 10 seconds in most runs, and not in all (`test_memory_of_handles_that_are_gone_goes_back` in `cpp/tests/test_limits.py`): see below. No allowance in bytes was set. |
 | R6 Bound the engines in the process | Done. DuckDB has a share of the budget and no directory for temporary files. All connections of SQLite together have 64 MB. |
 | R7 A check in CI | Done: the step above. It counts sealed shared memory as well as resident memory. |
 | R9 Fetches in progress | Done. They count, and are the last to go. A client that takes nothing for as long as a lease lasts loses the rest when the memory is needed, with Flight's `UNAVAILABLE`. |
@@ -24,6 +24,7 @@ The process stays within one limit that the operator sets, and CI fails when it 
 ### Differs from the goals
 
 - **Goal 2** is met with one reservation. The process survives, and the refusal names the limit. Handles do not all survive: the oldest that nobody is fetching go first, to make room.
+- **R5 holds in most runs, and not in all.** The server lets glibc keep 32 MiB free at the end of each of its heaps, of which there are eight at most (`M_TRIM_THRESHOLD` and `M_ARENA_MAX`, set where the program starts), and `malloc_trim` gives back the free pages inside a heap but not its end, other than the first heap's. So what stays after everything was released differs from run to run: 11 to 139 MB above idle in about fifty runs of the test's steps at `ccbf0d7`, where the test allows 88. It failed in one of the two runs of CI for #22, and in two of those fifty.
 - **Goal 4, speed,** was timed by hand for #9. Its description says that a server in steady use was within about 10% of what it was in each kind of call that was timed, and that DuckDB was at 88 to 97% from run to run. No test or script of the repository measures the speed of the server.
 - **Goal 5, existing configurations keep working,** was given up where the limit needed it. A question that runs out of memory is an error, and no longer answers with its first rows. SQL that sets `memory_limit`, `max_memory` or `temp_directory` is refused. A DuckDB profile with `lock_configuration` has to name `memory_limit` and `temp_directory` itself (#9). A large CSV file needs a `--max-held-bytes` of 10 MB or more (#10).
 - **Of the five success metrics, CI measures the first.** Its stretch, 0.9 of the ceiling, was not reached. The second was not measured: nothing runs the server under a container's limit, or for an hour. The third has no figure, because no allowance was set. The fourth was timed by hand, as said above. The fifth was not counted.
@@ -32,13 +33,14 @@ The process stays within one limit that the operator sets, and CI fails when it 
 
 ### Left over
 
-- R8, the default from the container's limit.
-- R10, a report of the memory in use by category. The measuring hook of R1, `ARROW_MCP_MEMORY_TRACE`, is all there is.
-- Why a handle is gone, when it was dropped for memory.
-- The line at start about the limits, also without `--memory-limit`.
-- The gate under a container's limit, and a run of an hour.
-- A measure of speed that can be run again.
-- The memory of drivers written in Go under load, and with it the 256 MiB that are set aside, which `cpp/README.md` calls provisional.
+- R8, the default from the container's limit (#23).
+- R10, a report of the memory in use by category. The measuring hook of R1, `ARROW_MCP_MEMORY_TRACE`, is all there is (#24).
+- Why a handle is gone, when it was dropped for memory (#25).
+- The line at start about the limits, also without `--memory-limit` (#26).
+- The gate under a container's limit, and a run of an hour (#27).
+- A measure of speed that can be run again (#28).
+- The memory of drivers written in Go under load, and with it the 256 MiB that are set aside, which `cpp/README.md` calls provisional (#29).
+- What the heaps of glibc keep at their ends after a release, which is why R5 does not hold in every run.
 - What is under "P2: future considerations".
 
 The sections below are the spec as it was written before and during the work, with the figures of that time. Their boxes are ticked by what was merged, and a sentence that spoke of the state of the work now says what became of it. The file as it was last written during the work is its first version in the history: `git log --follow docs/specs/memory-limits.md`.

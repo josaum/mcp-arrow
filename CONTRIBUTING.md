@@ -32,7 +32,7 @@ Every commit is signed: `main` takes no others, also not inside a pull request. 
 
 A pull request is merged with a merge commit, through GitHub, by the owner or by the agent that the owner tells to. Squashing and rebasing do not fit here. A session's branch is used again, which only works while `main` has the branch's own commits, and GitHub cannot sign the commits that a rebase makes.
 
-The ruleset of `main` asks for a pull request, signed commits, and the results of CodeQL and of code quality. It does not wait for "Build and test". So nobody merges, and nobody arms auto-merge, before that run has passed on the last commit and the review of that commit is in. `gh api repos/josaum/mcp-arrow/rulesets/31054857` shows what the ruleset requires, and `gh api repos/josaum/mcp-arrow/pulls/N/reviews` gives each review of pull request N with the commit that it read.
+The ruleset of `main` asks for a pull request, signed commits, and the results of CodeQL and of code quality. It does not wait for "Build and test". So nobody merges, and nobody arms auto-merge, before that run has passed on the last commit and the review of that commit is in. `gh api repos/josaum/mcp-arrow/rulesets/31054857` shows what the ruleset requires, and `gh api repos/josaum/mcp-arrow/pulls/N/reviews` gives each review of pull request N with the commit that it read. Codex writes no review when it finds nothing: what it read last, and whether it found anything, is in its summary among `gh api repos/josaum/mcp-arrow/issues/N/comments`.
 
 Nobody pushes to `main`, and its history is not rewritten. `git log --first-parent --oneline origin/main` has one line for each pull request that was merged.
 

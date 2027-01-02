@@ -4,10 +4,10 @@ Three packages in one repository, tested against each other. CI (`.github/workfl
 
 | Where | What it is | Set up | Test |
 |---|---|---|---|
-| `package.json`, `src/`, `test/`, `examples/`, `index.html` | The TypeScript package: the Arrow transport and the Node data plane (`src/arrow/`), and the site (the rest of `src/`) | `npm ci` | `PYTHON=python npx vitest run`, then `npm run build`, which also checks the types |
+| `package.json`, `src/`, `test/`, `examples/`, `index.html` | The TypeScript package: the Arrow transport and the Node data plane (`src/arrow/`), and the site (the rest of `src/`) | `npm ci`, and the Python package of the next row: six of the tests start it | `PYTHON=python npx vitest run`, then `npm run build`, which also checks the types. Without `PYTHON` those six are skipped, which CI takes for a failure |
 | `python/` | The `mcp-arrow` package. Its core, `_core.cpp`, is compiled against the Arrow inside pyarrow | `pip install "./python[dev]"`, and again after any change under `python/src`: the tests of all three packages import the installed copy | `python -m pytest python/tests` |
-| `cpp/` | `arrow_mcp_server`, for Linux | [The verify skill](.claude/skills/verify/SKILL.md): how to build it, start it and drive it | `ctest --test-dir cpp/build`, then `python -m pytest cpp/tests -n 4 --dist loadfile`. `ARROW_MCP_SERVER=<binary>` tests another build |
-| `docs/` | The wire format of handles, and its JSON Schema, which two test suites read. Specs in `docs/specs/`, faults of other projects in `docs/upstream/` | | |
+| `cpp/` | `arrow_mcp_server`, for Linux | [The verify skill](.claude/skills/verify/SKILL.md): how to build it, start it and drive it | `cmake --build cpp/build`, which builds the unit tests too, then `ctest --test-dir cpp/build` and `python -m pytest cpp/tests -n 4 --dist loadfile`. `ARROW_MCP_SERVER=<binary>` tests another build |
+| `docs/` | The wire format of handles, and its JSON Schema, which three test suites read. Specs in `docs/specs/`, faults of other projects in `docs/upstream/` | | |
 | everywhere | What the documents say | | `python3 scripts/check_docs.py` |
 | everywhere | What the job `lint` of CI checks | `npm ci`, for the check of the types | `uvx pre-commit@4.7.0 run --all-files`, before a push |
 
@@ -26,7 +26,7 @@ Three packages in one repository, tested against each other. CI (`.github/workfl
 - the documents say what the code now does, in the same commit, and `python3 scripts/check_docs.py` passes;
 - a change that a user or an operator would notice has its line in `CHANGELOG.md` under "Unreleased";
 - the body of the pull request follows `.github/PULL_REQUEST_TEMPLATE.md`, which GitHub fills in only in the browser;
-- what it leaves undone is a GitHub issue, and the pull request that does it says `Closes #N`.
+- what it leaves undone is named under "Not done" in the pull request, with its issue where it has one. An issue is opened when the owner has agreed to it, and the pull request that does the work says `Closes #N`.
 
 A rule of access (`--allow`, what SQL may reach, who can fetch a handle) and a limit on memory, size or time are for the owner to decide. Say so in the pull request, and leave the thread open for them.
 
@@ -49,7 +49,7 @@ Where each of these records goes is in [CONTRIBUTING.md](CONTRIBUTING.md#where-t
 | The envelope, a transport, a lease, what a reader checks, a term of a result | `docs/data-plane.md` and `docs/schemas/transport-envelope.schema.json` |
 | What `mcp_arrow` or `src/arrow/` exports | `python/README.md`, `README.md` |
 | A version that is needed (Arrow, pyarrow, Python, Node, MCP) | `README.md`, `cpp/README.md`, `python/README.md` |
-| What CI runs and what it requires | `cpp/README.md`, "Tested". How to read a run is in the verify skill |
+| What CI runs and what it requires | `.github/workflows/build.yml`, whose comments say why each step is there, and `cpp/README.md`, "Tested", for the server. In all three packages CI takes a skipped test for a failure, and it asks for a share of the lines of the server and of the Python package to be run. How to read a run is in the verify skill |
 | How the server works inside, a decision and what it costs | `cpp/ARCHITECTURE.md` |
 | What an operator has to know before a model uses the server | `cpp/README.md`, "Before you give it to a model", and `SECURITY.md` if what the server withstands changed |
 | Work that takes more than one pull request, or a decision of the owner | A spec: `docs/specs/README.md` says how |
