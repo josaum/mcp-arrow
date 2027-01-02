@@ -16,7 +16,8 @@
   tries it in a browser.
 -->
 <style>
-  :root { color-scheme: light dark; }
+  /* --quiet: text that says less than the values do, and can still be read. GrayText is too faint on a light ground. */
+  :root { color-scheme: light dark; --quiet: color-mix(in srgb, CanvasText 68%, Canvas); }
   html, body { margin: 0; padding: 0; }
   body {
     font: 13px/1.45 var(--font-sans, system-ui, sans-serif);
@@ -26,7 +27,7 @@
   #status {
     margin: 0;
     padding: 8px 10px;
-    color: var(--color-text-secondary, GrayText);
+    color: var(--color-text-secondary, var(--quiet));
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
@@ -56,10 +57,11 @@
     border-bottom-color: var(--color-border-primary, GrayText);
   }
   th .type, td { font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 12px; }
-  th .type { display: block; font-weight: 400; color: var(--color-text-tertiary, GrayText); }
+  th .type { display: block; font-weight: 400; color: var(--color-text-tertiary, var(--quiet)); }
   .number { text-align: right; }
-  #bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 0 10px 8px; }
-  #bar[hidden], #bar [hidden] { display: none; }
+  #bar, #own { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 0 10px 8px; }
+  #bar[hidden], #bar [hidden], #own[hidden], #own [hidden] { display: none; }
+  #sql { flex: 1; min-width: 12ch; font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 12px; }
   #bar .gap { flex: 1; }
   button, select, input {
     font: inherit;
@@ -76,7 +78,7 @@
   th button:focus-visible { outline: 2px solid var(--color-ring-primary, Highlight); }
   th[aria-sort="ascending"] button span:first-child::after { content: " \2191"; }
   th[aria-sort="descending"] button span:first-child::after { content: " \2193"; }
-  td.null { color: var(--color-text-tertiary, GrayText); font-style: italic; }
+  td.null { color: var(--color-text-tertiary, var(--quiet)); font-style: italic; }
 </style>
 </head>
 <body>
@@ -90,6 +92,11 @@
 <span class="gap"></span>
 <button type="button" id="prev" hidden>Previous</button>
 <button type="button" id="next">Show more rows</button>
+</div>
+<div id="own" role="group" aria-label="A statement of your own" hidden>
+<input id="sql" aria-label="SQL over this table, which is named result" placeholder="SELECT ... FROM result" autocomplete="off" spellcheck="false">
+<button type="button" id="run">Run</button>
+<button type="button" id="back" hidden>Back to the table</button>
 </div>
 <div id="frame" role="region" aria-labelledby="status" tabindex="0" hidden>
 <table><thead></thead><tbody></tbody></table>
@@ -112,6 +119,9 @@
   const clear = document.getElementById("clear");
   const prev = document.getElementById("prev");
   const next = document.getElementById("next");
+  const own = document.getElementById("own");
+  const sql = document.getElementById("sql");
+  const back = document.getElementById("back");
   let locale;
   let live = false; // whether the host passes a call of this page on to the server
   let table = null; // the table behind the handle that the answer named, and what of it is shown
@@ -181,7 +191,7 @@
   // The rows take what the host's room leaves beside the sentence and the controls.
   let room = 0;
   function place() {
-    if (room > 0) root.style.setProperty("--room", Math.max(120, room - status.offsetHeight - bar.offsetHeight - 2) + "px");
+    if (room > 0) root.style.setProperty("--room", Math.max(120, room - status.offsetHeight - bar.offsetHeight - own.offsetHeight - 2) + "px");
   }
 
   // The size of the page, for a host that gives it as much room as it takes. Measured as the SDK of MCP Apps measures it.
@@ -221,6 +231,8 @@
     frame.hidden = true;
     frame.removeAttribute("aria-busy");
     bar.hidden = true;
+    own.hidden = true;
+    back.hidden = true;
     table = null;
   }
 
@@ -283,7 +295,7 @@
       title.replaceChildren(name, type);
       title.scope = "col";
       if (numeric(described.type)) title.classList.add("number");
-      if (table !== null) {
+      if (table !== null && !table.own) {
         // The name sorts: once upwards, again downwards, and a third time not at all.
         const button = document.createElement("button");
         button.type = "button";
@@ -317,10 +329,11 @@
     if (got.why !== undefined) return say(got.why, got.failed);
     if (live && got.handle !== "") {
       // What the answer brought is shown as it came. The controls ask the server for the rest.
-      table = { handle: got.handle, columns: got.columns, learned: false, total: got.count, whole: got.count, shown: got.rows.length, from: 0, before: [], paged: false, sort: null, where: null, asked: 0 };
+      table = { handle: got.handle, columns: got.columns, learned: false, total: got.count, whole: got.count, shown: got.rows.length, from: 0, before: [], paged: false, sort: null, where: null, asked: 0, own: false };
       offer(got.columns);
       controls();
       bar.hidden = false;
+      own.hidden = false;
     }
     draw(got.columns, got.rows);
 
@@ -451,7 +464,9 @@
       const got = read(await call(statement(wanted, from)));
       if (!current()) return;
       if (got.why !== undefined) return say(got.why, true);
-      Object.assign(now, wanted, { from, before, paged: true, shown: got.rows.length, total: from + got.count, columns: got.columns, learned: true });
+      Object.assign(now, wanted, { from, before, paged: true, shown: got.rows.length, total: from + got.count, columns: got.columns, learned: true, own: false });
+      bar.hidden = false;
+      back.hidden = true;
       draw(got.columns, got.rows);
       frame.scrollTop = 0;
       controls();
@@ -470,6 +485,39 @@
       if (current()) frame.removeAttribute("aria-busy");
     }
   }
+
+  // A statement that the person writes, over the table, which it names "result". It goes to the server as it is typed and
+  // is the only thing on this page that does. What it gives is shown as it comes: its first rows, and how many there are.
+  // What sorts, filters and pages is for the table and is put away meanwhile.
+  async function run() {
+    const now = table;
+    const typed = sql.value.trim();
+    if (now === null || typed === "") return;
+    const turn = ++now.asked;
+    const current = () => table === now && now.asked === turn;
+    frame.setAttribute("aria-busy", "true");
+    try {
+      const got = read(await call(typed));
+      if (!current()) return;
+      if (got.why !== undefined) return say(got.why, got.failed);
+      now.own = true;
+      bar.hidden = true;
+      back.hidden = false;
+      draw(got.columns, got.rows);
+      frame.scrollTop = 0;
+      let text = counted(got.count, "row") + " in " + counted(got.columns.length, "column") + ".";
+      if (got.rows.length === 0 && got.count > 0) text += " The rows are too long to show here.";
+      else if (got.rows.length < got.count) text += got.rows.length === 1 ? " This is the first." : " These are the first " + got.rows.length.toLocaleString(locale) + ".";
+      say(text + " They are of your statement." + (got.remark === "" ? "" : " " + got.remark));
+    } catch (error) {
+      if (current()) say("The host did not pass the request on: " + (error !== null && typeof error === "object" && typeof error.message === "string" ? error.message : "it was refused") + ".", true);
+    } finally {
+      if (current()) frame.removeAttribute("aria-busy");
+    }
+  }
+  document.getElementById("run").addEventListener("click", run);
+  sql.addEventListener("keydown", (event) => event.key === "Enter" && run());
+  back.addEventListener("click", () => load({}, 0, []));
 
   function controls() {
     prev.hidden = !table.paged;

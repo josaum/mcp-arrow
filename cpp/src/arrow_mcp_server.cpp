@@ -1083,7 +1083,7 @@ class HandleStore {
     held_bytes_ += handle->bytes;
     if (!handle->token.empty()) tokens_[handle->token] = handle->id;
     const std::string id = handle->id;
-    entries_[id] = Entry{std::move(handle), Steady::now() + ttl_, lease.expires};
+    entries_[id] = Entry{std::move(handle), Steady::now() + ttl_, lease.expires, Steady::now()};
     changed_ = true;
     wake_.notify_all();
     return lease;
@@ -1191,6 +1191,23 @@ class HandleStore {
     return it->second.expires;
   }
 
+  /// How many leases a handle has at most, from when it was made, that is only kept because a page reads it.
+  static constexpr int kLooked = 10;
+
+  /// A page has read the handle: its lease ends one lease from now, if that is later than it ends anyway, and never later
+  /// than kLooked leases after the handle was made. A page that stays open must not keep memory for ever.
+  void Looked(std::string_view id) {
+    std::unique_lock lock(mutex_);
+    const auto it = entries_.find(id);
+    if (it == entries_.end() || it->second.deadline <= Steady::now()) return;
+    const auto until = std::min(Steady::now() + ttl_, it->second.made + kLooked * ttl_);
+    if (until <= it->second.deadline) return;
+    it->second.expires += std::chrono::duration_cast<Clock::duration>(until - it->second.deadline);
+    it->second.deadline = until;
+    changed_ = true;
+    wake_.notify_all();
+  }
+
   void Clear() {
     std::vector<std::shared_ptr<Handle>> dropped;
     std::unique_lock lock(mutex_);
@@ -1216,6 +1233,7 @@ class HandleStore {
     std::shared_ptr<Handle> handle;
     Steady::time_point deadline;  // leases run on a clock that cannot be set back
     Clock::time_point expires;    // the same moment, as clients are told
+    Steady::time_point made;      // when the lease began
   };
   using Entries = std::map<std::string, Entry, std::less<>>;  // ids start with their time, so this is oldest first
 
@@ -5129,6 +5147,13 @@ class Server {
   ///
   /// The tables are written into a DuckDB in memory that is only there for this call. It can reach no file, no network and
   /// nothing of another call, also when this server may open every source, so this needs no entry of --allow.
+  /// A time as a person reads it: "90 seconds", "3 minutes", "2 hours".
+  static std::string Seconds(int64_t seconds) {
+    const auto [count, unit] = seconds % 3600 == 0 ? std::pair{seconds / 3600, "hour"} : seconds % 60 == 0 ? std::pair{seconds / 60, "minute"}
+                                                                                                           : std::pair{seconds, "second"};
+    return std::format("{} {}{}", Grouped(count), unit, count == 1 ? "" : "s");
+  }
+
   /// query_handles, and with `view` the page's own tool: the same statement over the same tables, of which the answer has
   /// the first rows only and the number of all, and nothing is kept.
   std::string QueryHandles(const Call& call, dom::element args, bool view = false) {
@@ -5158,7 +5183,14 @@ class Server {
       if (name.empty() || table.value.get_string().get(id) != simdjson::SUCCESS) return ToolError(call, "'tables' must have a handleId, as a string, under every name");
       if (!names.insert(Lower(name)).second) return ToolError(call, std::format("'tables' has the name '{}' twice. Capitals make no difference in SQL", name));
       auto source = OpenSource(call, id);
+      if (!source.ok() && view && source.status().IsKeyError()) {
+        // What a person reads, who has no query to run again. Looking keeps a table, and only for so long: HandleStore::Looked.
+        const auto lease = std::chrono::duration_cast<std::chrono::seconds>(store_->ttl()).count();
+        return ToolError(call, std::format("The table is gone: this server keeps a result for {}, and for as long as a page reads it, {} at most. Ask for it again.",
+                                           Seconds(lease), Seconds(lease * HandleStore::kLooked)));
+      }
       if (!source.ok()) return ToolError(call, std::format("Table '{}': {}", name, source.status().message()));
+      if (view && source->local != nullptr) store_->Looked(id);
       const auto known = std::find(ids.begin(), ids.end(), "urn:mcp:arrow:" + std::string(id));
       if (known != ids.end() && source->local != nullptr) {
         tables.push_back({name, {}, tables[static_cast<size_t>(known - ids.begin())].name});
@@ -5317,7 +5349,8 @@ class Server {
     }
     const std::string page_rows = cells.size() == 0 ? std::string("[]") : cells.Finish() + "]";
     const std::string text = schema.num_fields() == 0 ? std::string("The statement ran. It returned no table.")
-                                                      : std::format("{} rows in {} columns. This answer has {} of them, for the page.", Grouped(fetched.seen), schema.num_fields(), rows);
+                                                      : std::format("{} {} in {} {}. This answer has {} of them, for the page.", Grouped(fetched.seen), fetched.seen == 1 ? "row" : "rows", schema.num_fields(),
+                                                                    schema.num_fields() == 1 ? "column" : "columns", rows);
     FastJsonWriter w = Begin(call, page_rows.size() + listed.size() + 512);
     w.WriteRaw(",\"content\":[{\"type\":\"text\",\"text\":");
     w.WriteJsonString(text);
@@ -6523,7 +6556,9 @@ the rows are served from sealed shared memory and over Arrow Flight.
                            '*' is any host. Without it, only this machine.
   --allow-context URL      A table's JSON-LD context may refer to the context at URL. Repeat for more.
                            Without it, a context has to be written out in full.
-  --lease-seconds N        How long a handle lives unless its client extends it. Default 180.
+  --lease-seconds N        How long a handle lives unless its client extends it. Default 180. Where a host shows
+                           a result as a table, each time its page reads the handle keeps it for that long
+                           again, and for 10 times that long at most from when it was made.
   --drain-seconds N        How long running calls and clients fetching rows may go on after the input has ended.
                            Default 30.
   --inline-threshold N     Results smaller than N bytes go to data-plane clients as plain rows. Default 32768.

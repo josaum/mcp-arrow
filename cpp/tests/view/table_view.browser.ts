@@ -965,3 +965,185 @@ describe('R4: the page reads more rows, sorts and filters', () => {
     await shown.clean();
   });
 });
+
+describe('R8: a statement of the person\'s own', () => {
+  const THOUSAND = "with recursive n(i) as (select 0 union all select i + 1 from n limit 1000) select i, 'row ' || i as label from n";
+  const says = (shown: Shown, wanted: string) => expect.poll(() => shown.status(), { timeout: 10_000 }).toBe(wanted);
+
+  async function opened(sql: string): Promise<Shown> {
+    const shown = await show({}, { tools: true });
+    await shown.result(await server.sql(sql));
+    return shown;
+  }
+
+  it('runs over the table, shows what it gives, and goes back to the table', async () => {
+    const shown = await opened(THOUSAND);
+    const line = shown.view.getByRole('textbox', { name: 'SQL over this table, which is named result' });
+    await line.fill('select label, i * 2 as twice from result where i > 997 order by i desc');
+    await shown.view.getByRole('button', { name: 'Run', exact: true }).click();
+    await says(shown, '2 rows in 2 columns. They are of your statement.');
+    expect(await shown.table()).toEqual({ head: ['label : string', 'twice : int64'], rows: [['row 999', '1998'], ['row 998', '1996']] });
+    expect(shown.calls.at(-1)).toEqual({ name: 'query_table_view', tables: { result: expect.any(String) }, sql: 'select label, i * 2 as twice from result where i > 997 order by i desc' });
+    // What sorts and filters the table is not for these rows.
+    expect(await shown.view.locator('#bar').isHidden()).toBe(true);
+    expect(await shown.view.locator('thead button').count()).toBe(0);
+    // More than one answer holds: the first of them, and how many there are.
+    await line.fill('select * from result');
+    await line.press('Enter');
+    await says(shown, '1,000 rows in 2 columns. These are the first 200. They are of your statement.');
+    expect((await shown.table()).rows).toHaveLength(200);
+    await shown.view.getByRole('button', { name: 'Back to the table', exact: true }).click();
+    await says(shown, 'Rows 1\u2013200 of 1,000 rows in 2 columns.');
+    expect(await shown.view.locator('#bar').isVisible()).toBe(true);
+    expect(await shown.view.locator('thead button').count()).toBe(2);
+    await shown.clean();
+  });
+
+  it('shows what the engine says of a statement as it is, and keeps the rows', async () => {
+    const shown = await opened(EIGHT);
+    const line = shown.view.locator('#sql');
+    await line.fill('select nothing_of_that_name from result');
+    await line.press('Enter');
+    await expect.poll(() => shown.view.locator('#status').getAttribute('class'), { timeout: 10_000 }).toBe('failed');
+    expect(await shown.status()).toContain('Referenced column "nothing_of_that_name" not found');
+    expect((await shown.table()).rows).toHaveLength(5);
+    await line.fill("select * from read_csv('/etc/hostname')");
+    await line.press('Enter');
+    await expect.poll(() => shown.status(), { timeout: 10_000 }).toContain('disabled by configuration');
+    await line.fill('create table made as select 1 as a');
+    await line.press('Enter');
+    await expect.poll(() => shown.status(), { timeout: 10_000 }).toContain('1 row in 1 column.'); // DuckDB answers a change with its count
+    await line.fill("select '<img src=x onerror=alert(1)>' as \"<b>\"");
+    await line.press('Enter');
+    await says(shown, '1 row in 1 column. They are of your statement.');
+    expect(await shown.view.locator('img, b').count()).toBe(0);
+    await shown.clean();
+  });
+});
+
+describe('R7: a page that is open for longer than a lease', () => {
+  it('keeps its table while a person reads on, and says so when the table is gone', async () => {
+    const brief = new Server(['--lease-seconds', '2']);
+    try {
+      const shown = await show({}, { tools: true, server: brief });
+      await shown.result(await brief.sql(EIGHT));
+      const more = shown.view.getByRole('button', { name: 'Show more rows', exact: true });
+      await shown.page.waitForTimeout(1200);
+      await more.click();
+      await expect.poll(() => shown.status(), { timeout: 10_000 }).toBe('Rows 1\u20138 of 8 rows in 2 columns.');
+      await shown.page.waitForTimeout(1200); // 2.4 s after the table was made, which is more than its lease
+      await shown.view.locator('#sql').fill('select count(*) as n from result');
+      await shown.view.locator('#sql').press('Enter');
+      await expect.poll(() => shown.status(), { timeout: 10_000 }).toBe('1 row in 1 column. They are of your statement.');
+      await shown.page.waitForTimeout(2600); // and now nobody has read it for longer than a lease
+      await shown.view.getByRole('button', { name: 'Back to the table', exact: true }).click();
+      await expect.poll(() => shown.status(), { timeout: 10_000 }).toBe('The table is gone: this server keeps a result for 2 seconds, and for as long as a page reads it, 20 seconds at most. Ask for it again.');
+      expect(await shown.view.locator('#status').getAttribute('class')).toBe('failed');
+      expect((await shown.table()).rows).toHaveLength(1); // what was shown stays
+      await shown.clean();
+    } finally {
+      expect(await brief.close()).toBe(0);
+    }
+  }, 60_000);
+});
+
+describe('R6: the keyboard and a screen reader', () => {
+  const THOUSAND = "with recursive n(i) as (select 0 union all select i + 1 from n limit 1000) select i, 'row ' || i as label from n";
+
+  it('does everything from the keyboard', async () => {
+    const shown = await show({}, { tools: true });
+    await shown.result(await server.sql(THOUSAND));
+    const focused = () => shown.view.evaluate(() => document.activeElement?.id || document.activeElement?.textContent?.trim() || document.activeElement?.tagName);
+    const status = (wanted: string | RegExp) => expect.poll(() => shown.status(), { timeout: 10_000 }).toMatch(wanted);
+    // Tab goes through everything that does something, in the order in which it is on the page.
+    await shown.view.locator('body').click({ position: { x: 1, y: 1 } });
+    const order: unknown[] = [];
+    for (let stop = 0; stop < 10; stop++) {
+      await shown.page.keyboard.press('Tab');
+      order.push(await focused());
+    }
+    expect(order).toEqual(['column', 'op', 'value', 'apply', 'next', 'sql', 'run', 'frame', 'iint64', 'labelstring']); // by their ids, and the names of the columns
+    // Sorting: Enter on the name of a column.
+    await shown.page.keyboard.press('Enter');
+    await status(/^Rows 1\u2013200 of 1,000 rows/);
+    expect(await shown.view.locator('th[aria-sort="ascending"]').innerText()).toContain('label');
+    // Filtering: a value and Enter.
+    await shown.view.locator('#value').focus();
+    await shown.page.keyboard.type('7');
+    await shown.page.keyboard.press('Enter');
+    await status('Rows 1\u20131 of 1 row in 2 columns. Filtered.');
+    await shown.view.locator('#clear').focus();
+    await shown.page.keyboard.press('Space');
+    await status(/^Rows 1\u2013200 of 1,000 rows in 2 columns\.$/);
+    // Reading on and back: Space on a button.
+    await shown.view.locator('#next').focus();
+    await shown.page.keyboard.press('Space');
+    await status(/^Rows 201\u2013400 /);
+    await shown.view.locator('#prev').focus();
+    await shown.page.keyboard.press('Enter');
+    await status(/^Rows 1\u2013200 /);
+    // The rows scroll with the keys once they have the focus.
+    await shown.view.locator('#frame').focus();
+    await shown.page.keyboard.press('End');
+    await expect.poll(() => shown.view.locator('#frame').evaluate((frame) => frame.scrollTop), { timeout: 5_000 }).toBeGreaterThan(1000);
+    // A statement of one's own, and back.
+    await shown.view.locator('#sql').focus();
+    await shown.page.keyboard.type('select 1 as one');
+    await shown.page.keyboard.press('Enter');
+    await status('1 row in 1 column. They are of your statement.');
+    await shown.page.keyboard.press('Tab');
+    await shown.page.keyboard.press('Tab');
+    expect(await focused()).toBe('back');
+    await shown.page.keyboard.press('Enter');
+    await status(/^Rows 1\u2013200 /);
+    await shown.clean();
+  });
+
+  it('is a table to a screen reader, with what is sorted, what is busy and what is said', async () => {
+    const shown = await show({}, { tools: true });
+    await shown.result(await server.sql(EIGHT));
+    const view = shown.view;
+    expect(await view.getByRole('table').count()).toBe(1);
+    expect(await view.getByRole('columnheader').count()).toBe(2);
+    expect(await view.getByRole('row').count()).toBe(6);
+    expect(await view.getByRole('cell').count()).toBe(10);
+    expect(await view.getByRole('status').innerText()).toBe('8 rows in 2 columns. These are the first 5.');
+    expect(await view.getByRole('region', { name: '8 rows in 2 columns. These are the first 5.' }).count()).toBe(1); // the rows, named by what is said of them
+    expect(await view.getByRole('group', { name: 'Rows and filter' }).count()).toBe(1);
+    expect(await view.getByRole('group', { name: 'A statement of your own' }).count()).toBe(1);
+    for (const name of ['Column to filter', 'How to compare']) expect(await view.getByRole('combobox', { name }).count()).toBe(1);
+    expect(await view.getByRole('textbox', { name: 'Value to filter by' }).count()).toBe(1);
+    await view.getByRole('columnheader').first().getByRole('button').click();
+    await expect.poll(() => view.getByRole('columnheader').first().getAttribute('aria-sort'), { timeout: 10_000 }).toBe('ascending');
+    expect(await view.getByRole('columnheader').nth(1).getAttribute('aria-sort')).toBeNull();
+    expect(await view.locator('#frame').getAttribute('aria-busy')).toBeNull();
+    await shown.clean();
+  });
+
+  it('can be read where the host gives no colours', async () => {
+    for (const colorScheme of ['light', 'dark'] as const) {
+      const shown = await show({}, { colorScheme });
+      await shown.result(await server.sql('select null as missing, 1 as one'));
+      const ratios = await shown.view.evaluate(() => {
+        // The colours as the browser paints them, whatever way they were written in.
+        const canvas = document.createElement('canvas');
+        const painted = (color: string) => {
+          const context = canvas.getContext('2d', { willReadFrequently: true })!;
+          context.clearRect(0, 0, 1, 1);
+          context.fillStyle = color;
+          context.fillRect(0, 0, 1, 1);
+          return [...context.getImageData(0, 0, 1, 1).data].slice(0, 3);
+        };
+        const light = (color: string) => {
+          const [r, g, b] = painted(color).map((part) => (part / 255 <= 0.03928 ? part / 255 / 12.92 : ((part / 255 + 0.055) / 1.055) ** 2.4));
+          return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        };
+        const ground = light(getComputedStyle(document.body).backgroundColor);
+        const head = light(getComputedStyle(document.querySelector('th')!).backgroundColor);
+        const ratio = (text: number, behind: number) => (Math.max(text, behind) + 0.05) / (Math.min(text, behind) + 0.05);
+        return [ratio(light(getComputedStyle(document.querySelector('#status')!).color), ground), ratio(light(getComputedStyle(document.querySelector('th .type')!).color), head), ratio(light(getComputedStyle(document.querySelector('td.null')!).color), ground)];
+      });
+      for (const ratio of ratios) expect([colorScheme, ratio >= 4.5]).toEqual([colorScheme, true]);
+    }
+  });
+});
