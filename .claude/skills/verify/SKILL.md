@@ -55,6 +55,17 @@ Flows worth driving:
 
 ## CI
 
-`.github/workflows/build.yml` runs on every push. To see a change to it working, read the run:
-`gh api "repos/<owner>/<repo>/actions/runs?head_sha=<sha>"`, then the jobs and their logs. A green job is not
-proof that a step did its work: read the step's own output (the coverage step prints `TOTAL … %`).
+`.github/workflows/build.yml` runs for every pull request, on the result of merging it into `main`, and for each commit of `main`. It also runs every Monday, and when it is started by hand. A branch without a pull request gets no run: open the pull request, as a draft if it is not ready.
+
+The job `ci` stands for the whole run: it passes only when every other job has passed, and the summary of the run has the result of each. When a pull request may be merged is in `CONTRIBUTING.md`. A head commit can be without `ci` for three reasons: the pull request conflicts with `main`, the message of the commit has `[skip ci]`, or the Copilot cloud agent pushed it and the run waits for "Approve and run workflows" on the pull request.
+
+The job `lint` runs the hooks of `.pre-commit-config.yaml`, and the job `docs` runs `scripts/check_docs.py`. Run both before a push, so that CI is not the first to say it:
+
+```bash
+uvx pre-commit@4.7.0 run --all-files   # after `npm ci`: one hook is the project's TypeScript compiler
+python3 scripts/check_docs.py
+```
+
+One of the hooks, actionlint, checks the shell of `run:` steps only where `shellcheck` is installed. The runners of GitHub have it. On another machine it is installed once, with `uv tool install shellcheck-py==0.12.0.1`.
+
+To see a change to a workflow working, read the run: `gh api "repos/<owner>/<repo>/actions/runs?head_sha=<sha>"`, with the last commit of the pull request's branch, then the jobs and their logs. A green job is not proof that a step did its work: read the step's own output (the coverage step prints `TOTAL … %`). `.github/workflows/release.yml` runs only for a tag `vX.Y.Z`, so a change to it is not seen working before the next release.
