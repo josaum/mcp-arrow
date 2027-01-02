@@ -152,6 +152,10 @@ constexpr std::string_view kPreviewMeta = "io.github.josaum/arrow-preview";
 constexpr std::string_view kEnvelopeVersion = "1.0.0";
 /// The longest JSON-LD document export_handle_jsonld returns. An export is for reading; the table is behind the handle.
 constexpr size_t kExportBytes = 256'000;
+/// What one answer to the page's own tool holds at most: the owner's figures (docs/specs/live-table.md).
+constexpr int64_t kViewRows = 200;
+constexpr size_t kViewBytes = 256'000;
+constexpr std::string_view kViewTool = "query_table_view";
 /// The most that the rows of a small result may take in a message, where there is another way to pass them,
 /// and the most they may take at all.
 constexpr int64_t kInlineRowsBytes = 1 << 20, kMessageRowsBytes = 16 << 20;
@@ -1079,7 +1083,7 @@ class HandleStore {
     held_bytes_ += handle->bytes;
     if (!handle->token.empty()) tokens_[handle->token] = handle->id;
     const std::string id = handle->id;
-    entries_[id] = Entry{std::move(handle), Steady::now() + ttl_, lease.expires};
+    entries_[id] = Entry{std::move(handle), Steady::now() + ttl_, lease.expires, Steady::now()};
     changed_ = true;
     wake_.notify_all();
     return lease;
@@ -1187,6 +1191,23 @@ class HandleStore {
     return it->second.expires;
   }
 
+  /// How many leases a handle has at most, from when it was made, that is only kept because a page reads it.
+  static constexpr int kLooked = 10;
+
+  /// A page has read the handle: its lease ends one lease from now, if that is later than it ends anyway, and never later
+  /// than kLooked leases after the handle was made. A page that stays open must not keep memory for ever.
+  void Looked(std::string_view id) {
+    std::unique_lock lock(mutex_);
+    const auto it = entries_.find(id);
+    if (it == entries_.end() || it->second.deadline <= Steady::now()) return;
+    const auto until = std::min(Steady::now() + ttl_, it->second.made + kLooked * ttl_);
+    if (until <= it->second.deadline) return;
+    it->second.expires += std::chrono::duration_cast<Clock::duration>(until - it->second.deadline);
+    it->second.deadline = until;
+    changed_ = true;
+    wake_.notify_all();
+  }
+
   void Clear() {
     std::vector<std::shared_ptr<Handle>> dropped;
     std::unique_lock lock(mutex_);
@@ -1212,6 +1233,7 @@ class HandleStore {
     std::shared_ptr<Handle> handle;
     Steady::time_point deadline;  // leases run on a clock that cannot be set back
     Clock::time_point expires;    // the same moment, as clients are told
+    Steady::time_point made;      // when the lease began
   };
   using Entries = std::map<std::string, Entry, std::less<>>;  // ids start with their time, so this is oldest first
 
@@ -1789,9 +1811,13 @@ Result<Fetched> Drain(ArrowArrayStream* stream, Limits limits, Rest rest, mcp::a
   Collector collector(limits, BudgetPool::Instance(), Origin::kDriver, BudgetPool::Instance()->Open());
   // A question that there is no memory for is refused, as a scan is. A statement that changes data has run: it has the rows
   // that there was room for, and the answer says why there are no more.
+  int64_t seen = 0;
+  bool full = false;  // the limits have turned rows away, and the rest is read only to be counted
   const auto finish = [&]() -> Result<Fetched> {
     if (rest == Rest::kCancel) ARROW_RETURN_NOT_OK(collector.failure());
-    return collector.Finish(schema);
+    Fetched got = collector.Finish(schema);
+    got.seen = seen;
+    return got;
   };
   // A driver that cannot be interrupted has more rows for as long as it is asked for them.
   const auto next = [&]() -> Result<std::shared_ptr<arrow::RecordBatch>> {
@@ -1808,7 +1834,12 @@ Result<Fetched> Drain(ArrowArrayStream* stream, Limits limits, Rest rest, mcp::a
       return WithoutRows(accepted.status());
     }
     ARROW_RETURN_NOT_OK(accepted.status());
-    if (collector.Add(std::move(*accepted))) continue;
+    if (limits.count_all) seen += (*accepted)->num_rows();
+    if (!full && collector.Add(std::move(*accepted))) continue;
+    if (limits.count_all) {
+      full = true;
+      continue;
+    }
     if (rest == Rest::kCancel) {
       statement.Cancel();
       if (stopped != nullptr) *stopped = Stopped(*reader);
@@ -4043,6 +4074,26 @@ constexpr std::string_view kTools = R"json([
   }
 ])json";
 
+// The one tool that only a page may call. It is in tools/list for clients that show pages, after the others.
+constexpr std::string_view kViewToolListed = R"json(
+  {
+    "name": "query_table_view",
+    "title": "Rows for the table page",
+    "description": "What the page of a table calls to page, sort and filter: one SQL statement over tables behind handles, run as query_handles runs it. Answers with the first rows, at most 200, and with how many there are, and keeps nothing. It is for the page: a model calls query_handles.",
+    "annotations": {"readOnlyHint": true, "openWorldHint": false},
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tables", "sql"],
+      "properties": {
+        "tables": {"type": "object", "minProperties": 1, "maxProperties": 32, "additionalProperties": {"type": "string"}, "description": "The handleId of each table, under the name that the SQL has for it"},
+        "sql": {"type": "string", "description": "One SQL statement in the dialect of DuckDB"}
+      }
+    },
+    "_meta": {"ui": {"visibility": ["app"]}}
+  })json";
+
 constexpr std::string_view kInstructions =
     "Tables stay on this server. query_database and scan_object_storage answer with a schema, a few rows and a handleId; "
     "the rows behind a handle expire after a few minutes. Ask for the columns and rows you need in the SQL itself, "
@@ -4117,6 +4168,32 @@ std::string ToolsForPages(std::string_view tools, std::string_view uri, std::spa
   return out;
 }
 
+/// Adds row `row` of `batch`, as the list of its values, to `cells`: a list of such rows that is still open, for a page.
+/// False, and nothing is added, if that would take `cells` past options.max_bytes.
+Result<bool> AddPageRow(const arrow::RecordBatch& batch, int64_t row, FastJsonWriter& cells, const JsonValueOptions& options) {
+  const size_t before = cells.size();
+  cells.WriteByte(before == 0 ? '[' : ',');
+  for (int column = 0; column < batch.num_columns(); ++column) {
+    cells.WriteByte(column == 0 ? '[' : ',');
+    const Status cell = WriteJsonValue(*batch.column(column), row, cells, options);
+    if (cell.IsCapacityError()) {
+      cells.Truncate(before);
+      return false;
+    }
+    ARROW_RETURN_NOT_OK(cell);
+  }
+  cells.WriteByte(']');
+  if (cells.size() <= options.max_bytes) return true;  // a number is written without a look at the size
+  cells.Truncate(before);
+  return false;
+}
+
+/// `tool` added at the end of the list `tools`.
+std::string WithTool(std::string tools, std::string_view tool) {
+  tools.pop_back();  // the bracket that ends the list
+  return tools + "," + std::string(tool) + "]";
+}
+
 class Server {
  public:
   Server(Config config, std::shared_ptr<HandleStore> store, std::shared_ptr<const TicketSigner> signer, std::string tcp_location,
@@ -4130,8 +4207,8 @@ class Server {
         host_id_(HostId()),
         tools_(Minified(kTools)),
         page_uri_(PageUri(kTablePage)),
-        tools_for_pages_(ToolsForPages(tools_, page_uri_, kToolsWithPage)),
-        arguments_(ArgumentsOf(tools_)) {}
+        tools_for_pages_(WithTool(ToolsForPages(tools_, page_uri_, kToolsWithPage), Minified(kViewToolListed))),
+        arguments_(ArgumentsOf(tools_for_pages_)) {}
 
   /// Whether answering this message can take long. Those run on a worker; the rest are answered in turn.
   /// A tools/call without an id that can be answered does not run: Dispatch turns it down at once, or ignores a notification.
@@ -4547,7 +4624,7 @@ class Server {
     const bool has_args = Has(params.at_key("arguments"), &args);
     if (has_args && args.get_object().get(given) != simdjson::SUCCESS) return Error(call.id, kInvalidParams, "arguments must be an object");
     const auto tool = arguments_.find(name);
-    if (tool == arguments_.end()) return Error(call.id, kInvalidParams, std::format("Unknown tool: {}", name));
+    if (tool == arguments_.end() || (name == kViewTool && !call.pages)) return Error(call.id, kInvalidParams, std::format("Unknown tool: {}", name));
     if (!has_args) return ToolError(call, "This tool needs arguments");
     if (HasNul(args)) return ToolError(call, "The arguments have a NUL character in a text. No name and no statement can have one");
     // What a call took and did not keep is free when it ends: what it read ahead, and the memory of a database that ran in this process.
@@ -4560,6 +4637,7 @@ class Server {
       if (name == "query_database") return QueryDatabase(call, args);
       if (name == "scan_object_storage") return ScanObjectStorage(call, args);
       if (name == "query_handles") return QueryHandles(call, args);
+      if (name == kViewTool) return QueryHandles(call, args, /*view=*/true);
       if (name == "ingest_arrow_handle") return IngestHandle(call, args);
       return ExportJsonLd(call, args);
     } catch (const std::exception& error) {
@@ -4671,13 +4749,22 @@ class Server {
     return said;
   }
 
+  /// Keeps the SQL of a DuckDB from everything outside its database. DuckDB (2.0.1) still lets a database write its own
+  /// log beside itself. Of one in memory, which is named ":memory:", that is ":memory:.wal", with ".checkpoint" and
+  /// ".recovery", in the directory that this process was started in: files that a statement could write with COPY and
+  /// that a later call could read. Such a database needs no file at all, so it gets no file system.
+  static void KeepInside(mcp::adbc::Target& target) {
+    target.options.emplace_back("enable_external_access", "false");
+    target.no_files = target.in_memory;
+  }
+
   /// The database that `uri` names, as this server may open it.
   Result<mcp::adbc::Target> TargetFor(std::string_view uri) {
     ARROW_RETURN_NOT_OK(CheckSource(uri));
     ARROW_ASSIGN_OR_RAISE(auto target, mcp::adbc::ResolveTarget(uri));
     // SQL in DuckDB reads and writes other files, and loads extensions from the network. Unless every source is
     // open, what is not on the list is not for a statement to open.
-    if (!config_.everything && SchemeOf(uri) == "duckdb") target.options.emplace_back("enable_external_access", "false");
+    if (!config_.everything && SchemeOf(uri) == "duckdb") KeepInside(target);
     // SQLite and DuckDB run in this process. DuckDB would take four fifths of the memory of this machine, and then write
     // what does not fit to a directory .tmp where this process was started. Neither is for it to decide: it has its share,
     // and no directory. What does not fit then fails, and DuckDB says so. SQLite has one limit for all its connections,
@@ -5060,15 +5147,24 @@ class Server {
   ///
   /// The tables are written into a DuckDB in memory that is only there for this call. It can reach no file, no network and
   /// nothing of another call, also when this server may open every source, so this needs no entry of --allow.
-  std::string QueryHandles(const Call& call, dom::element args) {
+  /// A time as a person reads it: "90 seconds", "3 minutes", "2 hours".
+  static std::string Seconds(int64_t seconds) {
+    const auto [count, unit] = seconds % 3600 == 0 ? std::pair{seconds / 3600, "hour"} : seconds % 60 == 0 ? std::pair{seconds / 60, "minute"}
+                                                                                                           : std::pair{seconds, "second"};
+    return std::format("{} {}{}", Grouped(count), unit, count == 1 ? "" : "s");
+  }
+
+  /// query_handles, and with `view` the page's own tool: the same statement over the same tables, of which the answer has
+  /// the first rows only and the number of all, and nothing is kept.
+  std::string QueryHandles(const Call& call, dom::element args, bool view = false) {
     std::string_view sql;
     dom::object given;
     if (StringArg(args, "sql", &sql) != Arg::kGiven || args.at_key("tables").get_object().get(given) != simdjson::SUCCESS || given.size() == 0) {
       return ToolError(call, "'sql' and 'tables' are required: a statement, and an object with the handleId of each table under the name that the statement has for it");
     }
     if (given.size() > kMostTables) return ToolError(call, std::format("'tables' may have at most {} tables", kMostTables));
-    int64_t max_rows = 1'000'000, preview_rows = 5;
-    if (const auto wrong = ReadSizes(args, &max_rows, &preview_rows)) return ToolError(call, *wrong);
+    int64_t max_rows = view ? kViewRows : 1'000'000, preview_rows = 5;
+    if (const auto wrong = ReadSizes(args, &max_rows, &preview_rows); wrong && !view) return ToolError(call, *wrong);
     if (const Status allowed = CheckMemory(mcp::adbc::Dialect::kDuckDb, sql); !allowed.ok()) return ToolError(call, allowed.message());
 
     struct Table {
@@ -5087,7 +5183,14 @@ class Server {
       if (name.empty() || table.value.get_string().get(id) != simdjson::SUCCESS) return ToolError(call, "'tables' must have a handleId, as a string, under every name");
       if (!names.insert(Lower(name)).second) return ToolError(call, std::format("'tables' has the name '{}' twice. Capitals make no difference in SQL", name));
       auto source = OpenSource(call, id);
+      if (!source.ok() && view && source.status().IsKeyError()) {
+        // What a person reads, who has no query to run again. Looking keeps a table, and only for so long: HandleStore::Looked.
+        const auto lease = std::chrono::duration_cast<std::chrono::seconds>(store_->ttl()).count();
+        return ToolError(call, std::format("The table is gone: this server keeps a result for {}, and for as long as a page reads it, {} at most. Ask for it again.",
+                                           Seconds(lease), Seconds(lease * HandleStore::kLooked)));
+      }
       if (!source.ok()) return ToolError(call, std::format("Table '{}': {}", name, source.status().message()));
+      if (view && source->local != nullptr) store_->Looked(id);
       const auto known = std::find(ids.begin(), ids.end(), "urn:mcp:arrow:" + std::string(id));
       if (known != ids.end() && source->local != nullptr) {
         tables.push_back({name, {}, tables[static_cast<size_t>(known - ids.begin())].name});
@@ -5139,12 +5242,14 @@ class Server {
       }
       if (!decimals.empty()) decimals += kAsDecimal;
       if (!texts.empty()) texts += kAsText;
-      typed = decimals + texts;
+      // What is said of the decimals is how to write SQL that meets them, which the page knows. That a column stayed text
+      // is for the person too: it is sorted and compared as text.
+      typed = view ? texts : decimals + texts;
     }
 
     auto target = mcp::adbc::ResolveTarget("duckdb://");
     if (!target.ok()) return ToolError(call, target.status().message());
-    target->options.emplace_back("enable_external_access", "false");
+    KeepInside(*target);
     target->options.emplace_back("temp_directory", "");
     // The tables are in there beside the handles, and a join makes tables of its own of them. Engines says how much of that it gets.
     if (const Status room = SetAside("duckdb://", *target, std::max(config_.max_result_bytes, 4 * bytes)); !room.ok()) return ToolError(call, room.message());
@@ -5178,7 +5283,7 @@ class Server {
           if (written->remark.find("written as text") != std::string::npos && typed.find(kAsText) == std::string::npos && remark.find(kAsText) == std::string::npos) remark += kAsText;
         }
       }
-      return ExecuteSql(*target, std::string(sql), {max_rows, config_.max_result_bytes}, call.stop);
+      return ExecuteSql(*target, std::string(sql), {max_rows, config_.max_result_bytes, view}, call.stop);
     }();
     if (!fetched.ok()) return ToolError(call, WithEngineHint("duckdb://", *target, fetched.status().message(),
                                                              "four times what the tables take, and at most half of --max-held-bytes and --max-result-bytes together. Tables with fewer rows or columns need less") +
@@ -5193,7 +5298,77 @@ class Server {
       if (std::find(sources.begin(), sources.end(), id) == sources.end()) sources.push_back(id);
     }
     remark.insert(0, fetched->remark + typed);  // before the result is given away: in which order arguments are made is up to the compiler
+    if (view) return ViewAnswer(call, std::move(*fetched), remark);
     return Answer(call, {}, std::move(*fetched), preview_rows, max_rows, remark, sources);
+  }
+
+  /// What the page's own tool answers: the columns, how many rows there are, and the first of them for the page. The whole
+  /// answer is no more than kViewBytes. It makes no handle.
+  std::string ViewAnswer(const Call& call, Fetched fetched, std::string_view remark) const {
+    const arrow::Schema& schema = *fetched.schema;
+    FastJsonWriter columns;
+    columns.WriteByte('[');
+    for (int i = 0; i < schema.num_fields(); ++i) {
+      if (i > 0) columns.WriteByte(',');
+      columns.WriteRaw("{\"name\":");
+      columns.WriteJsonString(schema.field(i)->name());
+      columns.WriteRaw(",\"arrowType\":");
+      columns.WriteJsonString(schema.field(i)->type()->ToString());
+      columns.WriteByte('}');
+    }
+    columns.WriteByte(']');
+    const std::string listed = columns.Finish();
+    std::string said = !fetched.lost.empty()      ? std::format(" Its rows cannot be shown: {}", fetched.lost)
+                       : schema.num_fields() == 0 ? std::string(" It returned no table.")
+                                                  : std::string();
+    said += remark;
+    said.erase(0, said.find_first_not_of(' '));
+    // What the answer has beside the rows, as it is written: the columns, what is said, and some hundred bytes of names.
+    FastJsonWriter quoted;
+    if (!said.empty()) quoted.WriteJsonString(said);
+    const std::string said_written = quoted.Finish();
+    const size_t around = listed.size() + said_written.size() + 1024;
+    if (around >= kViewBytes) {
+      return ToolError(call, std::format("The result has too many columns to show here, or too much is to be said of it: that alone is more than one answer may have, {}. "
+                                         "Choose fewer columns, or shorter names for the tables.",
+                                         HumanBytes(kViewBytes)));
+    }
+    JsonValueOptions shown{200, 16, 4};
+    shown.name_not_finite = true;
+    shown.max_bytes = kViewBytes - around - 1;  // and the bracket that closes the rows
+    FastJsonWriter cells;
+    int64_t rows = 0;
+    bool full = schema.num_fields() == 0;
+    for (const auto& batch : fetched.batches) {
+      for (int64_t row = 0; row < batch->num_rows() && !full; ++row) {
+        const auto added = AddPageRow(*batch, row, cells, shown);
+        if (!added.ok()) return ToolError(call, added.status().message());
+        full = !*added;
+        rows += *added ? 1 : 0;
+      }
+    }
+    const std::string page_rows = cells.size() == 0 ? std::string("[]") : cells.Finish() + "]";
+    const std::string text = schema.num_fields() == 0 ? std::string("The statement ran. It returned no table.")
+                                                      : std::format("{} {} in {} {}. This answer has {} of them, for the page.", Grouped(fetched.seen), fetched.seen == 1 ? "row" : "rows", schema.num_fields(),
+                                                                    schema.num_fields() == 1 ? "column" : "columns", rows);
+    FastJsonWriter w = Begin(call, page_rows.size() + listed.size() + 512);
+    w.WriteRaw(",\"content\":[{\"type\":\"text\",\"text\":");
+    w.WriteJsonString(text);
+    w.WriteRaw("}],\"structuredContent\":{\"columns\":");
+    w.WriteRaw(listed);
+    w.WriteRaw(",\"rowCount\":");
+    w.WriteInt64(fetched.seen);
+    w.WriteRaw(",\"truncated\":false},\"isError\":false");
+    FastJsonWriter meta(page_rows.size() + said_written.size() + 128);
+    meta.WriteKey(kPreviewMeta);
+    meta.WriteRaw("{\"rows\":");
+    meta.WriteRaw(page_rows);
+    if (!said_written.empty()) {
+      meta.WriteRaw(",\"remark\":");
+      meta.WriteRaw(said_written);
+    }
+    meta.WriteByte('}');
+    return End(std::move(w), call, meta.Finish());
   }
 
   /// Whether a table has the columns that a description of it needs, and with types that this can read.
@@ -5847,8 +6022,7 @@ class Server {
       // the page gets fewer of them. Two bytes are for the brackets that close them.
       JsonValueOptions named = brief;
       named.name_not_finite = true;
-      named.max_bytes -= 2;
-      int64_t paged = 0;  // rows that the page gets
+      named.max_bytes -= 1;  // and the bracket that closes the rows
       bool full = false, page_full = false;
       for (const auto& batch : held->batches) {
         for (int64_t row = 0; row < batch->num_rows() && shown < preview_rows && !full; ++row) {
@@ -5858,23 +6032,9 @@ class Server {
           if (!written.ok() && !written.IsCapacityError()) return ToolError(call, written.message());
           if (written.ok()) {
             if (call.pages && !page_full) {
-              const size_t rows_before = cells.size();
-              cells.WriteByte(paged == 0 ? '[' : ',');
-              for (int column = 0; column < batch->num_columns() && !page_full; ++column) {
-                cells.WriteByte(column == 0 ? '[' : ',');
-                const Status cell = WriteJsonValue(*batch->column(column), row, cells, named);
-                if (cell.IsCapacityError()) {
-                  page_full = true;
-                } else if (!cell.ok()) {
-                  return ToolError(call, cell.message());
-                }
-              }
-              if (page_full) {
-                cells.Truncate(rows_before);
-              } else {
-                cells.WriteByte(']');
-                ++paged;
-              }
+              const auto added = AddPageRow(*batch, row, cells, named);
+              if (!added.ok()) return ToolError(call, added.status().message());
+              page_full = !*added;
             }
             ++shown;
           } else {
@@ -5883,7 +6043,7 @@ class Server {
           full = !written.ok() || preview.size() >= 16 * 1024;
         }
       }
-      if (call.pages) page_rows = paged == 0 ? std::string("[]") : cells.Finish() + "]";
+      if (call.pages) page_rows = cells.size() == 0 ? std::string("[]") : cells.Finish() + "]";
       if (shown > 0) {
         text += shown == held->rows ? (shown == 1 ? std::string("\nThe row:") : std::format("\nAll {} rows:", shown)) : std::format("\nFirst {} rows:", shown);
         text += preview.Finish();
@@ -6396,7 +6556,9 @@ the rows are served from sealed shared memory and over Arrow Flight.
                            '*' is any host. Without it, only this machine.
   --allow-context URL      A table's JSON-LD context may refer to the context at URL. Repeat for more.
                            Without it, a context has to be written out in full.
-  --lease-seconds N        How long a handle lives unless its client extends it. Default 180.
+  --lease-seconds N        How long a handle lives unless its client extends it. Default 180. Where a host shows
+                           a result as a table, each time its page reads the handle keeps it for that long
+                           again, and for 10 times that long at most from when it was made.
   --drain-seconds N        How long running calls and clients fetching rows may go on after the input has ended.
                            Default 30.
   --inline-threshold N     Results smaller than N bytes go to data-plane clients as plain rows. Default 32768.

@@ -155,3 +155,21 @@ Segmentation fault
 **Expected:** `"capabilities":{"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}}`. The specification of 2026-01-26 says under "Client<>Server Capability Negotiation" that clients advertise MCP Apps support in the `initialize` request with that extension, and that servers should check it before they register a tool with a page. A server that checks is shown no page in the reference host. The example servers of that repository register their tools without the check, which is why the host shows theirs.
 
 **Workaround in this repository:** `--table-view all` tells every client of the page. Without it the server goes by what a client says.
+
+## 9. DuckDB 2.0.1: a database in memory without external access can write files named after itself
+
+**Script:** none yet. Seen through `arrow_mcp_server` on 2027-01-02, with DuckDB's ADBC driver 2.0.1, before the workaround.
+
+**What was sent:** to a database opened with `path = :memory:` and `enable_external_access = false`:
+
+```
+select current_setting('allowed_paths');
+copy (select 'kept') to ':memory:.wal.checkpoint' (format csv);
+select * from read_csv(':memory:.wal.checkpoint');
+```
+
+**Output:** `allowed_paths` names `:memory:`, `:memory:.wal`, `:memory:.wal.checkpoint` and `:memory:.wal.recovery` under the working directory. The `COPY` writes the file there, and the `read_csv`, also of a later database in the same directory, returns `kept`. Any other path is refused with "file system operations are disabled by configuration". For a database in a file, the same `COPY` is refused: "the file belongs to an attached database".
+
+**Expected:** a database in memory has no log, so nothing is allowed for one.
+
+**Workaround in this repository:** `SET disabled_filesystems = 'LocalFileSystem'` right after such a database is opened. The driver does not take that setting as an option of the database ("Failed to set configuration option").

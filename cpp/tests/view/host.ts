@@ -19,9 +19,15 @@ export interface Seen {
 
 class Host {
   readonly frame = document.createElement('iframe');
+  private passes = false;
   private bridge!: AppBridge;
   private ready!: Promise<void>;
   private readonly seen: Seen = { initialized: false, app: undefined, capabilities: undefined, sizes: [], faults: [], frameHeight: 0 };
+
+  /** From now on this host passes the page's calls of the server's tools on, and says so to the page. */
+  allowTools() {
+    this.passes = true;
+  }
 
   /** Shows `html` in a sandboxed frame of its own, and returns once the page has said that it is ready. */
   async open(html: string, context: Context = {}, sandbox = 'allow-scripts'): Promise<void> {
@@ -59,7 +65,8 @@ class Host {
   /** The host's end of MCP Apps on the frame. `ready` is done when the page has said that it is. */
   private async connect(context: Context): Promise<void> {
     const view = this.frame.contentWindow!;
-    this.bridge = new AppBridge(null, { name: 'test-host', version: '1' }, { logging: {} }, { hostContext: context });
+    this.bridge = new AppBridge(null, { name: 'test-host', version: '1' }, this.passes ? { logging: {}, serverTools: {} } : { logging: {} }, { hostContext: context });
+    if (this.passes) this.bridge.oncalltool = async (params) => (await window.callServer(params.name, params.arguments ?? {})) as never;
     this.bridge.onerror = (error) => this.seen.faults.push(String(error));
     this.bridge.fallbackRequestHandler = async (request) => {
       this.seen.faults.push(`request ${request.method}`);
@@ -150,6 +157,8 @@ class Host {
 declare global {
   interface Window {
     host: Host;
+    /** The test gives this where the host passes calls on: the call as the server of the test answers it. */
+    callServer: (name: string, args: Record<string, unknown>) => Promise<unknown>;
   }
 }
 

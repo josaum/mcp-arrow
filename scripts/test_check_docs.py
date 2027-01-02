@@ -135,7 +135,7 @@ class CheckDocs(unittest.TestCase):
 
     def test_numbers_that_the_code_decides(self):
         self.append("README.md", "It is built against Arrow JS 22.")
-        self.replace("cpp/README.md", "its 27 scenarios", "its 26 scenarios")
+        self.replace("cpp/README.md", "its 28 scenarios", "its 26 scenarios")
         self.finds("says 22 in 'JS 22'", "says 26 in 'its 26 scenarios'")
 
     def test_the_coverage_that_ci_asks_for(self):
