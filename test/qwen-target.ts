@@ -37,6 +37,9 @@ serveStdio(() => {
     lists: () => ({ structuredContent: { rows: list(2000, (i) => [i, `n${i}`]) } }),
     two: () => ({ structuredContent: { orders: list(500, (i) => ({ i })), customers: list(300, (id) => ({ id })), rows: list(3, (few) => ({ few })), report: 'R'.repeat(9000), source: 'crm', target: 'prod-db', fromTarget: { audit: 'important' } } }),
     brief: () => ({ content: said(JSON.stringify(list(500, (i) => ({ i })))) }),
+    // JSON in the text that says something else than the rows, and JSON that says the same once more.
+    report: () => ({ content: said(JSON.stringify({ report: 'P'.repeat(3600) })), structuredContent: { rows: list(100, (i) => ({ i })) } }),
+    twice: () => ({ content: said(JSON.stringify({ rows: list(900, (i) => ({ i })) })), structuredContent: { rows: list(900, (i) => ({ i })) } }),
     failed: () => ({ isError: true, structuredContent: { rows: list(100, (i) => ({ i })) } }),
     mail: () => ({ structuredContent: { rows: [[1, 'a'], [2, 'b']] } }),
     text: () => ({ content: said(JSON.stringify(list(5000, (i) => ({ i, name: `n${i}` })))) }),

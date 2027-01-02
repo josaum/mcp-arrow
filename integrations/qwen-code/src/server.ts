@@ -15,6 +15,7 @@
  */
 import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { basename, join, dirname, resolve, sep } from 'node:path';
 import { readFileSync, mkdirSync, existsSync, openSync, writeSync, closeSync, realpathSync, lstatSync, linkSync, renameSync, unlinkSync, copyFileSync, constants } from 'node:fs';
 import { pathToFileURL, fileURLToPath } from 'node:url';
@@ -369,7 +370,8 @@ function answer(targetName: string, found: any, fetched: any, result: any) {
   }
   if (Object.keys(others).length) hold('otherValues', others);
   if (said.length > SAID_MAX_CHARS) {
-    if (fromText === undefined) hold('text', said); // as JSON it is the structured content once more
+    // Many servers send the structured content once more as the text, and that is held already.
+    if (fromText === undefined || ![given, ...Object.values(isRecord(given) ? given : {})].some(v => isDeepStrictEqual(v, fromText))) hold('text', said);
     said = `${said.slice(0, SAID_MAX_CHARS)}\n[The target's text went on: ${said.length} characters, of which the first ${SAID_MAX_CHARS} are above.]`;
   }
   if (!held.length) return result;

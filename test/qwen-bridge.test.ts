@@ -220,6 +220,10 @@ describe('the bridge for Qwen Code', { timeout: 60_000 }, () => {
       const brief = await b.call('odd__brief');
       expect(brief.structuredContent).toMatchObject({ rowCount: 500 });
       expect(await rowsOf(brief.structuredContent.localHandle, { offset: 499 })).toEqual([{ i: 499 }]);
+      const report = (await b.call('odd__report')).structuredContent;
+      expect(report).toMatchObject({ rowCount: 100, alsoHeld: { text: { rowCount: 1 } } });
+      expect(JSON.parse((await rowsOf(report.alsoHeld.text.localHandle))[0].value)).toEqual({ report: 'P'.repeat(3600) });
+      expect((await b.call('odd__twice')).structuredContent.alsoHeld).toBeUndefined();
       // A failure stays one, a small result stays as it was, and a picture comes along.
       expect(await b.call('odd__failed')).toMatchObject({ isError: true, structuredContent: { rowCount: 100 } });
       const mail = await b.call('odd__mail');
