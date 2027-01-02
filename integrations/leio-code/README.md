@@ -48,7 +48,7 @@ which repository and which commands would be used.
 Where there is no `leio-code`, the server downloads the release 2.8.0 of it at the
 first question, 49 MB, and keeps it if its checksum is the one written in
 `leio_fetch.py`. To use your own, have it on `PATH` or name it with `LEIO_BIN`.
-The proof checker `leanbc-arrow` 0.2.0, 2 to 3 MB, comes in the same way at the first
+The proof checker `leanbc-arrow` 0.2.1, 2 to 3 MB, comes in the same way at the first
 use of `lean_proofs`.
 
 From a clone: `pip install "./python[leio]"`, and the command is `leio-sql`.
@@ -64,7 +64,7 @@ old they are.
 | `LEIO_BIN` | on `PATH`, in `~/.cargo/bin` or `~/.local/bin`, or downloaded | the `leio-code` command |
 | `LEIO_ANSWER_MAX_BYTES` | 65536 | the rows of one answer, for a client without the data plane |
 | `LEIO_SQL_SECONDS` | 30 | how long one `sql` may take |
-| `LEANBC_ARROW` | on `PATH`, or downloaded | `leanbc-arrow`, for `lean_proofs`. One from before 0.2.0 accepts proofs of `False` |
+| `LEANBC_ARROW` | on `PATH`, or downloaded | `leanbc-arrow`, for `lean_proofs`. One from before 0.2.1 accepts proofs of `False` |
 | `LEANBC_SECONDS` | 300 | how long it may take for one module |
 | `LEAN_SYSROOT` | what `lean --print-prefix` says | the Lean that the project is built with |
 | `TRANSPORTS` | all of this system | data-plane transports, as `flight-uds` |
