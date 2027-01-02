@@ -224,6 +224,9 @@ describe('the bridge for Qwen Code', { timeout: 60_000 }, () => {
       expect(report).toMatchObject({ rowCount: 100, alsoHeld: { text: { rowCount: 1 } } });
       expect(JSON.parse((await rowsOf(report.alsoHeld.text.localHandle))[0].value)).toEqual({ report: 'P'.repeat(3600) });
       expect((await b.call('odd__twice')).structuredContent.alsoHeld).toBeUndefined();
+      const named = (await b.call('odd__named')).structuredContent;
+      expect(named).toMatchObject({ rowCount: 60, constructor: 'mine', alsoHeld: { otherValues: { rowCount: 1 } } });
+      expect((await rowsOf(named.alsoHeld.otherValues.localHandle))[0].json).toBe('{"__proto__":{"source":"important"}}');
       // A failure stays one, a small result stays as it was, and a picture comes along.
       expect(await b.call('odd__failed')).toMatchObject({ isError: true, structuredContent: { rowCount: 100 } });
       const mail = await b.call('odd__mail');
@@ -250,6 +253,7 @@ describe('the bridge for Qwen Code', { timeout: 60_000 }, () => {
         { column: 'price', count: 4, nulls: 1, numeric: 3, min: '-0.05', max: '2.00', sum: '3.45', mean: expect.closeTo(1.15, 9) },
         { column: 'either', count: 4, nulls: 0, numeric: 4, min: 1, max: 9, sum: 19, mean: 4.75 },
         { column: 'far', count: 4, nulls: 0, numeric: 4, min: -9007199254740992, max: '9007199254740993', sum: 1, mean: 0.25 },
+        { column: 'sparse', count: 4, nulls: 1, numeric: 3, min: 1, max: 3, sum: 6, mean: 2 },
       ]);
       // 3000 columns: no answer about them is longer than it may be, and all of them can be read.
       const wide = await b.call('odd__wide');

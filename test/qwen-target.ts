@@ -1,7 +1,7 @@
 /** A target for qwen-bridge.test.ts, with the answers that the orders demo does not give. */
 import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
-import { Decimal, DenseUnion, Dictionary, Field, Float64, Int32, Int64, RecordBatch, Schema, Struct, Table, TimestampNanosecond, Vector, makeData, vectorFromArray } from 'apache-arrow';
+import { Decimal, DenseUnion, SparseUnion, Dictionary, Field, Float64, Int32, Int64, RecordBatch, Schema, Struct, Table, TimestampNanosecond, Vector, makeData, vectorFromArray } from 'apache-arrow';
 import * as z from 'zod';
 import { DataPlane } from '../src/arrow/dataplane';
 import { makeOrders, ordersTable } from '../src/demo/server';
@@ -40,6 +40,8 @@ serveStdio(() => {
     // JSON in the text that says something else than the rows, and JSON that says the same once more.
     report: () => ({ content: said(JSON.stringify({ report: 'P'.repeat(3600) })), structuredContent: { rows: list(100, (i) => ({ i })) } }),
     twice: () => ({ content: said(JSON.stringify({ rows: list(900, (i) => ({ i })) })), structuredContent: { rows: list(900, (i) => ({ i })) } }),
+    // Names that every JavaScript object has already. The SDK takes __proto__ out of structured content, so it is in the text.
+    named: () => ({ content: said(`{"rows":${JSON.stringify(list(60, (i) => ({ i })))},"__proto__":{"source":"important"},"constructor":"mine"}`) }),
     failed: () => ({ isError: true, structuredContent: { rows: list(100, (i) => ({ i })) } }),
     mail: () => ({ structuredContent: { rows: [[1, 'a'], [2, 'b']] } }),
     text: () => ({ content: said(JSON.stringify(list(5000, (i) => ({ i, name: `n${i}` })))) }),
@@ -70,6 +72,11 @@ serveStdio(() => {
       type: new DenseUnion([0, 1], [new Field('double', new Float64()), new Field('large', new Int64())]), length: 4,
       typeIds: Int8Array.from([1, 0, 0, 0]), valueOffsets: Int32Array.from([0, 0, 1, 2]),
       children: [vectorFromArray([-9007199254740992, 0, 0], new Float64()).data[0], vectorFromArray([9007199254740993n], new Int64()).data[0]],
+    } as any)])],
+    // 1, null, 2 and 3. Each child has a place for every row, and is null where the other one is meant.
+    ['sparse', new Vector([makeData({
+      type: new SparseUnion([0, 1], [new Field('double', new Float64(), true), new Field('large', new Int64(), true)]), length: 4, typeIds: Int8Array.from([0, 0, 1, 1]),
+      children: [vectorFromArray([1, null, null, null], new Float64()).data[0], vectorFromArray([null, null, 2n, 3n], new Int64()).data[0]],
     } as any)])],
   ])));
   server.registerTool('wide', { inputSchema: none }, async (_args, ctx) => plane.result(ctx, named(list(3000, (i) => [`column_${i}`, vectorFromArray([i, i], new Int32())]))));

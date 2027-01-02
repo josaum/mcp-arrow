@@ -145,6 +145,9 @@ benchmark suite:
 
 - A long text that is not JSON goes on to the model as it came: the bridge
   cannot tell rows in it from prose.
+- The MCP SDK takes a field named `__proto__` out of structured content, so the
+  bridge never sees it there. In JSON that came as text it is held, under
+  `otherValues`.
 - CSV and JSON have times in whole milliseconds, as `arrow_head` has. Arrow IPC
   keeps them exact.
 - A target that has ended is not started again. Its tables stay readable.
