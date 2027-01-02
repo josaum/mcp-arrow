@@ -43,9 +43,9 @@ jobs:
         env: { PYTHON: python }
       - name: No test of vitest was skipped or is still to be written
         run: jq -e '.numPendingTests == 0 and .numTodoTests == 0' "$RUNNER_TEMP/vitest.json"
-      # The Python package's tests ran 82% of its lines when this was written. Servers that they start as processes of
+      # The Python package's tests ran 84% of its lines when this was written. Servers that they start as processes of
       # their own are not counted.
-      - run: python -m pytest python/tests --cov=mcp_arrow --cov-fail-under=75
+      - run: python -m pytest python/tests --cov=mcp_arrow --cov-fail-under=80
         env: { ARROW_MCP_TESTS_NO_SKIPS: "1" }
       - run: npm run build
 
@@ -163,7 +163,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 25  # the slowest one seen took under 9: a job that hangs must not hold a pull request for an hour
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with: { persist-credentials: false }
