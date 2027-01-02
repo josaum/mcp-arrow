@@ -1,6 +1,6 @@
 # Working in this repository
 
-Three packages in one repository, tested against each other. CI (`.github/workflows/build.yml`) tests all of them on every push, and `pages.yml` puts the site online from `main`. Branches, commits, merging, versions and releases are in [CONTRIBUTING.md](CONTRIBUTING.md).
+Three packages in one repository, tested against each other. CI (`.github/workflows/build.yml`) tests all of them for every pull request and for each commit of `main`, and `pages.yml` puts the site online from `main`. Branches, commits, merging, versions and releases are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 | Where | What it is | Set up | Test |
 |---|---|---|---|
@@ -28,7 +28,17 @@ Three packages in one repository, tested against each other. CI (`.github/workfl
 - the body of the pull request follows `.github/PULL_REQUEST_TEMPLATE.md`, which GitHub fills in only in the browser;
 - what it leaves undone is a GitHub issue, and the pull request that does it says `Closes #N`.
 
-A rule of access (`--allow`, what SQL may reach, who can fetch a handle) and a limit on memory, size or time are for the owner to decide. Say so in the pull request, and leave the thread open for him.
+A rule of access (`--allow`, what SQL may reach, who can fetch a handle) and a limit on memory, size or time are for the owner to decide. Say so in the pull request, and leave the thread open for them.
+
+Where each of these records goes is in [CONTRIBUTING.md](CONTRIBUTING.md#where-the-record-of-a-change-goes).
+
+## Before a review, and after one
+
+- Before asking for a review, or calling a pull request ready, read all of its diff against `main` as somebody who wants to find what is wrong with it: the edges of every input, every way out through an error, what runs side by side, and what one fix does to another. What that finds is fixed first, each with a test that was seen to fail.
+- When a review comes back with several findings, sort them by their cause before anything is edited. Findings of one cause are one change. Where the cause is the design, propose another design and do not patch finding by finding.
+- **What blocks a merge:** the server ends, a result is wrong and nothing says so, data is lost, a security problem, a regression against `main`. These are fixed in the pull request. Every other finding is named under "Not done" in its description, and is an issue once the owner agrees to it.
+- Independent review has an end. It ends with the round that finds nothing above that bar, and with the fourth round at the latest unless the owner asks for another. One round compares with the server of `main` on the same inputs: that is what finds regressions.
+- The owner merges, or says who does. A pull request that meets the bar is reported as ready, with its last commit, what CI said of that commit and which reviewers read it, and then it waits. [The pr-ready skill](.claude/skills/pr-ready/SKILL.md) goes through this in order.
 
 ## Which document says what
 
@@ -61,3 +71,9 @@ A rule of access (`--allow`, what SQL may reach, who can fetch a handle) and a l
 - Do not move or rename `README.md`, `cpp/README.md`, `cpp/ARCHITECTURE.md`, `python/README.md`, `docs/data-plane.md` or `docs/schemas/transport-envelope.schema.json`. The site links to them, and answers of the server name them.
 - Plain words and short sentences, one paragraph to a line, as in the rest. Nothing that a test or a measurement does not back.
 - Keep this file short. A command belongs in the README of its package or in the verify skill, and this file links to it.
+
+## A session of an agent
+
+- What a session starts in the background (a build, a server, a database for the tests, another agent) it stops when the work that needed it is done, by the id that it was started with. It stops nothing that it did not start. Nothing waits in a loop for what announces itself.
+- Before a session says that it is done, it lists what is still running and why, and what is open: pull requests that are not merged, findings that have no issue, what it was asked for and did not do.
+- A subagent works in a worktree, on a branch `work/<topic>` that is never pushed. `.claude/worktrees/` is not part of the repository.
