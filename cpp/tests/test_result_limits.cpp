@@ -254,15 +254,16 @@ void TestCollector() {
     const Fetched few = sliced.Finish(nullptr);
     CHECK(few.rows == 100 && few.truncated && !few.no_memory && few.bytes == 8000);
   }
-  // Views keep their data buffers whole, whatever is copied. Rows of them are kept when those buffers
-  // fit, and counted as what they hold; when the buffers do not fit, no row does.
+  // A copy of views would keep their data buffers whole, and with them all of the batch. So the rows that are kept are
+  // built anew, with what their views point at and no more. How many fit is still reckoned with the buffers whole: when
+  // those do not fit, no row does.
   {
     const auto views = Texts(1000, 100, /*views=*/true);
     const int64_t all = arrow::util::TotalBufferSize(*views);
     Collector rows({10, kNoLimit});
     CHECK(!rows.Add(views));
     const Fetched ten = rows.Finish(views->schema());
-    CHECK(ten.rows == 10 && ten.truncated && ten.batches[0]->Equals(*views->Slice(0, 10)) && ten.bytes > 100000 && ten.bytes < all);
+    CHECK(ten.rows == 10 && ten.truncated && ten.batches[0]->Equals(*views->Slice(0, 10)) && ten.bytes > 1000 && ten.bytes < 10000 && all > 100000);
     CHECK_WHOLE(ten);
     Collector bytes({kNoLimit, 50000});
     CHECK(!bytes.Add(views));

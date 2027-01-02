@@ -2435,6 +2435,22 @@ class ScanTurns {
 };
 
 /// How the files of one scan are read.
+/// What the readers of a scan found that its answer has to say. They may be several threads.
+struct ScanNotes {
+  std::mutex mutex;
+  std::set<std::string> cut;    // the Arrow streams that have no end
+  std::set<std::string> other;  // those that another stream follows, with other columns
+  bool streams = false;         // an Arrow stream was read, and not only files
+
+  /// Takes in what was noted of a part of the scan.
+  void Add(ScanNotes& more) {
+    const std::scoped_lock lock(mutex, more.mutex);
+    cut.insert(more.cut.begin(), more.cut.end());
+    other.insert(more.other.begin(), more.other.end());
+    streams = streams || more.streams;
+  }
+};
+
 struct Reading {
   std::shared_ptr<arrow::Schema> schema;                 // of the dataset: what the columns of every file become
   std::shared_ptr<arrow::Schema> result;                 // the columns that are wanted, as clients get them
@@ -2445,7 +2461,280 @@ struct Reading {
   bool remote;
   ScanTurns::Turn* turn;
   std::stop_token stop;
+  std::shared_ptr<ScanNotes> notes;                      // what the readers found that the answer has to say
 };
+
+/// What an Arrow stream is read through. It gives out no more bytes than the file has, whatever a length in the file says:
+/// Arrow (27.0.0) sets memory aside for a whole message before it reads it. And it knows whether its reader ran out of
+/// bytes, which is how a stream ends that has no end marker. The last bytes of the file do not tell: data can look like
+/// a marker, and a whole stream can have an older kind of marker, or something after it.
+class StreamInput final : public arrow::io::InputStream {
+ public:
+  StreamInput(std::shared_ptr<arrow::io::InputStream> from, int64_t size) : from_(std::move(from)), left_(size) {}
+
+  [[nodiscard]] bool ran_out() const { return ran_out_; }
+  [[nodiscard]] int64_t left() const { return left_; }
+
+  Result<std::string_view> Peek(int64_t size) override { return from_->Peek(std::min(size, left_)); }
+  Status Close() override { return from_->closed() ? Status::OK() : from_->Close(); }
+  bool closed() const override { return from_->closed(); }
+  Result<int64_t> Tell() const override { return from_->Tell(); }
+  Result<int64_t> Read(int64_t size, void* out) override {
+    ARROW_ASSIGN_OR_RAISE(const int64_t read, from_->Read(std::min(size, left_), out));
+    return Count(size, read);
+  }
+  Result<std::shared_ptr<arrow::Buffer>> Read(int64_t size) override {
+    ARROW_ASSIGN_OR_RAISE(auto read, from_->Read(std::min(size, left_)));
+    Count(size, read->size());
+    return read;
+  }
+
+ private:
+  int64_t Count(int64_t asked, int64_t read) {
+    left_ -= read;
+    if (read < asked) ran_out_ = true;
+    return read;
+  }
+
+  const std::shared_ptr<arrow::io::InputStream> from_;
+  int64_t left_;
+  bool ran_out_ = false;
+};
+
+/// An Arrow file as its reader sees it. It knows what the reader has asked for in the background and not been given
+/// yet, so that one can wait until all of that is there and Arrow has done with it what it does: Settle().
+///
+/// Arrow's generator for some of the columns of a file (27.0.0) asks, as soon as it is made, for what says where the
+/// columns of every batch are, and what then runs on Arrow's threads for each batch goes by a pointer to the reader. A
+/// scan that had enough rows let the reader go, and the program ended there: after a few scans of a file of some hundred
+/// batches. The requests are still made side by side, each of them to a store where the file is on one.
+class ArrowFileInput final : public arrow::io::RandomAccessFile {
+ public:
+  using Coming = arrow::Future<std::shared_ptr<arrow::Buffer>>;
+
+  /// `context` has the threads that the file is to be read on in the background: those of its scan, where it is on a store.
+  ArrowFileInput(std::shared_ptr<arrow::io::RandomAccessFile> file, arrow::io::IOContext context) : file_(std::move(file)), context_(std::move(context)) {}
+
+  /// Waits for what has been asked for so far. What is asked for afterwards is not looked after here.
+  void Settle() {
+    std::unique_lock lock(asked_->mutex);
+    asked_->changed.wait(lock, [this] { return asked_->pending == 0; });
+    asked_->counted = false;
+  }
+
+  Status Close() override { return file_->Close(); }
+  bool closed() const override { return file_->closed(); }
+  Result<int64_t> Tell() const override { return file_->Tell(); }
+  Status Seek(int64_t position) override { return file_->Seek(position); }
+  Result<int64_t> Read(int64_t size, void* out) override { return file_->Read(size, out); }
+  Result<std::shared_ptr<arrow::Buffer>> Read(int64_t size) override { return file_->Read(size); }
+  Result<int64_t> GetSize() override { return file_->GetSize(); }
+  Result<int64_t> ReadAt(int64_t position, int64_t size, bool may_be_short, void* out) override { return file_->ReadAt(position, size, may_be_short, out); }
+  Result<int64_t> ReadAt(int64_t position, int64_t size, void* out) override { return file_->ReadAt(position, size, out); }
+  Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t position, int64_t size, bool may_be_short) override { return file_->ReadAt(position, size, may_be_short); }
+  Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t position, int64_t size) override { return file_->ReadAt(position, size); }
+  // On the threads of the scan, whatever the reader names. Arrow's reader of some columns (27.0.0) asks the file which
+  // threads to use and is told those that all scans share, if the file does not know better: a store that did not
+  // answer then kept every other scan of an Arrow file waiting, also of one on the local disk.
+  Coming ReadAsync(const arrow::io::IOContext&, int64_t position, int64_t size, bool may_be_short) override {
+    return Counted(file_->ReadAsync(context_, position, size, may_be_short));
+  }
+  Coming ReadAsync(const arrow::io::IOContext&, int64_t position, int64_t size) override { return Counted(file_->ReadAsync(context_, position, size)); }
+  std::vector<Coming> ReadManyAsync(const arrow::io::IOContext&, const std::vector<arrow::io::ReadRange>& ranges) override {
+    auto read = file_->ReadManyAsync(context_, ranges);
+    for (auto& one : read) one = Counted(std::move(one));
+    return read;
+  }
+  Status WillNeed(const std::vector<arrow::io::ReadRange>& ranges) override { return file_->WillNeed(ranges); }
+  Result<std::shared_ptr<const arrow::KeyValueMetadata>> ReadMetadata() override { return file_->ReadMetadata(); }
+  const arrow::io::IOContext& io_context() const override { return context_; }
+
+ private:
+  struct Asked {
+    std::mutex mutex;
+    std::condition_variable changed;
+    int pending = 0;
+    bool counted = true;
+  };
+
+  /// What the reader is given in place of `real`. It is there when `real` is, and counts as given only when all that
+  /// waited for it has run: Arrow runs that where it is marked as finished.
+  Coming Counted(Coming real) {
+    {
+      const std::lock_guard lock(asked_->mutex);
+      if (!asked_->counted) return real;
+      ++asked_->pending;
+    }
+    auto given = Coming::Make();
+    real.AddCallback([given, asked = asked_](const Result<std::shared_ptr<arrow::Buffer>>& read) mutable {
+      given.MarkFinished(read);
+      const std::lock_guard lock(asked->mutex);
+      --asked->pending;
+      asked->changed.notify_all();
+    });
+    return given;
+  }
+
+  const std::shared_ptr<arrow::io::RandomAccessFile> file_;
+  const arrow::io::IOContext context_;
+  const std::shared_ptr<Asked> asked_ = std::make_shared<Asked>();
+};
+
+/// An Arrow file, or an Arrow stream, open. A stream has the same batches as a file, one after the other, and no footer
+/// that says where each of them is: it is what a program writes that cannot go back in what it has written.
+struct OpenArrow {
+  std::shared_ptr<arrow::io::RandomAccessFile> raw;
+  std::shared_ptr<arrow::ipc::RecordBatchFileReader> file;  // one of these two
+  std::shared_ptr<arrow::ipc::RecordBatchStreamReader> stream;
+  std::shared_ptr<ArrowFileInput> read;  // what the reader of the file reads through
+  std::shared_ptr<StreamInput> input;    // of the stream
+
+  [[nodiscard]] std::shared_ptr<arrow::Schema> schema() const { return file != nullptr ? file->schema() : stream->schema(); }
+
+  /// Opens what is at `source`. It is tried as a file first, which costs a file nothing. What does not begin as a file
+  /// does is read as a stream, through at most `buffer_bytes` of `options.memory_pool`: a stream is read in many small
+  /// steps, and each would be a request to a store.
+  static Result<OpenArrow> Open(const arrow::dataset::FileSource& source, const arrow::ipc::IpcReadOptions& options, int64_t buffer_bytes = 64 << 10) {
+    OpenArrow open;
+    ARROW_ASSIGN_OR_RAISE(open.raw, source.Open());
+    open.read = std::make_shared<ArrowFileInput>(open.raw, source.filesystem() != nullptr ? source.filesystem()->io_context() : arrow::io::default_io_context());
+    auto file = arrow::ipc::RecordBatchFileReader::Open(open.read, options);
+    if (file.ok()) {
+      open.file = std::move(*file);
+      return open;
+    }
+    const std::string& name = source.path();  // all of it: under key=value directories many files have one name
+    // What a store said of a read that failed is the cause, and may be gone at the next try. It says nothing of what the file is.
+    const auto unread = [&name](const Status& status) { return status.WithMessage("'", name, "' could not be read: ", status.message()); };
+    if (file.status().IsOutOfMemory() || file.status().IsCancelled()) return file.status();
+    if (file.status().IsIOError()) return unread(file.status());
+    ARROW_ASSIGN_OR_RAISE(const int64_t size, open.raw->GetSize());
+    const auto start = open.raw->ReadAt(0, 8);
+    if (!start.ok()) return unread(start.status());
+    const auto begins = static_cast<size_t>((*start)->size());
+    if (begins == 0) return Status::Invalid("'", name, "' is empty");
+    if (std::string_view(**start).starts_with("ARROW1")) {
+      const std::string& said = file.status().message();  // Arrow's advice is for a stream, which this is not
+      return Status::Invalid("'", name, "' begins as an Arrow file does, and cannot be read as one (", said.substr(0, said.find(". If this is")),
+                             "). It may have been cut short, or is still being written");
+    }
+    // A stream begins with the length of the message that has its columns, after a marker in all but the oldest ones. What is
+    // no stream has anything there: the first letters of a Parquet file are 827 MB as a length, and memory would be set aside for it.
+    int32_t first[2] = {0, 0};
+    std::memcpy(first, (*start)->data(), std::min(begins, sizeof(first)));
+    const bool marked = begins >= sizeof(int32_t) && first[0] == -1;
+    const int64_t columns = marked ? first[1] : first[0];
+    if (marked && (begins < sizeof(first) || (columns > size - static_cast<int64_t>(sizeof(first)) && columns <= kMostStreamSchema))) {
+      return Status::Invalid("The Arrow stream '", name, "' ends in its first message, which says what its columns are. It may have been cut short, or is still being written");
+    }
+    if (columns <= 0 || columns > std::min<int64_t>(size, kMostStreamSchema)) {
+      return Status::Invalid("'", name, "' is neither an Arrow file nor an Arrow stream: it begins as neither does");
+    }
+    ARROW_RETURN_NOT_OK(open.raw->Seek(0));
+    // No more than the stream is long: many small streams are read side by side.
+    ARROW_ASSIGN_OR_RAISE(const auto buffered, arrow::io::BufferedInputStream::Create(std::min(buffer_bytes, size), options.memory_pool, open.raw));
+    open.input = std::make_shared<StreamInput>(buffered, size);
+    auto stream = arrow::ipc::RecordBatchStreamReader::Open(open.input, options);
+    if (stream.status().IsOutOfMemory() || stream.status().IsCancelled()) return stream.status();
+    if (stream.status().IsIOError()) return unread(stream.status());
+    if (!stream.ok()) return Status::Invalid("'", name, "' is neither an Arrow file nor an Arrow stream (read as a stream: ", stream.status().message(), ")");
+    open.stream = std::move(*stream);
+    return open;
+  }
+
+  /// Whether a stream that has been read to its end ended with a marker, as a writer ends one, and not because there were
+  /// no more bytes. A stream that was cut between two of its messages reads like a whole one.
+  [[nodiscard]] bool HasEnd() const { return !input->ran_out(); }
+
+  /// Opens the stream that follows the one that has ended, if one does: a file that streams were added to one after
+  /// the other has several, and each has its own end. With the columns of `whole`, which are those of the first one, it
+  /// is more rows of the same table. With other columns it is not read, and `other` says that it is there. One that ends
+  /// in its first message was cut, and `cut` says so: its rows are missing. Bytes that are no stream, as padding is, are
+  /// left alone.
+  Result<bool> Following(const arrow::Schema& whole, const arrow::ipc::IpcReadOptions& options, bool* other, bool* cut) {
+    int32_t first[2] = {0, 0};
+    if (input->ran_out() || input->left() < 1) return false;
+    ARROW_ASSIGN_OR_RAISE(std::string_view next, input->Peek(sizeof(first)));
+    if (next.size() < sizeof(int32_t)) {
+      // Less than the marker of a message. Bytes that a marker has are the beginning of one, and zeros are padding.
+      if (!next.empty() && std::ranges::all_of(next, [](char byte) { return byte == '\xff'; })) *cut = true;
+      return false;
+    }
+    std::memcpy(first, next.data(), std::min(next.size(), sizeof(first)));
+    const bool marked = first[0] == -1;
+    // What begins with the marker of a message and ends before the message does: a stream that was being added.
+    if (marked && (next.size() < sizeof(first) || (first[1] > 0 && first[1] <= kMostStreamSchema && first[1] + static_cast<int64_t>(sizeof(first)) > input->left()))) {
+      *cut = true;
+      return false;
+    }
+    if (next.size() < sizeof(first)) return false;
+    const int64_t message = (marked ? first[1] : first[0]) + static_cast<int64_t>(marked ? sizeof(first) : sizeof(int32_t));
+    if (message <= static_cast<int64_t>(sizeof(first)) || message > std::min<int64_t>(input->left(), kMostStreamSchema)) return false;
+    // Its columns are looked at before it is read: a reader cannot be asked for the third column of a stream that has two.
+    ARROW_ASSIGN_OR_RAISE(next, input->Peek(message));
+    if (static_cast<int64_t>(next.size()) < message) return false;
+    arrow::io::BufferReader look(arrow::Buffer::FromString(std::string(next)));
+    arrow::ipc::DictionaryMemo memo;
+    const auto schema = arrow::ipc::ReadSchema(&look, &memo);
+    if (!schema.ok()) return false;
+    if (!(*schema)->Equals(whole, /*check_metadata=*/false)) {
+      *other = true;
+      return false;
+    }
+    ARROW_ASSIGN_OR_RAISE(stream, arrow::ipc::RecordBatchStreamReader::Open(input, options));
+    return true;
+  }
+
+  static constexpr int64_t kMostStreamSchema = 64 << 20;
+};
+
+/// Arrow's format for files, which reads streams as well. The dataset layer of Arrow (27.0.0) knows files only.
+class ArrowFileOrStream final : public arrow::dataset::IpcFileFormat {
+ public:
+  Result<std::shared_ptr<arrow::Schema>> Inspect(const arrow::dataset::FileSource& source) const override {
+    arrow::ipc::IpcReadOptions options;
+    options.memory_pool = BudgetPool::Instance();
+    ARROW_ASSIGN_OR_RAISE(const auto open, OpenArrow::Open(source, options));
+    return open.schema();
+  }
+  Result<bool> IsSupported(const arrow::dataset::FileSource& source) const override { return Inspect(source).ok(); }
+};
+
+/// The same rows in memory of their own. The batches of a stream are pieces of the message that they came in, and keep
+/// all of it: also the columns that nobody asked for. What is no piece of a larger buffer is left where it is: what was
+/// decompressed has memory of its own already, and so has a dictionary, which the batches of a stream share.
+Result<std::shared_ptr<arrow::RecordBatch>> Detached(const arrow::RecordBatch& batch, arrow::MemoryPool* pool) {
+  arrow::ArrayVector columns;
+  columns.reserve(static_cast<size_t>(batch.num_columns()));
+  for (const auto& column : batch.columns()) {
+    ARROW_ASSIGN_OR_RAISE(auto own, mcp::results::OwnBuffers(*column->data(), pool, /*pieces_only=*/true));
+    columns.push_back(arrow::MakeArray(std::move(own)));
+  }
+  return arrow::RecordBatch::Make(batch.schema(), batch.num_rows(), std::move(columns));
+}
+
+/// A batch of a stream whose dictionaries have only the values that its rows use, where they are not the ones of the
+/// batch before it. After a delta, Arrow (27.0.0) gives the next batch a new dictionary with all values so far, and the
+/// same one to every batch until the next delta: a stream that gets a delta with every batch keeps as many dictionaries
+/// as it has batches, each longer than the one before. So the first batch after a change gets a short one of its own,
+/// and the later ones share theirs. `before` has the dictionaries of the last batch, column by column. Columns that
+/// are dictionaries themselves are looked at, and not those inside other columns. What Arrow cannot cut down is left
+/// as it is: values that are views, and a dictionary with as many values as its indices can count.
+Result<std::shared_ptr<arrow::RecordBatch>> WithShortDictionaries(std::shared_ptr<arrow::RecordBatch> batch, std::vector<std::shared_ptr<arrow::ArrayData>>* before,
+                                                                  arrow::MemoryPool* pool) {
+  before->resize(static_cast<size_t>(batch->num_columns()));
+  for (int i = 0; i < batch->num_columns(); ++i) {
+    if (batch->column(i)->type_id() != arrow::Type::DICTIONARY) continue;
+    const auto values = batch->column(i)->data()->dictionary;
+    const bool changed = (*before)[static_cast<size_t>(i)] != nullptr && (*before)[static_cast<size_t>(i)] != values;
+    (*before)[static_cast<size_t>(i)] = values;
+    if (!changed) continue;
+    auto shorter = static_cast<const arrow::DictionaryArray&>(*batch->column(i)).Compact(pool);
+    if (shorter.status().IsOutOfMemory()) return shorter.status();
+    if (shorter.ok()) ARROW_ASSIGN_OR_RAISE(batch, batch->SetColumn(i, batch->schema()->field(i), *shorter));
+  }
+  return batch;
+}
 
 /// A part of a dataset that one thread reads: a row group of a Parquet file, or a whole file.
 struct Piece {
@@ -2581,7 +2870,7 @@ class ParquetRows {
   std::shared_ptr<arrow::RecordBatch> last_;        // if it has dictionaries
 };
 
-/// The record batches of an Arrow file, checked. Such a file is taken at its word otherwise: its buffers become the
+/// The record batches of an Arrow file or stream, checked. Such a file is taken at its word otherwise: its buffers become the
 /// table's as they are, and columns that have other types than those of the dataset are converted before this program
 /// sees them. Columns that are not Selectable are converted here, because the scanner cannot do that for all of them.
 ///
@@ -2589,16 +2878,53 @@ class ParquetRows {
 class ArrowRows {
  public:
   ArrowRows(const Reading& reading, const Piece& piece) : reading_(reading), file_(piece.file) {}
+  ArrowRows(const ArrowRows&) = delete;
+  ArrowRows& operator=(const ArrowRows&) = delete;
+
+  /// The batches that were asked for and are not there yet go by a pointer to the reader as well (Arrow 27.0.0): it stays
+  /// until the last of them is. Nobody waits for that, as a request to a store can take long.
+  ~ArrowRows() {
+    for (auto& read : coming_) {
+      read.AddCallback([reader = open_.file, generator = next_](const Result<std::shared_ptr<arrow::RecordBatch>>&) {});
+    }
+  }
 
   /// The next record batch, or null at the end.
   Result<std::shared_ptr<arrow::RecordBatch>> Next() {
-    if (next_ == nullptr) ARROW_RETURN_NOT_OK(Open());
-    for (; unread_ > 0 && coming_.size() <= ahead_; --unread_) coming_.push_back(next_());
-    if (coming_.empty()) return nullptr;
-    const auto read = std::move(coming_.front());
-    coming_.pop_front();
-    ARROW_ASSIGN_OR_RAISE(auto batch, read.result());
-    ARROW_RETURN_NOT_OK(CheckBatch(*batch));
+    if (ended_) return nullptr;
+    if (open_.raw == nullptr) ARROW_RETURN_NOT_OK(Open());
+    std::shared_ptr<arrow::RecordBatch> batch;
+    if (open_.stream != nullptr) {
+      const std::string& path = file_->source().path();
+      while (batch == nullptr) {
+        if (const Status read = open_.stream->ReadNext(&batch); !read.ok()) {
+          if (read.IsOutOfMemory() || read.IsCancelled()) return read;
+          return read.WithMessage("The Arrow stream '", path, "' could not be read to its end (", read.message(), "). It may have been cut short, or is still being written");
+        }
+        if (batch != nullptr) break;
+        bool other = false, cut = false;
+        ARROW_ASSIGN_OR_RAISE(const bool more, open_.Following(*whole_, options_, &other, &cut));
+        if (more) continue;
+        ended_ = true;
+        const std::lock_guard lock(reading_.notes->mutex);
+        if (cut || !open_.HasEnd()) reading_.notes->cut.insert(path);
+        if (other) reading_.notes->other.insert(path);
+        return nullptr;
+      }
+      ARROW_RETURN_NOT_OK(CheckBatch(*batch));
+      // Before the columns are copied: a dictionary is none of what is copied then.
+      if (open_.stream->stats().num_dictionary_deltas > 0 || !dictionaries_.empty()) {
+        ARROW_ASSIGN_OR_RAISE(batch, WithShortDictionaries(std::move(batch), &dictionaries_, reading_.options->pool));
+      }
+      if (partial_) ARROW_ASSIGN_OR_RAISE(batch, Detached(*batch, reading_.options->pool));
+    } else {
+      for (; unread_ > 0 && coming_.size() <= ahead_; --unread_) coming_.push_back(next_());
+      if (coming_.empty()) return nullptr;
+      const auto read = std::move(coming_.front());
+      coming_.pop_front();
+      ARROW_ASSIGN_OR_RAISE(batch, read.result());
+      ARROW_RETURN_NOT_OK(CheckBatch(*batch));
+    }
     for (int i = 0; i < batch->num_columns(); ++i) {
       const auto type = batch->column(i)->type();
       const auto field = reading_.schema->GetFieldByName(batch->column_name(i));
@@ -2611,9 +2937,10 @@ class ArrowRows {
 
  private:
   Status Open() {
-    arrow::ipc::IpcReadOptions options;
+    arrow::ipc::IpcReadOptions& options = options_;
     options.memory_pool = reading_.options->pool;
     ARROW_ASSIGN_OR_RAISE(const auto schema, file_->ReadPhysicalSchema());
+    whole_ = schema;
     for (int i = 0; i < schema->num_fields(); ++i) {
       if (reading_.columns.contains(schema->field(i)->name())) options.included_fields.push_back(i);
     }
@@ -2628,23 +2955,39 @@ class ArrowRows {
       for (int i = 1; i < schema->num_fields(); ++i) narrowest = width(i) < width(narrowest) ? i : narrowest;
       options.included_fields.push_back(narrowest);
     }
-    ARROW_ASSIGN_OR_RAISE(const auto file, file_->source().Open());
-    ARROW_ASSIGN_OR_RAISE(const auto reader, arrow::ipc::RecordBatchFileReader::Open(file, options));
+    partial_ = std::ssize(options.included_fields) < schema->num_fields();
+    // A store is asked for a stream a few megabytes at a time, and not for every message and its length.
+    const int64_t buffer = reading_.remote ? std::clamp<int64_t>(reading_.room, 64 << 10, 8 << 20) : 64 << 10;
+    ARROW_ASSIGN_OR_RAISE(open_, OpenArrow::Open(file_->source(), options, buffer));
+    if (open_.stream != nullptr) {  // it is read message by message, in its order
+      const std::lock_guard lock(reading_.notes->mutex);
+      reading_.notes->streams = true;
+      return Status::OK();
+    }
+    const auto& reader = open_.file;
     unread_ = reader->num_record_batches();
     if (reading_.remote && reading_.batch.max_rows >= kBatchRows) {  // each is a request, and to wait for them one by one takes long
       const int64_t batch_bytes = 2 * file_->source().Size() / std::max(unread_, 1) + 1;  // as it is in the file, and decompressed
       ahead_ = static_cast<size_t>(std::clamp<int64_t>(reading_.room / batch_bytes, 0, arrow::dataset::kDefaultBatchReadahead));
     }
-    ARROW_ASSIGN_OR_RAISE(next_, reader->GetRecordBatchGenerator(false, file_->source().filesystem()->io_context()));
+    auto generator = reader->GetRecordBatchGenerator(false, file_->source().filesystem()->io_context());
+    open_.read->Settle();  // see ArrowFileInput: whatever came of it, what it asked for while it was made is there now
+    ARROW_ASSIGN_OR_RAISE(next_, std::move(generator));
     return Status::OK();
   }
 
   const Reading& reading_;
   const std::shared_ptr<arrow::dataset::FileFragment> file_;
-  arrow::RecordBatchGenerator next_;
+  arrow::ipc::IpcReadOptions options_;
+  std::shared_ptr<arrow::Schema> whole_;  // all columns of the file
+  std::vector<std::shared_ptr<arrow::ArrayData>> dictionaries_;  // of the last batch of a stream, once one of them has grown
+  OpenArrow open_;
+  arrow::RecordBatchGenerator next_;  // of a file
   std::deque<arrow::Future<std::shared_ptr<arrow::RecordBatch>>> coming_;  // that have been asked for
   int unread_ = 0;
   size_t ahead_ = 0;
+  bool partial_ = false;  // some columns are not wanted
+  bool ended_ = false;    // a stream has been read to its end
 };
 
 /// What a CSV file is read through: a stream whose bytes come from the pool they are to count in, and which goes no
@@ -2893,6 +3236,7 @@ Result<Fetched> ReadFiles(const Reading& reading, Files files, Limits limits, si
   struct Rows {
     std::shared_ptr<mcp::results::Account> account;  // for those of their buffers that did not come from BudgetPool
     BatchVector batches;
+    std::shared_ptr<ScanNotes> notes;  // of this piece alone: it may not become a part of the result
   };
   struct Ahead {
     Piece piece;
@@ -2907,10 +3251,12 @@ Result<Fetched> ReadFiles(const Reading& reading, Files files, Limits limits, si
   // However small a CSV file is when compressed.
   const auto queued = [](const Piece& piece) { return piece.file->type_name() == "csv" ? kCsvQueuedBytes : int64_t{0}; };
   const auto read_ahead = [&others](const Piece& piece) -> Result<Rows> {
-    Rows rows{.account = BudgetPool::Modest()->Open(), .batches = {}};
+    Rows rows{.account = BudgetPool::Modest()->Open(), .batches = {}, .notes = std::make_shared<ScanNotes>()};
+    Reading own = others;
+    own.notes = rows.notes;
     mcp::results::BufferLedger counted(true);
     Status room;
-    ARROW_RETURN_NOT_OK(ReadPiece(others, piece, [&](std::shared_ptr<arrow::RecordBatch> batch) {
+    ARROW_RETURN_NOT_OK(ReadPiece(own, piece, [&](std::shared_ptr<arrow::RecordBatch> batch) {
       room = rows.account->Grow(counted.Add(*batch, [&](const arrow::Buffer& buffer) { return mcp::results::IsForeign(buffer, others.options->pool); }));
       rows.batches.push_back(std::move(batch));
       return room.ok();
@@ -2981,6 +3327,7 @@ Result<Fetched> ReadFiles(const Reading& reading, Files files, Limits limits, si
           full = !collector.Add(std::move(rows->batches[i]), &counted);
           rows->account->Shrink(counted.bytes);
         }
+        if (!full) reading.notes->Add(*rows->notes);  // all of it is in the result
       }
     }
     ARROW_RETURN_NOT_OK(collector.failure());
@@ -3169,12 +3516,12 @@ Result<Fetched> ScanFiles(std::string uri, std::string_view format_name, const s
   std::string kind(format_name);
   if (kind.empty()) {
     const std::string name = NameOf(path).first;
-    kind = name.ends_with(".csv") || name.ends_with(".tsv") ? "csv" : name.ends_with(".arrow") || name.ends_with(".feather") || name.ends_with(".ipc") ? "ipc" : "parquet";
+    kind = name.ends_with(".csv") || name.ends_with(".tsv") ? "csv" : name.ends_with(".arrow") || name.ends_with(".arrows") || name.ends_with(".feather") || name.ends_with(".ipc") ? "ipc" : "parquet";
   }
   std::shared_ptr<arrow::dataset::FileFormat> format;
   const auto csv = std::make_shared<arrow::dataset::CsvFileFormat>();
   if (kind == "ipc") {
-    format = std::make_shared<arrow::dataset::IpcFileFormat>();
+    format = std::make_shared<ArrowFileOrStream>();
   } else if (kind == "csv") {
     format = csv;
   } else if (kind == "parquet") {
@@ -3291,6 +3638,7 @@ Result<Fetched> ScanFiles(std::string uri, std::string_view format_name, const s
       .remote = remote,
       .turn = turn,
       .stop = stop,
+      .notes = std::make_shared<ScanNotes>(),
   };
   // Where a few rows are wanted, the first pieces have them. Otherwise memory says how many are read side by side.
   const size_t readers = turn->alone || (few && !remote) ? 1 : !remote ? at_once : few ? kFewFiles : kManyFiles;
@@ -3300,7 +3648,12 @@ Result<Fetched> ScanFiles(std::string uri, std::string_view format_name, const s
                            "). Read them without it.");
   }
   if (fetched.status().IsOutOfMemory() && kind == "ipc") {
-    return fetched.status().WithMessage(fetched.status().message(), " An Arrow file is read in whole record batches, so fewer rows may not help.");
+    const std::lock_guard lock(reading.notes->mutex);
+    // Of a stream nothing can be left out before it is read: a batch of it is one message with all its columns.
+    return fetched.status().WithMessage(fetched.status().message(), reading.notes->streams
+                                                                        ? " An Arrow stream is read in whole record batches with all their columns, so to ask for less may not help: "
+                                                                          "write it with smaller batches, or as an Arrow file or as Parquet, of which only what is wanted is read."
+                                                                        : " An Arrow file is read in whole record batches, so fewer rows may not help.");
   }
   ARROW_RETURN_NOT_OK(fetched.status());
   std::string differ;
@@ -3312,6 +3665,40 @@ Result<Fetched> ScanFiles(std::string uri, std::string_view format_name, const s
   if (const std::string& name = first->num_fields() == 1 ? first->field(0)->name() : std::string(); kind == "csv" && name.find_first_of(";|\t") != std::string::npos) {
     remark += " There is one column, and its name looks like several: these values are not separated by commas. A .tsv file is read with tabs" +
               OrInSql(*all.front(), "read_csv") + ".";
+  }
+  {
+    const std::lock_guard lock(reading.notes->mutex);
+    // By the name of the file, and with as many of its directories as tell it from every other file of the scan.
+    std::vector<std::string> every;
+    for (const auto& file : all) every.push_back(file->source().path());
+    const auto named = [&every](const std::set<std::string>& paths) {
+      const auto end_of = [](const std::string& path, size_t parts) {
+        size_t from = path.size();
+        for (; parts > 0 && from != std::string::npos && from > 0; --parts) from = path.rfind('/', from - 1);
+        return from == std::string::npos || parts > 0 ? path : path.substr(from + 1);
+      };
+      std::string names;
+      for (auto path = paths.begin(); path != paths.end() && std::distance(paths.begin(), path) < 3; ++path) {
+        std::string name = *path;
+        for (size_t parts = 1; parts < 64; ++parts) {
+          const std::string end = end_of(*path, parts);
+          if (end == *path || std::ranges::count_if(every, [&](const std::string& other) { return end_of(other, parts) == end; }) <= 1) {
+            name = end;
+            break;
+          }
+        }
+        names += (names.empty() ? "" : ", ") + name;
+      }
+      return paths.size() > 3 ? names + std::format(" and {} more", paths.size() - 3) : names;
+    };
+    if (const auto& cut = reading.notes->cut; !cut.empty()) {
+      remark += std::format(" {} no end marker, so {} may have been cut short and lack rows: {}.", cut.size() == 1 ? "An Arrow stream has" : "Some Arrow streams have",
+                            cut.size() == 1 ? "it" : "they", named(cut));
+    }
+    if (const auto& other = reading.notes->other; !other.empty()) {
+      remark += std::format(" After the Arrow stream that was read, {} another one with other columns, which was not read: {}.", other.size() == 1 ? "a file has" : "some files have",
+                            named(other));
+    }
   }
   fetched->remark = std::move(remark);
   return fetched;
@@ -3530,7 +3917,7 @@ constexpr std::string_view kTools = R"json([
   {
     "name": "scan_object_storage",
     "title": "Read files from object storage",
-    "description": "Reads Parquet, Arrow IPC or CSV into an Arrow table behind a handle: one file, or every file under a prefix as one dataset with the columns of all of them, where key=value directories become columns. Works on Amazon S3 and compatible stores (s3://bucket/prefix), Azure Blob Storage and ADLS Gen2 (abfss://container@account.dfs.core.windows.net/path, or azure://), and local files (file:///path or /path). Name the 'columns' you need, and in 'filter' the values you want: what cannot match is not read. The answer has the schema, the first rows and a handleId.",
+    "description": "Reads Parquet, Arrow IPC (files and streams) or CSV into an Arrow table behind a handle: one file, or every file under a prefix as one dataset with the columns of all of them, where key=value directories become columns. Works on Amazon S3 and compatible stores (s3://bucket/prefix), Azure Blob Storage and ADLS Gen2 (abfss://container@account.dfs.core.windows.net/path, or azure://), and local files (file:///path or /path). Name the 'columns' you need, and in 'filter' the values you want: what cannot match is not read. The answer has the schema, the first rows and a handleId.",
     "annotations": {"readOnlyHint": true, "openWorldHint": true},
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -3539,7 +3926,7 @@ constexpr std::string_view kTools = R"json([
       "required": ["uri"],
       "properties": {
         "uri": {"type": "string", "description": "A file or a prefix. Options go in the query, for example ?region=us-east-1. In a URI, percent-encode spaces, %, #, ? and letters outside ASCII in names. A local path is taken as it is."},
-        "format": {"type": "string", "enum": ["parquet", "ipc", "csv"], "description": "Defaults to what the file name says, and to parquet for a prefix. csv means commas, or tabs in a .tsv file, and a first line with the names."},
+        "format": {"type": "string", "enum": ["parquet", "ipc", "csv"], "description": "Defaults to what the file name says, and to parquet for a prefix. ipc reads Arrow files and Arrow streams (.arrow, .arrows, .feather, .ipc). csv means commas, or tabs in a .tsv file, and a first line with the names."},
         "columns": {"type": "array", "items": {"type": "string"}, "description": "Read only these columns"},
         "filter": {"type": "object", "additionalProperties": {"type": ["string", "number", "boolean", "null", "array"], "items": {"type": ["string", "number", "boolean", "null"]}}, "description": "Keep only the rows where every column named here has the value given for it, or one of a list of values: {\"year\": 2024, \"region\": [\"eu\", \"us\"]}. null stands for a missing value. Dates, times and decimals are text, as an answer shows them: \"2024-01-31\". NaN and infinity, which answers show as null, are \"NaN\", \"inf\" and \"-inf\". key=value directories and parts of Parquet files that cannot have such a row are not read."},
         "maxRows": {"type": "integer", "minimum": 1, "default": 5000000, "description": "Keep at most this many rows. The answer says when the result was cut."},
@@ -4271,6 +4658,227 @@ class Server {
     return arrow::schema(std::move(fields), schema.metadata());
   }
 
+  /// A column of numerics that PostgreSQL's driver gave as text, and what it is in the DuckDB of query_handles: a decimal
+  /// with these digits, or the text that it is, with the reason.
+  ///
+  /// A numeric without declared digits has no Arrow type, so it comes as text, and as text 10 is before 2: a MIN or an ORDER
+  /// BY over it would be wrong without a word. What PostgreSQL adds up or averages is such a numeric.
+  struct Numeric {
+    int column = 0;
+    int32_t whole = 0, scale = 0;  // digits before and after the point: of its values, or as its table declares them
+    bool declared = false;  // then it is what the table says, and is not given up for another column
+    std::string text = {};  // why it stays text, if it does
+
+    [[nodiscard]] int32_t precision() const { return std::max(1, whole + scale); }
+    [[nodiscard]] std::shared_ptr<arrow::DataType> type() const { return arrow::decimal128(precision(), scale); }
+  };
+
+  /// The text of a column that the driver gave as text, or as text under a type of its own that says what PostgreSQL calls it.
+  static std::shared_ptr<arrow::Array> TextOf(const arrow::Array& column) {
+    return column.type_id() == arrow::Type::EXTENSION ? static_cast<const arrow::ExtensionArray&>(column).storage() : arrow::MakeArray(column.data());
+  }
+
+  static bool IsNumericText(const arrow::Field& field) {
+    const auto& stored = field.type()->id() == arrow::Type::EXTENSION ? static_cast<const arrow::ExtensionType&>(*field.type()).storage_type() : field.type();
+    return stored->id() == arrow::Type::STRING && mcp::adbc::detail::FieldMetadata(field, "ADBC:postgresql:typname") == "numeric";
+  }
+
+  /// What the numerics of a table are to be. Every value is looked at, whatever the table declares: PostgreSQL has NaN in
+  /// a numeric(12, 2) as well, and what a file says of its columns need not be so. A column becomes the decimal that was
+  /// declared if its values fit that, and the narrowest one that holds them otherwise. A wider one, with digits to
+  /// spare, would have no room left for a product or a sum.
+  static std::vector<Numeric> NumericsOf(const Handle& table) {
+    std::vector<Numeric> found;
+    for (int c = 0; c < table.schema->num_fields(); ++c) {
+      const auto& field = table.schema->field(c);
+      if (!IsNumericText(*field)) continue;
+      Numeric numeric{.column = c};
+      bool numbers = true;
+      for (size_t b = 0; b < table.batches.size() && numbers; ++b) {
+        const auto column = TextOf(*table.batches[b]->column(c));
+        const auto& texts = static_cast<const arrow::StringArray&>(*column);
+        for (int64_t i = 0; i < texts.length() && numbers; ++i) {
+          if (texts.IsNull(i)) continue;
+          std::string_view digits = texts.GetView(i);
+          if (digits.starts_with('-')) digits.remove_prefix(1);
+          const size_t point = std::min(digits.find('.'), digits.size());
+          const std::string_view before = digits.substr(0, point), after = digits.substr(std::min(point + 1, digits.size()));
+          const auto all_digits = [](std::string_view text) { return std::ranges::all_of(text, [](char d) { return d >= '0' && d <= '9'; }); };
+          numbers = !before.empty() && all_digits(before) && all_digits(after) && (point == digits.size() || !after.empty());
+          // A number of any length is a number: what no decimal holds is said to be that, and not to be NaN.
+          numeric.whole = std::max(numeric.whole, before == "0" ? 0 : static_cast<int32_t>(std::min<size_t>(before.size(), 1000)));
+          numeric.scale = std::max(numeric.scale, static_cast<int32_t>(std::min<size_t>(after.size(), 1000)));
+        }
+      }
+      const auto limits = mcp::adbc::detail::NumericLimits(mcp::adbc::detail::ModifierOf(*field));
+      if (!numbers) {
+        numeric.text = "it has a value that is no number, as NaN is";
+      } else if (limits && limits->first <= arrow::Decimal128Type::kMaxPrecision && limits->second >= 0 && limits->second <= limits->first &&
+                 numeric.whole <= limits->first - limits->second && numeric.scale <= limits->second) {
+        numeric.whole = limits->first - limits->second;
+        numeric.scale = limits->second;
+        numeric.declared = true;
+      } else if (numeric.whole + numeric.scale > arrow::Decimal128Type::kMaxPrecision) {
+        numeric.text = "it has more digits than a decimal holds";
+      }
+      found.push_back(std::move(numeric));
+    }
+    return found;
+  }
+
+  /// The digits before and after the point of the widest decimals that a table has without anything done here: columns
+  /// that are decimals, and those that the load makes of numerics that were declared, in a table of another server.
+  static void DecimalsOf(const arrow::Schema& schema, bool local, int32_t* whole, int32_t* scale) {
+    for (const auto& field : schema.fields()) {
+      if (local && IsNumericText(*field)) continue;  // NumericsOf has those
+      const auto made = mcp::adbc::detail::NumericType(*field, mcp::adbc::Dialect::kDuckDb);
+      const auto& type = made != nullptr ? made : field->type();
+      if (!arrow::is_decimal(type->id())) continue;
+      const auto& decimal = static_cast<const arrow::DecimalType&>(*type);
+      if (decimal.precision() > arrow::Decimal128Type::kMaxPrecision || decimal.scale() < 0 || decimal.scale() > decimal.precision()) continue;  // no decimal in DuckDB
+      *whole = std::max(*whole, decimal.precision() - decimal.scale());
+      *scale = std::max(*scale, decimal.scale());
+    }
+  }
+
+  /// Two decimals that meet in a UNION, an IN or a COALESCE get one type that holds both. Where that takes more digits
+  /// than a decimal has, DuckDB (2.0.1) drops digits after the point and says nothing. (A whole number that does not fit
+  /// beside a decimal is refused, which is no harm.) So the decimal columns of all tables of a call fit one decimal
+  /// together. Those that are decimals anyway, with `whole` and `scale` digits at most, and those that were declared
+  /// stay what they are. The ones that are made here from values give way, and stay text: those with the most digits
+  /// before the point, or those with the most after it, whichever leaves the rest closer to fitting.
+  static void KeepApart(std::vector<std::vector<Numeric>>* tables, int32_t whole, int32_t scale) {
+    for (const auto& table : *tables) {
+      for (const auto& numeric : table) {
+        if (!numeric.declared || !numeric.text.empty()) continue;
+        whole = std::max(whole, numeric.whole);
+        scale = std::max(scale, numeric.scale);
+      }
+    }
+    for (;;) {
+      std::vector<Numeric*> made;
+      for (auto& table : *tables) {
+        for (auto& numeric : table) {
+          if (!numeric.declared && numeric.text.empty()) made.push_back(&numeric);
+        }
+      }
+      // What they need together, with those left out for which `out` says so.
+      const auto together = [&](const auto& out) {
+        int32_t most_whole = whole, most_scale = scale;
+        for (const Numeric* numeric : made) {
+          if (out(*numeric)) continue;
+          most_whole = std::max(most_whole, numeric->whole);
+          most_scale = std::max(most_scale, numeric->scale);
+        }
+        return std::pair(most_whole, most_scale);
+      };
+      const auto [most_whole, most_scale] = together([](const Numeric&) { return false; });
+      if (most_whole + most_scale <= arrow::Decimal128Type::kMaxPrecision) return;
+      const auto widest = [&](const Numeric& numeric) { return numeric.whole == most_whole && most_whole > whole; };
+      const auto finest = [&](const Numeric& numeric) { return numeric.scale == most_scale && most_scale > scale; };
+      const bool any_widest = std::ranges::any_of(made, [&](const Numeric* numeric) { return widest(*numeric); });
+      const bool any_finest = std::ranges::any_of(made, [&](const Numeric* numeric) { return finest(*numeric); });
+      if (!any_widest && !any_finest) return;  // what is left is what it is
+      const auto [a, b] = together(widest);
+      const auto [c, d] = together(finest);
+      const bool give_widest = any_widest && (!any_finest || a + b <= c + d);
+      for (Numeric* numeric : made) {
+        if (give_widest ? widest(*numeric) : finest(*numeric)) numeric->text = "with the other decimals here it has more digits than one decimal holds";
+      }
+    }
+  }
+
+  /// The batches of a table with its numerics as NumericsOf says: each is made when it is asked for, so that there is one
+  /// of them at a time beside the table. A column that stays text is the text alone, without what says that it is a
+  /// numeric: the load would make the declared decimal of it, and fail on the first NaN.
+  class WithNumbers final : public arrow::RecordBatchReader {
+   public:
+    WithNumbers(const Handle& table, std::vector<Numeric> numerics) : batches_(table.batches), numerics_(std::move(numerics)) {
+      arrow::FieldVector fields = table.schema->fields();
+      for (const auto& numeric : numerics_) {
+        const auto& field = fields[static_cast<size_t>(numeric.column)];
+        fields[static_cast<size_t>(numeric.column)] = arrow::field(field->name(), numeric.text.empty() ? numeric.type() : arrow::utf8(), field->nullable());
+      }
+      schema_ = arrow::schema(std::move(fields), table.schema->metadata());
+    }
+
+    std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
+
+    Status ReadNext(std::shared_ptr<arrow::RecordBatch>* out) override {
+      out->reset();
+      if (next_ == batches_.size()) return Status::OK();
+      const auto batch = std::exchange(batches_[next_++], nullptr);
+      arrow::ArrayVector columns = batch->columns();
+      for (const auto& numeric : numerics_) {
+        auto& column = columns[static_cast<size_t>(numeric.column)];
+        column = TextOf(*column);
+        if (numeric.text.empty()) ARROW_ASSIGN_OR_RAISE(column, arrow::compute::Cast(*column, numeric.type(), arrow::compute::CastOptions::Safe(), &context_));
+      }
+      *out = arrow::RecordBatch::Make(schema_, batch->num_rows(), std::move(columns));
+      return Status::OK();
+    }
+
+   private:
+    BatchVector batches_;
+    std::vector<Numeric> numerics_;
+    std::shared_ptr<arrow::Schema> schema_;
+    size_t next_ = 0;
+    arrow::compute::ExecContext context_{BudgetPool::Instance()};
+  };
+
+  /// The batches of a reader under other names for their columns, each when it is asked for.
+  class Renamed final : public arrow::RecordBatchReader {
+   public:
+    Renamed(std::shared_ptr<arrow::RecordBatchReader> from, std::shared_ptr<arrow::Schema> schema) : from_(std::move(from)), schema_(std::move(schema)) {}
+
+    std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
+
+    Status ReadNext(std::shared_ptr<arrow::RecordBatch>* out) override {
+      ARROW_RETURN_NOT_OK(from_->ReadNext(out));
+      if (*out != nullptr) *out = arrow::RecordBatch::Make(schema_, (*out)->num_rows(), (*out)->columns());
+      return Status::OK();
+    }
+
+   private:
+    const std::shared_ptr<arrow::RecordBatchReader> from_;
+    const std::shared_ptr<arrow::Schema> schema_;
+  };
+
+  /// The numerics that are inside another column, as "order.total": a field of a struct, or an item of a list in one.
+  /// Nothing makes decimals of them. A list of numerics that is a column of its own is the load's to speak of.
+  static void NumericsInside(const arrow::Field& field, const std::string& path, bool top, std::vector<std::string>* found) {
+    const auto& type = *field.type();
+    if (type.id() == arrow::Type::EXTENSION || type.num_fields() == 0) {
+      if (!top && IsNumericText(field)) found->push_back(path);
+      return;
+    }
+    const bool list = arrow::is_list_like(type.id()) || arrow::is_list_view(type.id());
+    for (const auto& child : type.fields()) NumericsInside(*child, list ? path : path + "." + child->name(), top && list, found);
+  }
+
+  /// What an answer says of the numerics of a table: which are decimals, and which are text and why.
+  static void RemarkOnNumbers(const std::string& name, const arrow::Schema& schema, const std::vector<Numeric>& numerics, std::string* decimals, std::string* texts) {
+    std::string made;
+    for (const auto& numeric : numerics) {
+      const std::string& column = schema.field(numeric.column)->name();
+      if (numeric.text.empty()) {
+        made += std::format("{}{} (DECIMAL({},{}))", made.empty() ? "" : ", ", column, numeric.precision(), numeric.scale);
+      } else {
+        *texts += std::format(" In '{}', {} is a numeric of PostgreSQL and text here: {}.", name, column, numeric.text);
+      }
+    }
+    std::vector<std::string> inside;
+    for (const auto& field : schema.fields()) NumericsInside(*field, field->name(), true, &inside);
+    for (const auto& path : inside) *texts += std::format(" In '{}', {} is a numeric of PostgreSQL inside another column, and text here.", name, path);
+    if (!made.empty()) *decimals += std::format(" In '{}', what PostgreSQL has as numeric is a decimal here: {}.", name, made);
+  }
+
+  static constexpr std::string_view kAsText = " What is text compares and sorts as text there, so 10 comes before 2: CAST it in the SQL, to DOUBLE or to a DECIMAL.";
+  // Whoever saw such a table before saw text in it, and would write '10' for a number.
+  static constexpr std::string_view kAsDecimal = " Text that meets such a decimal in the SQL, a number in quotes or a column of text: where the two are compared or joined, the text "
+                                                 "becomes the decimal's type, and is rounded to that or refused. In a UNION the decimal becomes text. Write numbers without quotes, "
+                                                 "and CAST a column of text to DOUBLE or to a DECIMAL that holds its digits.";
+
   /// Runs SQL over tables that are behind handles, whatever sources they came from: this is how those are joined.
   ///
   /// The tables are written into a DuckDB in memory that is only there for this call. It can reach no file, no network and
@@ -4294,7 +4902,7 @@ class Server {
     std::vector<Table> tables;
     std::vector<std::string> ids;
     std::set<std::string> names;
-    std::string remark;
+    std::string remark, typed;  // and what is said of the types of columns, also when the statement fails
     int64_t bytes = 0;
     for (const auto table : given) {
       const std::string name(table.key);
@@ -4318,6 +4926,45 @@ class Server {
       tables.push_back({name, std::move(*source)});
     }
 
+    // What the numerics of PostgreSQL are to be is settled for all tables before the first one is loaded: see KeepApart.
+    std::vector<std::vector<Numeric>> numbers(tables.size());
+    for (size_t t = 0; t < tables.size(); ++t) {
+      if (tables[t].same.empty() && tables[t].source.local != nullptr) numbers[t] = NumericsOf(*tables[t].source.local);
+    }
+    {
+      int32_t whole = 0, scale = 0;
+      for (const auto& table : tables) {
+        if (table.same.empty()) DecimalsOf(table.source.local != nullptr ? *table.source.local->schema : *table.source.reader->schema(), table.source.local != nullptr, &whole, &scale);
+      }
+      KeepApart(&numbers, whole, scale);
+    }
+    {
+      std::string decimals, texts;
+      for (size_t t = 0; t < tables.size(); ++t) {
+        const auto& [name, source, same] = tables[t];
+        if (!same.empty()) continue;
+        if (source.local != nullptr) {
+          // By the names that the statement has for them: two columns of one name get others below.
+          const auto distinct = WithDistinctNames(*source.local->schema);
+          RemarkOnNumbers(name, distinct != nullptr ? *distinct : *source.local->schema, numbers[t], &decimals, &texts);
+          continue;
+        }
+        // Of a table of another server nothing is looked at before it is loaded. The load makes the decimals that were
+        // declared, which are named here, and says itself which numerics it wrote as text.
+        std::string made;
+        for (const auto& field : source.reader->schema()->fields()) {
+          const auto type = IsNumericText(*field) ? mcp::adbc::detail::NumericType(*field, mcp::adbc::Dialect::kDuckDb) : nullptr;
+          if (type == nullptr || !arrow::is_decimal(type->id())) continue;
+          const auto& decimal = static_cast<const arrow::DecimalType&>(*type);
+          made += std::format("{}{} (DECIMAL({},{}))", made.empty() ? "" : ", ", field->name(), decimal.precision(), decimal.scale());
+        }
+        if (!made.empty()) decimals += std::format(" In '{}', what PostgreSQL has as numeric is a decimal here: {}.", name, made);
+      }
+      if (!decimals.empty()) decimals += kAsDecimal;
+      if (!texts.empty()) texts += kAsText;
+      typed = decimals + texts;
+    }
+
     auto target = mcp::adbc::ResolveTarget("duckdb://");
     if (!target.ok()) return ToolError(call, target.status().message());
     target->options.emplace_back("enable_external_access", "false");
@@ -4326,7 +4973,8 @@ class Server {
     if (const Status room = SetAside("duckdb://", *target, std::max(config_.max_result_bytes, 4 * bytes)); !room.ok()) return ToolError(call, room.message());
     auto fetched = [&]() -> Result<Fetched> {
       ARROW_ASSIGN_OR_RAISE(target->opened, mcp::adbc::Database::Open(*target, call.stop));
-      for (auto& [name, source, same] : tables) {
+      for (size_t t = 0; t < tables.size(); ++t) {
+        auto& [name, source, same] = tables[t];
         if (!same.empty()) {
           const auto quoted = [](const std::string& text) { return mcp::adbc::QuotedName(text, mcp::adbc::Dialect::kDuckDb); };
           ARROW_ASSIGN_OR_RAISE(const auto connection, mcp::adbc::Connection::Open(target->opened));
@@ -4336,23 +4984,27 @@ class Server {
         mcp::adbc::IngestOptions options;
         options.table = name;
         options.stop = call.stop;
+        if (!numbers[t].empty()) source.reader = std::make_shared<WithNumbers>(*source.local, numbers[t]);
         if (const auto distinct = WithDistinctNames(*source.reader->schema())) {
           // The names of a stream cannot be changed, and those of a table can.
           if (source.local == nullptr) return Status::Invalid("Table '", name, "' has two columns of one name. Give them different names where it is made");
-          BatchVector batches;
-          for (const auto& batch : source.local->batches) batches.push_back(arrow::RecordBatch::Make(distinct, batch->num_rows(), batch->columns()));
-          ARROW_ASSIGN_OR_RAISE(source.reader, arrow::RecordBatchReader::Make(std::move(batches), distinct));
+          source.reader = std::make_shared<Renamed>(std::move(source.reader), distinct);  // batch by batch: decimals may be made of each
           std::string now;
           for (const auto& column : distinct->fields()) now += (now.empty() ? "" : ", ") + column->name();
           remark += std::format(" '{}' has columns of one name, and they are called {} here.", name, now);
         }
         const auto written = mcp::adbc::IngestStream(*target, source.reader, options, /*validate=*/source.local == nullptr, BudgetPool::Instance());
         if (!written.ok()) return written.status().WithMessage("Table '", name, "': ", written.status().message());
+        // What the table is not as it was has to be said: the statement is about what is there now.
+        if (!written->remark.empty()) {
+          remark += std::format(" In '{}':{}", name, written->remark);
+          if (written->remark.find("written as text") != std::string::npos && typed.find(kAsText) == std::string::npos && remark.find(kAsText) == std::string::npos) remark += kAsText;
+        }
       }
       return ExecuteSql(*target, std::string(sql), {max_rows, config_.max_result_bytes}, call.stop);
     }();
     if (!fetched.ok()) return ToolError(call, WithEngineHint("duckdb://", *target, fetched.status().message(),
-                                                                "four times what the tables take, and at most half of --max-held-bytes and --max-result-bytes together. Tables with fewer rows or columns need less"));
+                                                                "four times what the tables take, and at most half of --max-held-bytes and --max-result-bytes together. Tables with fewer rows or columns need less") + typed);
     target->opened.reset();
     target->share.reset();  // the database is closed, and the rows may need the memory
     tables.clear();
@@ -4362,7 +5014,7 @@ class Server {
     for (const auto& id : ids) {
       if (std::find(sources.begin(), sources.end(), id) == sources.end()) sources.push_back(id);
     }
-    remark.insert(0, fetched->remark);  // before the result is given away: in which order arguments are made is up to the compiler
+    remark.insert(0, fetched->remark + typed);  // before the result is given away: in which order arguments are made is up to the compiler
     return Answer(call, {}, std::move(*fetched), preview_rows, max_rows, remark, sources);
   }
 

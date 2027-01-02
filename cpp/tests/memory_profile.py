@@ -257,6 +257,9 @@ class Data:
         with pa.ipc.new_file(self.ipc, table.schema) as writer:
             writer.write_table(table, max_chunksize=250_000)
         pa.csv.write_csv(table, self.csv)
+        self.stream = folder / "big.arrows"  # the same rows as a program writes them that cannot go back in its output
+        with pa.ipc.new_stream(self.stream, table.schema) as writer:
+            writer.write_table(table, max_chunksize=250_000)
         self.wordy = folder / "wordy.parquet"  # 140 kB as Arrow, and nearly 16 MB as JSON, which has the name in every row
         pa.parquet.write_table(pa.table({"n" * 100: pc.bit_wise_and(ids, 63).cast(pa.int8())[:140_000]}), self.wordy)
         self.bytes = sum(path.stat().st_size for path in (self.parquet, self.ipc, self.csv))
@@ -438,6 +441,7 @@ SCENARIOS = [
     ("filtered x5", five(filtered), ONE, False),
     ("10 at once filtered", ten(filtered), ONE, False),
     ("10 at once csv", ten(csv), ONE, False),
+    ("10 at once arrow stream", ten(lambda data: data.scan(data.stream)), ONE, False),
     ("full, 10 at once csv", full(ten(csv)), ONE, False),
     ("full, 10 long answers", full(ten(wordy, ROWS)), ONE, False),
     ("10 at once query handles", questions, ONE, False),

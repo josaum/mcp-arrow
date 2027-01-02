@@ -697,7 +697,9 @@ inline std::string FieldMetadata(const arrow::Field& field, const char* key) {
 /// the scale in 11 bits with a sign. Nothing for a numeric without limits.
 inline std::optional<std::pair<int, int>> NumericLimits(int modifier) {
   if (modifier < 4) return std::nullopt;
-  return std::pair(((modifier - 4) >> 16) & 0xffff, (((modifier - 4) & 0x7ff) ^ 0x400) - 0x400);
+  const std::pair limits(((modifier - 4) >> 16) & 0xffff, (((modifier - 4) & 0x7ff) ^ 0x400) - 0x400);
+  // PostgreSQL declares one digit at least. A file can say anything of its columns, and a decimal of no digits is not a type.
+  return limits.first < 1 ? std::nullopt : std::optional(limits);
 }
 
 /// The type modifier of a PostgreSQL column, or -1.
@@ -960,6 +962,8 @@ inline std::shared_ptr<arrow::DataType> NumericType(const arrow::Field& field, D
   if (FieldMetadata(field, "ADBC:postgresql:typname") != "numeric" || destination == Dialect::kSqlite) return nullptr;
   if (const auto limits = NumericLimits(ModifierOf(field))) {
     const auto [precision, scale] = *limits;
+    // PostgreSQL has scales below zero and above the precision (since 15). The decimals of other databases have not.
+    if (destination != Dialect::kPostgres && (scale < 0 || scale > precision)) return nullptr;
     if (precision <= arrow::Decimal128Type::kMaxPrecision) return arrow::decimal128(precision, scale);
     if (precision <= arrow::Decimal256Type::kMaxPrecision && destination == Dialect::kPostgres) return arrow::decimal256(precision, scale);
     return nullptr;
@@ -989,7 +993,12 @@ inline std::string RemarkOn(const arrow::Field& column, bool made_decimal, Diale
   if ((destination == Dialect::kPostgres || destination == Dialect::kMySql) && HasNanoseconds(*column.type())) {
     return " Column " + column.name() + " has nanoseconds in its type, and this database keeps microseconds: finer digits are cut off.";
   }
-  if (IsOpaqueBytes(*field.type())) return start + name + ", and was written as the bytes that PostgreSQL has for it. To get text, cast it in the SQL.";
+  if (IsOpaqueBytes(*field.type())) {
+    if (!name.empty()) return start + name + ", and was written as the bytes that PostgreSQL has for it. To get text, cast it in the SQL.";
+    // A type that some other source could not say more of. It is not PostgreSQL's, and nothing is known of its bytes.
+    return " Column " + column.name() + (list ? " has lists of values" : " is") + " of a type that only its source knows (" + OpaqueName(*field.type()) +
+           "), and was written as the bytes that the source has for it.";
+  }
   if (name == "money") return start + "money, and was written as a whole number of its smallest unit. To get the amount, cast it to numeric in the SQL.";
   return {};
 }

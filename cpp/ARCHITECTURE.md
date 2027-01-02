@@ -94,7 +94,7 @@ Almost everything is in one translation unit, `src/arrow_mcp_server.cpp`, divide
 
 **The allow-list is compared as text, conservatively.** A URI is refused if it is not written plainly enough to check (`..`, percent-escapes of separators) or carries a parameter that could redirect it. Relative entries are made absolute at start; entries containing `..` are refused. The cost is that some harmless spellings are refused.
 
-**Parquet and Arrow files are read by the server's own loop, not Arrow's scanner.** The scanner reads ahead by row count regardless of size. Reading batch by batch lets the memory limit apply; it costs code that Arrow would otherwise provide. CSV has a loop of its own as well, around Arrow's streaming reader. The scanner takes what it needs for a CSV file from Arrow's own pool, where nobody counts it: ten scans at once took 867 to 978 MB of the 798 that were allowed.
+**Parquet and Arrow files are read by the server's own loop, not Arrow's scanner.** Arrow streams too, which Arrow's dataset layer does not read at all: `ArrowFileOrStream` tries a file first and reads what does not begin as one as a stream. The scanner reads ahead by row count regardless of size. Reading batch by batch lets the memory limit apply; it costs code that Arrow would otherwise provide. CSV has a loop of its own as well, around Arrow's streaming reader. The scanner takes what it needs for a CSV file from Arrow's own pool, where nobody counts it: ten scans at once took 867 to 978 MB of the 798 that were allowed.
 
 **No encoder from JSON-LD, no shape validation.** The server describes tables and refuses contexts that would make readers drop data. It does not parse JSON-LD into Arrow or check SHACL.
 
@@ -119,7 +119,7 @@ When something does not fit, the oldest handles that nobody is fetching are drop
 
 **What is set aside** for the process itself is 256 MiB: 118 MB for the program and three drivers, 64 MB each for SQLite and for the first DuckDB, and what is left for batches on their way.
 
-`cpp/tests/memory_profile.py` measures twenty-six ways to use the server. With a budget of 530 MB (798 MB with what is set aside), before and after this design, on a 4-core Linux machine:
+`cpp/tests/memory_profile.py` measures twenty-seven ways to use the server. With a budget of 530 MB (798 MB with what is set aside), before and after this design, on a 4-core Linux machine:
 
 | Situation | Before | Now |
 |---|---|---|

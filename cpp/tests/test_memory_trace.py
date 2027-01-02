@@ -56,8 +56,8 @@ def test_the_server_says_where_its_memory_is(start, tmp_path):
     assert last(trace)["shared"] == shared["byteSize"] and last(trace)["shmem"] > 0 and last(trace)["pool"] >= before + shared["byteSize"]
 
     assert server.result(RELEASE, {"handleIds": [scanned["handleId"], asked["handleId"], shared["handleId"]], "reason": "consumed"})["released"] == 3
-    until(lambda: last(trace)["handles"] == 0)
-    assert last(trace)["pool"] == last(trace)["heap"] == last(trace)["shared"] == 0
+    until(lambda: last(trace)["handles"] == 0 and last(trace)["pool"] == 0)  # what they kept is freed after they are gone from the table
+    assert last(trace)["heap"] == last(trace)["shared"] == 0
 
     # Asked to, it gives back what the allocators keep, and says that it has.
     for done, what in enumerate(("arrow", "arrow-used", "malloc", "all"), 1):
@@ -105,7 +105,7 @@ def test_small_shared_memory_counts_a_whole_page(start, tmp_path, values):
     until(lambda: last(trace)["pool"] == 0)
 
 
-@pytest.mark.parametrize("form", ["csv", "parquet", "arrow"])
+@pytest.mark.parametrize("form", ["csv", "parquet", "arrow", "arrows"])
 def test_rows_count_once_whoever_allocates_them(start, tmp_path, form):
     """Arrow's CSV reader, the filter of a scan and the conversion of a column allocate outside the server's pool, and the other readers inside. All of it counts, and none of it twice."""
     trace = tmp_path / "memory.trace"
@@ -118,18 +118,122 @@ def test_rows_count_once_whoever_allocates_them(start, tmp_path, form):
         elif form == "parquet":
             pa.parquet.write_table(table, tmp_path / name)
         else:
-            with pa.ipc.new_file(tmp_path / name, table.schema) as writer:
+            with (pa.ipc.new_stream if form == "arrows" else pa.ipc.new_file)(tmp_path / name, table.schema) as writer:
                 writer.write_table(table)
 
     write(f"one.{form}", pa.table({"kind": [n % 2 for n in range(400_000)], "n": range(400_000)}))
     write(f"two/1.{form}", pa.table({"n": range(400_000)}))
     write(f"two/2.{form}", pa.table({"n": [n + 0.5 for n in range(400_000)]}))  # so the numbers of the first are converted
-    for arguments in ({"uri": f"{tmp_path}/one.{form}"}, {"uri": f"{tmp_path}/one.{form}", "filter": {"kind": 1}}, {"uri": f"{tmp_path}/two/", "format": {"arrow": "ipc"}.get(form, form)}):
+    # With one column of two as well: a batch of a stream is one piece of memory, which the column that is wanted would keep whole.
+    for arguments in ({"uri": f"{tmp_path}/one.{form}"}, {"uri": f"{tmp_path}/one.{form}", "filter": {"kind": 1}}, {"uri": f"{tmp_path}/one.{form}", "columns": ["n"]}, {"uri": f"{tmp_path}/two/", "format": {"arrow": "ipc", "arrows": "ipc"}.get(form, form)}):
         made = server.ok("scan_object_storage", {"previewRows": 0, **arguments})["structuredContent"]
         until(lambda: last(trace)["handles"] == 1)
         time.sleep(0.05)
         now = last(trace)
         assert made["byteSize"] <= now["pool"] < 1.3 * made["byteSize"] and now["arrow"] < 1.3 * now["pool"], (arguments, made["byteSize"], now)
+        server.result(RELEASE, {"handleIds": [made["handleId"]], "reason": "consumed"})
+        until(lambda: last(trace)["handles"] == 0 and last(trace)["pool"] == 0)
+
+
+def test_a_stream_keeps_only_the_columns_that_are_wanted(start, tmp_path):
+    """Each batch of a stream is one piece of memory with all its columns. Texts that are stored as views point into it, and a copy of the views alone would keep all of it."""
+    trace = tmp_path / "memory.trace"
+    server = start(env={"ARROW_MCP_MEMORY_TRACE": str(trace)})
+    rows = 20_000
+    table = pa.table({"id": pa.array(range(rows), pa.int64()), "view": pa.array([f"a text that is too long to be in its view: {n}" for n in range(rows)], pa.string_view()),
+                      "text": [f"row {n}" for n in range(rows)], "pad": pa.array([b"x" * 1000] * rows, pa.binary())})  # 20 MB of pad
+    with pa.ipc.new_stream(tmp_path / "wide.arrows", table.schema) as writer:
+        writer.write_table(table)  # one batch: a writer puts all the texts of a view column into every batch that is a part of it
+    for columns in (["view"], ["text"], ["id", "view"]):
+        made = server.ok("scan_object_storage", {"uri": str(tmp_path / "wide.arrows"), "columns": columns, "previewRows": 0})["structuredContent"]
+        until(lambda: last(trace)["handles"] == 1)
+        time.sleep(0.05)
+        assert made["rowCount"] == rows and last(trace)["pool"] < 3_000_000, (columns, made["byteSize"], last(trace))
+        server.result(RELEASE, {"handleIds": [made["handleId"]], "reason": "consumed"})
+        until(lambda: last(trace)["handles"] == 0 and last(trace)["pool"] == 0)
+
+
+def test_a_dictionary_of_a_stream_is_there_once(start, tmp_path):
+    """Its batches share it. A copy of all that a batch points at would have it once for each of them."""
+    trace = tmp_path / "memory.trace"
+    server = start("--max-result-bytes", 20 << 20, env={"ARROW_MCP_MEMORY_TRACE": str(trace)})  # room for twenty of them, and not for a hundred
+    words = pa.array([f"{n:05} " + "x" * 200 for n in range(5000)], pa.string_view())  # 1 MB
+    word = pa.dictionary(pa.int32(), pa.string_view())
+    both = pa.struct({"view": pa.string_view(), "word": word})
+    schema = pa.schema({"a": pa.int64(), "word": word, "both": both, "listed": pa.list_(both), "plain": pa.struct({"a": pa.int64(), "word": word})})
+    with pa.ipc.new_stream(tmp_path / "shared.arrows", schema) as writer:
+        for batch in range(100):
+            coded = pa.DictionaryArray.from_arrays(pa.array([batch] * 10, pa.int32()), words)
+            views = pa.array([f"a text that is too long to be in its view: {batch}"] * 10, pa.string_view())
+            numbers = pa.array([batch] * 10, pa.int64())
+            pair = pa.StructArray.from_arrays([views, coded], ["view", "word"])
+            listed = pa.ListArray.from_arrays(pa.array(range(11), pa.int32()), pair, type=pa.list_(both))
+            writer.write_batch(pa.record_batch({"a": numbers, "word": coded, "both": pair, "listed": listed, "plain": pa.StructArray.from_arrays([numbers, coded], ["a", "word"])}, schema))
+    for columns in (["word"], ["both"], ["listed"], ["plain"], ["a", "listed"]):
+        made = server.ok("scan_object_storage", {"uri": str(tmp_path / "shared.arrows"), "columns": columns, "previewRows": 0})["structuredContent"]
+        until(lambda: last(trace)["handles"] == 1)
+        time.sleep(0.05)
+        assert made["rowCount"] == 1000 and made["truncated"] is False and last(trace)["pool"] < 4_000_000, (columns, made["rowCount"], last(trace)["pool"])
+        server.result(RELEASE, {"handleIds": [made["handleId"]], "reason": "consumed"})
+        until(lambda: last(trace)["handles"] == 0 and last(trace)["pool"] == 0)
+
+
+def test_the_first_rows_of_a_batch_with_views(start, tmp_path):
+    """A result that is cut in a batch keeps a copy of its first rows. Of views that was the views alone, and what they point at kept all of the batch: 21 MB for ten rows."""
+    trace = tmp_path / "memory.trace"
+    rows = 20_000
+    table = pa.table({"i": pa.array(range(rows), pa.int64()), "v": pa.array([f"a text that is too long to be in its view: {n:06}" for n in range(rows)], pa.string_view()),
+                      "nested": pa.array([[f"and one in a list, as long as the other: {n:06}"] for n in range(rows)], pa.list_(pa.string_view())), "pad": pa.array([b"x" * 1000] * rows, pa.binary())})
+    with pa.ipc.new_stream(tmp_path / "views.arrows", table.schema) as writer:
+        writer.write_table(table)
+    with pa.ipc.new_file(tmp_path / "views.arrow", table.schema) as writer:
+        writer.write_table(table)
+    server = start("--max-result-bytes", 4_000_000, env={"ARROW_MCP_MEMORY_TRACE": str(trace)})
+    for name in ("views.arrows", "views.arrow"):
+        for wanted, most in (({"maxRows": 10}, 200_000), ({}, 4_600_000)):  # ten rows, and as many as 4 MB hold
+            made = server.ok("scan_object_storage", {"uri": str(tmp_path / name), "previewRows": 0, **wanted})["structuredContent"]
+            until(lambda: last(trace)["handles"] == 1)
+            time.sleep(0.05)
+            assert made["truncated"] is True and made["rowCount"] == (10 if wanted else made["rowCount"]) and last(trace)["pool"] < most, (name, wanted, made["rowCount"], made["byteSize"], last(trace)["pool"])
+            server.result(RELEASE, {"handleIds": [made["handleId"]], "reason": "consumed"})
+            until(lambda: last(trace)["handles"] == 0 and last(trace)["pool"] == 0)
+
+
+def test_rows_of_a_batch_that_the_result_has_already(start, tmp_path):
+    """A large batch comes in parts, which are pieces of the same memory. A result that has one part whole and is cut in the next has that memory already: the rows of the cut part were copied, and were there twice."""
+    rows = 200_000
+    table = pa.table({"id": pa.array(range(rows), pa.int64()), "sv": pa.array([f"a text that is too long to be in its view, {n:06}, and goes on for a while after it" for n in range(rows)], pa.string_view()),
+                      "s": [f"row {n}" for n in range(rows)]})
+    with pa.ipc.new_file(tmp_path / "large.arrow", table.schema) as writer:
+        writer.write_table(table)
+    server = start("--max-result-bytes", 256_000_000)
+    scan = lambda **wanted: server.ok("scan_object_storage", {"uri": str(tmp_path / "large.arrow"), "previewRows": 0, **wanted})["structuredContent"]  # noqa: E731
+    whole = scan()
+    assert whole["rowCount"] == rows and whole["truncated"] is False
+    for wanted in ({"maxRows": 131_071}, {"maxRows": 196_607}, {"maxRows": 131_071, "columns": ["sv"]}, {"maxRows": 65_537}):
+        cut = scan(**wanted)
+        assert cut["rowCount"] == wanted["maxRows"] and cut["truncated"] is True
+        assert cut["byteSize"] <= (scan(columns=wanted["columns"])["byteSize"] if "columns" in wanted else whole["byteSize"]), (wanted, cut["byteSize"], whole["byteSize"])
+    # The first rows of it are still a copy, which keeps none of the rest.
+    assert scan(maxRows=10)["byteSize"] < 10_000
+
+
+def test_the_first_rows_of_a_batch_with_views_beside_what_has_no_builder(start, tmp_path):
+    """Arrow (27.0.0) builds no array of an extension type, so the rows could not be built anew, and every buffer of the column was copied for them: as much as the batch, which did not fit, and no row was kept."""
+    rows = 100_000
+    notes = pa.array(["a note of a hundred bytes, which is too long to be in its view " + "." * 30 + f"{n:06}" for n in range(rows)], pa.string_view())
+    ids = pa.ExtensionArray.from_storage(pa.uuid(), pa.array([n.to_bytes(16, "big") for n in range(rows)], pa.binary(16)))
+    table = pa.table({"i": pa.array(range(rows), pa.int64()), "s": pa.StructArray.from_arrays([ids, notes], ["id", "note"]), "listed": pa.array([[note] for note in notes.to_pylist()], pa.list_(pa.string_view()))})
+    with pa.ipc.new_file(tmp_path / "ext.arrow", table.schema) as writer:
+        writer.write_table(table)
+    trace = tmp_path / "memory.trace"
+    server = start("--max-result-bytes", 12_500_000, "--max-held-bytes", 64_000_000, env={"ARROW_MCP_MEMORY_TRACE": str(trace)})
+    for wanted, least in (({"maxRows": 10}, 10), ({"maxRows": 20_000}, 20_000), ({}, 20_001)):
+        made = server.ok("scan_object_storage", {"uri": str(tmp_path / "ext.arrow"), "columns": ["i", "s"], "previewRows": 0, **wanted})["structuredContent"]
+        until(lambda: last(trace)["handles"] == 1)
+        time.sleep(0.05)
+        assert made["rowCount"] >= least and (made["rowCount"] == least or not wanted) and made["truncated"] is True, (wanted, made["rowCount"])
+        assert last(trace)["pool"] < (200_000 if least == 10 else 13_500_000), (wanted, last(trace)["pool"])
         server.result(RELEASE, {"handleIds": [made["handleId"]], "reason": "consumed"})
         until(lambda: last(trace)["handles"] == 0 and last(trace)["pool"] == 0)
 

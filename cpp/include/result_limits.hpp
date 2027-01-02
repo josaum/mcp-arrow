@@ -85,6 +85,95 @@ inline std::shared_ptr<arrow::ArrayData> WithUnionBuffers(const arrow::ArrayData
   return copy;
 }
 
+/// Whether texts or bytes are stored as views somewhere in the rows of a type. To concatenate such a column copies the
+/// views, and leaves what they point at where it is. The values of a dictionary are not rows.
+inline bool HasViews(const arrow::DataType& type) {
+  if (arrow::is_binary_view_like(type.id())) return true;
+  if (type.id() == arrow::Type::DICTIONARY) return false;
+  if (type.id() == arrow::Type::EXTENSION) return HasViews(*static_cast<const arrow::ExtensionType&>(type).storage_type());
+  return std::ranges::any_of(type.fields(), [](const auto& field) { return HasViews(*field->type()); });
+}
+
+/// The same values with the buffers of their rows in memory of their own, and with the dictionaries that they had: a copy
+/// of all that an array points at would have a dictionary once for each batch that shares it. With `pieces_only`, a buffer
+/// that is no piece of a larger one stays where it is, as it keeps nothing else alive. No type needs a builder for this.
+inline arrow::Result<std::shared_ptr<arrow::ArrayData>> OwnBuffers(const arrow::ArrayData& data, arrow::MemoryPool* pool, bool pieces_only = false) {
+  auto own = data.Copy();
+  for (auto& buffer : own->buffers) {
+    if (buffer == nullptr || (pieces_only && buffer->parent() == nullptr)) continue;
+    ARROW_ASSIGN_OR_RAISE(buffer, buffer->CopySlice(0, buffer->size(), pool));
+  }
+  for (auto& child : own->child_data) {
+    ARROW_ASSIGN_OR_RAISE(child, OwnBuffers(*child, pool, pieces_only));
+  }
+  return own;
+}
+
+/// A type with what its extension types are made of in their place, at every depth. The values of a dictionary are
+/// left. Nothing where it is a kind of type that this does not know how to make again.
+inline std::shared_ptr<arrow::DataType> WithoutExtensions(const std::shared_ptr<arrow::DataType>& type) {
+  using arrow::Type;
+  if (type->id() == Type::EXTENSION) return WithoutExtensions(static_cast<const arrow::ExtensionType&>(*type).storage_type());
+  if (type->num_fields() == 0 || type->id() == Type::DICTIONARY) return type;
+  arrow::FieldVector fields;
+  bool same = true;
+  for (const auto& field : type->fields()) {
+    auto plain = WithoutExtensions(field->type());
+    if (plain == nullptr) return nullptr;
+    same = same && plain == field->type();
+    fields.push_back(field->WithType(std::move(plain)));
+  }
+  if (same) return type;
+  switch (type->id()) {
+    case Type::STRUCT:
+      return arrow::struct_(fields);
+    case Type::LIST:
+      return arrow::list(fields[0]);
+    case Type::LARGE_LIST:
+      return arrow::large_list(fields[0]);
+    case Type::LIST_VIEW:
+      return arrow::list_view(fields[0]);
+    case Type::LARGE_LIST_VIEW:
+      return arrow::large_list_view(fields[0]);
+    case Type::FIXED_SIZE_LIST:
+      return arrow::fixed_size_list(fields[0], static_cast<const arrow::FixedSizeListType&>(*type).list_size());
+    case Type::SPARSE_UNION:
+      return arrow::sparse_union(fields, static_cast<const arrow::UnionType&>(*type).type_codes());
+    case Type::DENSE_UNION:
+      return arrow::dense_union(fields, static_cast<const arrow::UnionType&>(*type).type_codes());
+    case Type::RUN_END_ENCODED:
+      return arrow::run_end_encoded(fields[0]->type(), fields[1]->type());
+    default:
+      return nullptr;  // a map, whose keys and items are a struct of their own
+  }
+}
+
+/// The same array as another type of the same layout, at every depth: nothing of it is copied.
+inline std::shared_ptr<arrow::ArrayData> As(const arrow::ArrayData& data, const std::shared_ptr<arrow::DataType>& type) {
+  auto as = data.Copy();
+  as->type = type;
+  const auto& plain = type->id() == arrow::Type::EXTENSION ? static_cast<const arrow::ExtensionType&>(*type).storage_type() : type;
+  if (plain->id() != arrow::Type::DICTIONARY) {
+    for (size_t i = 0; i < as->child_data.size() && static_cast<int>(i) < plain->num_fields(); ++i) as->child_data[i] = As(*as->child_data[i], plain->field(static_cast<int>(i))->type());
+  }
+  return as;
+}
+
+/// A copy of `rows` in which views have what they point at, and no more than that: Arrow builds it. It has no builder
+/// for a type of an extension, so the rows are built as what those types are made of, and are of their types again
+/// afterwards. Where that fails too, the views alone are copied, and what they point at stays where it is.
+inline arrow::Result<std::shared_ptr<arrow::Array>> WithOwnViews(const std::shared_ptr<arrow::Array>& rows, arrow::MemoryPool* pool) {
+  const auto plain = WithoutExtensions(rows->type());
+  std::unique_ptr<arrow::ArrayBuilder> builder;
+  std::shared_ptr<arrow::Array> built;
+  if (plain != nullptr && arrow::MakeBuilder(pool, plain, &builder).ok()) {
+    const arrow::Status appended = builder->AppendArraySlice(arrow::ArraySpan(*As(*rows->data(), plain)), 0, rows->length());
+    if (appended.IsOutOfMemory()) return appended;
+    if (appended.ok() && builder->Finish(&built).ok() && built->type()->Equals(*plain)) return arrow::MakeArray(As(*built->data(), rows->type()));
+  }
+  return arrow::Concatenate({rows}, pool);
+}
+
 /// The bytes that the rows of `batch` refer to, which are fewer than its buffers have when it is a slice.
 ///
 /// A union without rows has no buffers when it was read from a file, as in a column of lists that are all empty.
@@ -436,6 +525,15 @@ class Collector {
   /// Keeps a copy of the first rows of `batch`: as many, up to `rows`, as take no more than `bytes`.
   /// Returns how many that was.
   int64_t KeepPrefix(const arrow::RecordBatch& batch, int64_t rows, int64_t bytes) {
+    // Rows whose memory the result has already: a large batch comes in parts, which are pieces of the same buffers, and
+    // a part before this one was kept whole. A slice takes nothing more then, and a copy would have the rows twice.
+    // Not of a driver's batch: what is kept of those has been moved, and the driver uses their places again.
+    if (origin_ != Origin::kDriver && ledger_.Additional(batch) == 0) {
+      auto slice = batch.Slice(0, rows);
+      const int64_t added = ledger_.Add(*slice);
+      failure_ = Own(std::move(slice), added, true);
+      return failure_.ok() ? rows : 0;
+    }
     // What a copy of the first `count` rows refers to. Close to what the copy takes, and never falling
     // as `count` grows, so the longest prefix that fits can be searched for.
     const auto estimate = [&](int64_t count) {
@@ -504,7 +602,13 @@ class Collector {
     arrow::ArrayVector columns;
     columns.reserve(static_cast<size_t>(batch.num_columns()));
     for (const auto& column : batch.columns()) {
-      ARROW_ASSIGN_OR_RAISE(auto copy, arrow::Concatenate({column}, pool_));
+      std::shared_ptr<arrow::Array> copy;
+      if (HasViews(*column->type())) {
+        // To concatenate them would copy the views alone, and the rows would keep all of the batch that they are from.
+        ARROW_ASSIGN_OR_RAISE(copy, WithOwnViews(column, pool_));
+      } else {
+        ARROW_ASSIGN_OR_RAISE(copy, arrow::Concatenate({column}, pool_));
+      }
       if (origin_ == Origin::kDriver) {
         ARROW_ASSIGN_OR_RAISE(auto data, WithOwnDictionaries(*copy->data()));
         copy = arrow::MakeArray(std::move(data));
