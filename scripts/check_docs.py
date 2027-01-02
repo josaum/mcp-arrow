@@ -79,7 +79,7 @@ def there(path: str) -> bool:
 
 # 1. Links between the documents, and the headings they point at. A link that begins with / starts at the top of the
 # repository, and one to a directory leads to the documents in it, which is what GitHub shows there.
-LINKS = (r"\]\(\s*<?([^)\s>]+)>?(?:\s+[\"'][^)]*)?\)", r"^\s*\[[^\]]+\]:\s*<?([^\s>]+)", r"(?:href|src)=[\"']([^\"']+)")
+LINKS = (r"\]\(\s*<?([^)\s>]+)>?(?:\s+[\"'][^)]*)?\)", r"^\s*\[(?!\^)[^\]]+\]:\s*<?([^\s>]+)", r"(?:href|src)=[\"']([^\"']+)")
 leads_to: dict[str, set[str]] = {name: set() for name in markdown}
 for name in markdown:
     for number, line in lines(name, code=False):
@@ -89,10 +89,11 @@ for name in markdown:
                 continue  # another site: not looked at here
             path, _, anchor = target.partition("#")
             to = posixpath.normpath(path.lstrip("/") if path.startswith("/") else posixpath.join(posixpath.dirname(name), path)) if path else name
+            shown = to if to.endswith(".md") else posixpath.normpath(posixpath.join(to, "README.md"))  # what GitHub shows of a directory
             if not there(to):
                 wrong.append(f"{name}:{number}: the link {target} leads to {to}, which is not in the repository")
-            elif anchor and to.endswith(".md") and anchor not in anchors(to):
-                wrong.append(f"{name}:{number}: {to} has no heading for #{anchor}")
+            elif anchor and shown in tracked and anchor not in anchors(shown):
+                wrong.append(f"{name}:{number}: {shown} has no heading for #{anchor}")
             else:
                 leads_to[name].update({to} if to in leads_to else {other for other in markdown if posixpath.dirname(other) == to})
 
@@ -108,20 +109,37 @@ wrong += [f"{name}:1: nothing leads here from README.md" for name in markdown if
 for name in sorted(tracked):
     if name.endswith((".md", ".ts", ".tsx", ".html", ".cpp", ".hpp", ".py", ".json")) and name != "package-lock.json":
         for number, line in lines(name):
-            for path in re.findall(r"(?:(?:\$\{REPO\}|github\.com/" + REPO + r")/(?:blob|tree)/main/|raw\.githubusercontent\.com/" + REPO + r"/main/)([\w./-]+)", line):
-                if not there(path.rstrip(".")):
+            for path, anchor in re.findall(r"(?:(?:\$\{REPO\}|github\.com/" + REPO + r")/(?:blob|tree)/main/|raw\.githubusercontent\.com/" + REPO + r"/main/)([\w./-]+)(?:#([\w-]+))?", line):
+                path = path.rstrip(".")
+                if not there(path):
                     wrong.append(f"{name}:{number}: {path} is named as a file of this repository on main, and is not in it")
+                elif anchor and path.endswith(".md") and anchor not in anchors(path):
+                    wrong.append(f"{name}:{number}: {path} has no heading for #{anchor}")
             for anchor in re.findall(r"\$\{REPO\}#([\w-]+)", line):
                 if anchor not in anchors("README.md"):
                     wrong.append(f"{name}:{number}: README.md has no heading for #{anchor}")
 
-# 4. Files that are named: in backticks, and in the commands of a code block.
-PATH = r"(?<![\w./:-])((?:\.\./)*[\w.-]+(?:/[\w.-]+)+\.(?:cpp|hpp|py|ts|tsx|md|json|yml|toml|txt))\b"
+# 4. Files that are named: in backticks, and in the commands of a code block. Not where a document speaks of what is
+# gone, of what it is going to add or of another project's files: the changelog, the reports for other projects, and a
+# spec that is not implemented yet. Not what follows a variable or stands for a path either, as path/to/file.toml does.
+PATH = r"(?<![\w./:$<{~-])((?:\.\./)*[\w.-]+(?:/[\w.-]+)+\.(?:cpp|hpp|py|ts|tsx|md|json|yml|toml|txt))\b"
+NOT_OF_TODAY = ("CHANGELOG.md", "docs/upstream/reports.md")
+
+
+def to_come(name: str) -> bool:
+    """A spec that says what will be built: the files it names may not be there yet."""
+    return name.startswith("docs/specs/") and any(re.match(r"\*\*Status:\*\*\s*(?:Draft|Accepted)\b", line) for _, line in lines(name, code=False))
+
+
 for name in markdown:
+    if name in NOT_OF_TODAY or to_come(name):
+        continue
     spans = [(number, span) for number, line in lines(name, code=False) for span in re.findall(r"`([^`]+)`", line)]
-    spans += [(number + 1 + at, line) for number, language, text in blocks(name) if language in ("bash", "sh", "shell", "console", "text", "") for at, line in enumerate(text.split("\n"))]
+    spans += [(number + 1 + at, line) for number, language, text in blocks(name) if language in ("bash", "sh", "shell", "console") for at, line in enumerate(text.split("\n"))]
     for number, span in spans:
         for token in re.findall(PATH, span):
+            if token.startswith("path/to/"):
+                continue
             places = (token, posixpath.normpath(posixpath.join(posixpath.dirname(name), token)), f"cpp/{token}", f"python/{token}")
             if not any(there(place) for place in places) and not any(ignored(place) for place in places[:2]):
                 wrong.append(f"{name}:{number}: {token} is not a file of the repository")
@@ -146,13 +164,13 @@ for name in markdown:
                     file = f"python/src/{node.module.replace('.', '/')}.py"
                     source = read(file) if node.module != "mcp_arrow" and file in tracked else ""
                     for alias in node.names:
-                        if not (alias.name in exported if node.module == "mcp_arrow" else re.search(rf"^(?:class|def|async def) {alias.name}\b", source, flags=re.M)):
+                        if not (alias.name in exported if node.module == "mcp_arrow" else re.search(rf"^(?:(?:class|def|async def) {alias.name}\b|{alias.name}\s*(?::[^=\n]+)?=[^=])", source, flags=re.M)):
                             wrong.append(f"{name}:{number}: {node.module} has no {alias.name}")
         elif language == "ts":
             for names, module in re.findall(r"import\s*\{([^}]*)\}\s*from\s*'(\.[^']+)'", text):
                 file = posixpath.normpath(posixpath.join(posixpath.dirname(name), module)) + ".ts"
                 source = read(file) if file in tracked else ""
-                for item in filter(None, (part.strip() for part in names.split(","))):
+                for item in filter(None, (re.sub(r"^type\s+", "", part.strip()).split(" as ")[0].strip() for part in names.split(","))):
                     if not re.search(rf"export\s+(?:async\s+)?(?:function|class|const|type|interface)\s+{item}\b", source):
                         wrong.append(f"{name}:{number}: {module} exports no {item}")
 
@@ -176,21 +194,27 @@ decided = {
     "the Arrow of cpp/CMakeLists.txt": decided_in("cpp/CMakeLists.txt", r"find_package\(Arrow (\d+)"),
     "the pyarrow of python/pyproject.toml": decided_in("python/pyproject.toml", r'"pyarrow==(\d+)'),
     "requires-python of python/pyproject.toml": decided_in("python/pyproject.toml", r'requires-python = ">=([\d.]+)"'),
-    "node-version of build.yml": decided_in(".github/workflows/build.yml", r"node-version: (\d+)"),
+    "node-version of the workflows": decided_in(".github/workflows/build.yml", r"node-version: (\d+)"),
     "--fail-under-line of build.yml": decided_in(".github/workflows/build.yml", r"--fail-under-line (\d+)"),
     "the tests of cpp/CMakeLists.txt": decided_in("cpp/CMakeLists.txt", r"^\s*add_test\(", count=True),
     "SCENARIOS of cpp/tests/memory_profile.py": str(len(scenarios[0])) if scenarios else "",
 }
+# Every workflow sets up the same Node, so that "Node 22+" in a document is said of all of them.
+for workflow in sorted(name for name in tracked if name.startswith(".github/workflows/")):
+    for number, line in lines(workflow):
+        if (node := re.search(r"node-version: (\d+)", line)) and node.group(1) != decided["node-version of the workflows"]:
+            wrong.append(f"{workflow}:{number}: sets up Node {node.group(1)}, and .github/workflows/build.yml sets up {decided['node-version of the workflows']} first")
+VERSION = r"\d+(?:\.\d+)*"  # without the full stop that ends a sentence
 quoted = [  # how a document says it, and which of the numbers above that is
-    (r"Arrow JS \*\*([\d.]+)\*\*|JS(?:%20| )([\d.]+)", "the apache-arrow of package.json"),
-    (r"TypeScript SDK \*\*([\d.]+)\*\*", "the MCP SDK of package.json"),
+    (rf"Arrow JS \*\*({VERSION})\*\*|(?<![A-Za-z])JS(?:%20| )({VERSION})", "the apache-arrow of package.json"),
+    (rf"TypeScript SDK \*\*({VERSION})\*\*", "the MCP SDK of package.json"),
     (r"Apache(?:%20| )Arrow(?: C\+\+)?(?:-| \*\*| )(\d+)\b", "the Arrow of cpp/CMakeLists.txt"),
-    (r"[Pp]y[Aa]rrow`? (\d+)\b", "the pyarrow of python/pyproject.toml"),
-    (r"Python(?:-| )([\d.]+)(?:\+|%2B| or later)", "requires-python of python/pyproject.toml"),
-    (r"Node(?:%20| )(\d+)(?:\.\d+)?(?:\+|%2B| or later)", "node-version of build.yml"),
-    (r"below (\d+)%(?! of the lines of the (?:Python )?package)", "--fail-under-line of build.yml"),
+    (r"[Pp]y[Aa]rrow`? (\d+)\b(?![.\d]*[- ]?(?:bit|byte))", "the pyarrow of python/pyproject.toml"),
+    (rf"Python(?:-| )({VERSION})(?:\+|%2B| or later)", "requires-python of python/pyproject.toml"),
+    (r"Node(?:%20| )(\d+)(?:\.\d+)?(?:\+|%2B| or later)", "node-version of the workflows"),
+    (r"(?:fails below|Below) (\d+)%(?! of the lines of the (?:Python )?package)", "--fail-under-line of build.yml"),
     (r"# (\d+) unit tests\b", "the tests of cpp/CMakeLists.txt"),
-    (r"\b(\d+) (?:ways to use the server|scenarios)\b", "SCENARIOS of cpp/tests/memory_profile.py"),
+    (r"\b(\d+) ways to use the server\b|\bits (\d+) scenarios\b", "SCENARIOS of cpp/tests/memory_profile.py"),
 ]
 found_by: dict[str, int] = {pattern: 0 for pattern, _ in quoted}
 for name in [name for name in markdown if not name.startswith(OF_THEIR_DAY)] + ["src/ui/Landing.tsx", ".github/workflows/build.yml"]:
@@ -205,13 +229,13 @@ for name in [name for name in markdown if not name.startswith(OF_THEIR_DAY)] + [
 # A pattern that finds nothing checks nothing: the documents say it in other words now, or no longer say it.
 wrong += [f"scripts/check_docs.py:1: the pattern for {source} ({pattern}) finds nothing any more, so that number is not checked" for pattern, source in quoted if not found_by[pattern]]
 
-# 7. What cpp/ARCHITECTURE.md names in the code is there.
-sources = "\n".join(read(name) for name in sorted(tracked) if name.startswith(("cpp/src/", "cpp/include/")))
+# 7. What cpp/ARCHITECTURE.md names in the code is there: in the server, in its tests, or in the other two packages.
+sources = "\n".join(read(name) for name in sorted(tracked) if name.endswith((".cpp", ".hpp", ".py", ".ts", ".tsx", ".txt", ".cmake")))
 for number, line in lines("cpp/ARCHITECTURE.md", code=False):
     for span in re.findall(r"`([^`]+)`", line):
         for word in re.findall(r"[A-Za-z_][\w:]*", span):
             if (re.search(r"[a-z][A-Z]|::", word) or re.fullmatch(r"[A-Z][a-z]+[A-Z]\w*", word)) and not re.search(rf"\b{re.escape(word.split('::')[-1])}\b", sources):
-                wrong.append(f"cpp/ARCHITECTURE.md:{number}: names {word}, which is not in cpp/src or cpp/include")
+                wrong.append(f"cpp/ARCHITECTURE.md:{number}: names {word}, which is not in the code of the repository")
 
 
 # 8. Copies that have to stay the same, and the one file of instructions for agents.
@@ -230,13 +254,15 @@ if "CLAUDE.md" in tracked and not read("CLAUDE.md").startswith("@AGENTS.md"):
 
 # 9. A spec says which state it is in, with one of the words that docs/specs/README.md explains, and one that is
 # implemented has no box left open. The changelog has a place for what is merged and not released.
-STATES = ("Draft", "Accepted", "Implemented", "Withdrawn")
+STATES = ("Draft", "Accepted", "Implemented", "Withdrawn", "Superseded")
 for name in markdown:
     if name.startswith("docs/specs/") and posixpath.basename(name) != "README.md":
         status = next(((number, line) for number, line in lines(name, code=False) if line.startswith("**Status:**")), (1, ""))
         said = re.sub(r"\*\*Status:\*\*\s*([^·]*).*", r"\1", status[1]).strip()
-        if said not in STATES and not re.fullmatch(r"Superseded by \S.*", said):
-            wrong.append(f"{name}:{status[0]}: needs a line that begins with **Status:** and one of {', '.join(STATES)}, or Superseded by and the other spec")
+        if said not in STATES:
+            wrong.append(f"{name}:{status[0]}: needs a line that begins with **Status:** and one of {', '.join(STATES)}")
+        elif said == "Superseded" and not any(to != name and to.startswith("docs/specs/") for to in leads_to[name]):
+            wrong.append(f"{name}:{status[0]}: says that it is superseded, and links to no other spec")
         elif said == "Implemented":
             wrong += [f"{name}:{number}: this box is not ticked, and the spec says that it is implemented" for number, line in lines(name, code=False) if re.match(r"\s*[-*+] \[ \]", line)]
 if "CHANGELOG.md" in tracked and not any(line.startswith("## [Unreleased]") for _, line in lines("CHANGELOG.md", code=False)):
