@@ -20,7 +20,7 @@ The envelope of the data plane has a version of its own, 1.0.0 ([docs/data-plane
 - cpp: an architecture document, `cpp/ARCHITECTURE.md` ([#7])
 - site: a landing page, badges in the README, and deployment to GitHub Pages (`41e0b77`, which was pushed to `main` without a pull request)
 - all: the project is licensed under Apache 2.0 ([#12])
-- integrations: `integrations/leio-code`, a stdio MCP server with the data-plane extension that serves a leio-code-indexed repo's real exports — symbols (`search.arrow`), the compiled knowledge wiki (`articles.arrow`), the formal wiki graph (`formal.nq`), and live `graph`/`sparql`/`explain` queries (the FCA lattice trail). Large answers leave the model context as a summary + handle, fetched out of band; the GB-scale code-graph N-Quads export is queried through the leio-code CLI, never loaded into the process. Pairs with `integrations/qwen-code` ([#37])
+- integrations: `integrations/leio-code`, a stdio MCP server with the data-plane extension that serves a leio-code-indexed repo's real exports — symbols (`search.arrow`), the compiled knowledge wiki (`articles.arrow`), the formal wiki graph (`formal.nq`), and live `graph`/`sparql`/`explain` queries (the FCA lattice trail). Large answers leave the model context as a summary + handle, fetched out of band; the GB-scale code-graph N-Quads export is queried through the leio-code CLI, never loaded into the process. Pairs with a Qwen Code bridge ([#37])
 
 ### Changed
 
