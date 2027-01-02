@@ -525,6 +525,15 @@ class Collector {
   /// Keeps a copy of the first rows of `batch`: as many, up to `rows`, as take no more than `bytes`.
   /// Returns how many that was.
   int64_t KeepPrefix(const arrow::RecordBatch& batch, int64_t rows, int64_t bytes) {
+    // Rows whose memory the result has already: a large batch comes in parts, which are pieces of the same buffers, and
+    // a part before this one was kept whole. A slice takes nothing more then, and a copy would have the rows twice.
+    // Not of a driver's batch: what is kept of those has been moved, and the driver uses their places again.
+    if (origin_ != Origin::kDriver && ledger_.Additional(batch) == 0) {
+      auto slice = batch.Slice(0, rows);
+      const int64_t added = ledger_.Add(*slice);
+      failure_ = Own(std::move(slice), added, true);
+      return failure_.ok() ? rows : 0;
+    }
     // What a copy of the first `count` rows refers to. Close to what the copy takes, and never falling
     // as `count` grows, so the longest prefix that fits can be searched for.
     const auto estimate = [&](int64_t count) {

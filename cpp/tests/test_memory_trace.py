@@ -199,6 +199,25 @@ def test_the_first_rows_of_a_batch_with_views(start, tmp_path):
             until(lambda: last(trace)["handles"] == 0 and last(trace)["pool"] == 0)
 
 
+def test_rows_of_a_batch_that_the_result_has_already(start, tmp_path):
+    """A large batch comes in parts, which are pieces of the same memory. A result that has one part whole and is cut in the next has that memory already: the rows of the cut part were copied, and were there twice."""
+    rows = 200_000
+    table = pa.table({"id": pa.array(range(rows), pa.int64()), "sv": pa.array([f"a text that is too long to be in its view, {n:06}, and goes on for a while after it" for n in range(rows)], pa.string_view()),
+                      "s": [f"row {n}" for n in range(rows)]})
+    with pa.ipc.new_file(tmp_path / "large.arrow", table.schema) as writer:
+        writer.write_table(table)
+    server = start("--max-result-bytes", 256_000_000)
+    scan = lambda **wanted: server.ok("scan_object_storage", {"uri": str(tmp_path / "large.arrow"), "previewRows": 0, **wanted})["structuredContent"]  # noqa: E731
+    whole = scan()
+    assert whole["rowCount"] == rows and whole["truncated"] is False
+    for wanted in ({"maxRows": 131_071}, {"maxRows": 196_607}, {"maxRows": 131_071, "columns": ["sv"]}, {"maxRows": 65_537}):
+        cut = scan(**wanted)
+        assert cut["rowCount"] == wanted["maxRows"] and cut["truncated"] is True
+        assert cut["byteSize"] <= (scan(columns=wanted["columns"])["byteSize"] if "columns" in wanted else whole["byteSize"]), (wanted, cut["byteSize"], whole["byteSize"])
+    # The first rows of it are still a copy, which keeps none of the rest.
+    assert scan(maxRows=10)["byteSize"] < 10_000
+
+
 def test_the_first_rows_of_a_batch_with_views_beside_what_has_no_builder(start, tmp_path):
     """Arrow (27.0.0) builds no array of an extension type, so the rows could not be built anew, and every buffer of the column was copied for them: as much as the batch, which did not fit, and no row was kept."""
     rows = 100_000

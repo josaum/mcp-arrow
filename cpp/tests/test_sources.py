@@ -495,7 +495,8 @@ def test_several_arrow_streams_in_one_file(server, tmp_path):
     first, second = stream_of(table.slice(0, 1000), 400), stream_of(table.slice(1000), 400)
     for name, data in (("both.arrows", first + second), ("first-empty.arrows", stream_of(table.slice(0, 0)) + first), ("other.arrows", first + stream_of(pa.table({"other": ["x"]})) + second),
                        ("legacy.arrows", stream_of(table.slice(0, 1000), 400, use_legacy_format=True) + stream_of(table.slice(1000), 400, use_legacy_format=True)),
-                       ("cut.arrows", first + second[:-8]), ("begun.arrows", first + second[:60]), ("marked.arrows", first + second[:6])):
+                       ("cut.arrows", first + second[:-8]), ("begun.arrows", first + second[:60]), ("marked.arrows", first + second[:6]), ("one-byte.arrows", first + second[:1]),
+                       ("padded.arrows", first + b"\0\0\0")):
         (tmp_path / name).write_bytes(data)
     scan = lambda name, **more: server.ok("scan_object_storage", {"uri": str(tmp_path / name), **more})  # noqa: E731
     for name in ("both.arrows", "legacy.arrows"):
@@ -511,9 +512,11 @@ def test_several_arrow_streams_in_one_file(server, tmp_path):
     found = scan("cut.arrows")
     assert fetch(found).equals(table) and "An Arrow stream has no end marker, so it may have been cut short and lack rows: cut.arrows." in text_of(found)
     # Also where it ends in its first message: that is no padding, and its rows are missing.
-    for name in ("begun.arrows", "marked.arrows"):
+    for name in ("begun.arrows", "marked.arrows", "one-byte.arrows"):
         found = scan(name)
         assert fetch(found).equals(table.slice(0, 1000)) and f"An Arrow stream has no end marker, so it may have been cut short and lack rows: {name}." in text_of(found), name
+    found = scan("padded.arrows")
+    assert fetch(found).equals(table.slice(0, 1000)) and "stream" not in text_of(found).split("Schema:")[0]
 
 
 def test_a_file_of_many_batches_of_which_few_rows_are_wanted(start, tmp_path):

@@ -2653,9 +2653,13 @@ struct OpenArrow {
   /// left alone.
   Result<bool> Following(const arrow::Schema& whole, const arrow::ipc::IpcReadOptions& options, bool* other, bool* cut) {
     int32_t first[2] = {0, 0};
-    if (input->ran_out() || input->left() < static_cast<int64_t>(sizeof(int32_t))) return false;
+    if (input->ran_out() || input->left() < 1) return false;
     ARROW_ASSIGN_OR_RAISE(std::string_view next, input->Peek(sizeof(first)));
-    if (next.size() < sizeof(int32_t)) return false;
+    if (next.size() < sizeof(int32_t)) {
+      // Less than the marker of a message. Bytes that a marker has are the beginning of one, and zeros are padding.
+      if (!next.empty() && std::ranges::all_of(next, [](char byte) { return byte == '\xff'; })) *cut = true;
+      return false;
+    }
     std::memcpy(first, next.data(), std::min(next.size(), sizeof(first)));
     const bool marked = first[0] == -1;
     // What begins with the marker of a message and ends before the message does: a stream that was being added.
