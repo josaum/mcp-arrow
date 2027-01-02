@@ -48,6 +48,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with: { persist-credentials: false }
       - run: python3 scripts/check_docs.py
+      # The check itself: what it has to let through, and what it has to find.
+      - run: python3 -m unittest discover -s scripts
 
   typescript:
     runs-on: ubuntu-latest
@@ -203,9 +205,9 @@ jobs:
           output-dir: wheels
           extras: uv
         env:
-          # uv makes the environments that the wheels are built and tested in. With pip, making the ones for the tests
-          # took 28 to 35% of this step in the run that was read. That uv is faster here is expected and was not measured:
-          # compare the time of this step with an earlier run, and take this line and `extras: uv` out if it is not.
+          # uv makes the environments that the wheels are built and tested in. In the first run with it this step took
+          # 210 s on macOS and 283 s on Windows, where the run before, with pip, took 299 s and 400 s. On Linux, where the
+          # wheels are built in a container, it made no difference (228 s and 226 s against 230 s and 209 s).
           CIBW_BUILD_FRONTEND: "build[uv]"
           CIBW_BUILD: "cp311-* cp312-* cp313-* cp314-*"
           CIBW_SKIP: "*-musllinux_* *-win32 *-manylinux_i686"

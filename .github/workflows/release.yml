@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# Two runs for one tag wait for each other, and the second finds the draft of the first.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 # Actions are named by the commit that was run and read, with its tag beside it, as in build.yml.
 jobs:
   # Before forty runner-minutes are spent: the tag is the version that the files name, and its commit is on main.
@@ -45,6 +50,27 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { pattern: wheels-*, path: dist, merge-multiple: true }
+      # The step above takes every artifact of the run whose name begins with "wheels-". What goes into a release is a
+      # wheel of this package, and of the version that was tagged.
+      - name: The wheels are of the version that was tagged
+        run: |
+          ls dist/*.whl > /dev/null
+          for wheel in dist/*; do
+            case "$(basename "$wheel")" in
+              "mcp_arrow-${GITHUB_REF_NAME#v}-"*.whl) ;;
+              *) echo "::error::$wheel is no wheel of mcp_arrow ${GITHUB_REF_NAME#v}"; exit 1 ;;
+            esac
+          done
+      # A second run for one tag would make a second draft beside the first.
+      - name: The tag has no release and no draft yet
+        run: |
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$GITHUB_REF_NAME" <<<"$tags"; then
+            echo "::error::$GITHUB_REF_NAME has a release or a draft already. Delete the draft on the page of the releases, and run this job again."
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
       # A draft can be changed and deleted. If this step fails after the draft is there, delete the draft on the page of
       # the releases and run the job again.
       - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes dist/*.whl
