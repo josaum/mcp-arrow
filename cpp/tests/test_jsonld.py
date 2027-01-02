@@ -291,7 +291,7 @@ def test_a_description_that_does_not_fit_does_not_undo_the_statement(server, tmp
                             ({"sql": "select 1 as id", "jsonldSubjectTemplate": "customer/{id}"}, "Start it with one, as in https://example.org/{id}."),
                             ({"sql": "select 1 as id", "jsonldType": "Sales Order"}, "jsonldType has a space or another character that no IRI has")]:
         result = server.ok("query_database", {"uri": "sqlite://", **arguments})
-        assert f"It is held without the JSON-LD description, which does not fit it: " in text_of(result) and says in text_of(result)
+        assert "It is held without the JSON-LD description, which does not fit it: " in text_of(result) and says in text_of(result)
         assert not any(key.startswith(b"jsonld:") for key in held_schema(result).metadata or {})  # none of it, rather than the half that fits
 
     db = tmp_path / "orders.db"

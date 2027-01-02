@@ -1,5 +1,6 @@
 """Reads capture.arrows with PyArrow. It shares no code with the TypeScript side."""
-import json, sys
+import json
+import sys
 import pyarrow as pa
 
 buf = pa.BufferReader(open(sys.argv[1] if len(sys.argv) > 1 else "capture.arrows", "rb").read())

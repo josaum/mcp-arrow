@@ -369,7 +369,7 @@ def test_arrow_streams(server, tmp_path):
         "id": pa.array(range(rows), pa.int64()), "name": [None if n % 7 == 0 else f"row {n}" for n in range(rows)], "kind": pa.array(["a", "b", "c"] * (rows // 3)).dictionary_encode(),
         "parts": pa.array([[n, n + 1] if n % 2 else [] for n in range(rows)], pa.list_(pa.int32())), "vector": pa.array([[0.5] * 64] * rows, pa.list_(pa.float32())),
     })
-    scan = lambda name, **more: server.ok("scan_object_storage", {"uri": str(tmp_path / name), **more})  # noqa: E731
+    scan = lambda name, **more: server.ok("scan_object_storage", {"uri": str(tmp_path / name), **more})
     # By its own ending, under the ending of a file, compressed, and under any name when the format is given.
     for name, options, more in (("one.arrows", {}, {}), ("named.arrow", {}, {}), ("z.arrows", {"compression": "zstd"}, {}), ("l.arrows", {"compression": "lz4"}, {}), ("data.bin", {}, {"format": "ipc"})):
         (tmp_path / name).write_bytes(stream_of(table, 1000, **options))
@@ -404,7 +404,7 @@ def test_an_arrow_stream_that_was_cut(server, tmp_path):
     table = pa.table({"id": pa.array(range(2000), pa.int64()), "name": [f"row {n}" for n in range(2000)]})
     whole, first = stream_of(table, 1000), stream_of(table.slice(0, 1000), 1000)
     assert whole.endswith(b"\xff\xff\xff\xff\0\0\0\0") and whole.startswith(first[:-8])
-    scan = lambda name, **more: server.tool("scan_object_storage", {"uri": str(tmp_path / name), **more})  # noqa: E731
+    scan = lambda name, **more: server.tool("scan_object_storage", {"uri": str(tmp_path / name), **more})
     for name, data in (("no-end.arrows", whole[:-8]), ("half.arrows", first[:-8]), ("in-a-batch.arrows", whole[: len(first) + 5000]), ("in-its-columns.arrows", whole[:100]),
                        ("eight.arrows", whole[:8]), ("four.arrows", whole[:4]), ("empty.arrows", b""), ("text.arrows", b"id,name\n1,x\n" * 40)):
         (tmp_path / name).write_bytes(data)
@@ -498,7 +498,7 @@ def test_several_arrow_streams_in_one_file(server, tmp_path):
                        ("cut.arrows", first + second[:-8]), ("begun.arrows", first + second[:60]), ("marked.arrows", first + second[:6]), ("one-byte.arrows", first + second[:1]),
                        ("padded.arrows", first + b"\0\0\0")):
         (tmp_path / name).write_bytes(data)
-    scan = lambda name, **more: server.ok("scan_object_storage", {"uri": str(tmp_path / name), **more})  # noqa: E731
+    scan = lambda name, **more: server.ok("scan_object_storage", {"uri": str(tmp_path / name), **more})
     for name in ("both.arrows", "legacy.arrows"):
         found = scan(name)
         assert fetch(found).equals(table) and "stream" not in text_of(found).split("Schema:")[0], name
@@ -1609,7 +1609,7 @@ def test_a_list_of_sources_is_not_left_by_other_ways(start, tmp_path, need):
     os.symlink(outside / "one.parquet", inside / "link.parquet")
     os.symlink(outside, inside / "more")
     os.symlink(inside / "one.parquet", inside / "same.parquet")
-    db = f"postgresql://u:pw@127.0.0.1:1/"
+    db = "postgresql://u:pw@127.0.0.1:1/"
     server = start("--allow", f"{inside}/", "--allow", f"duckdb://{inside}/", "--allow", f"sqlite://{inside}/", "--allow", "s3://reports/", "--allow", db, "--allow", "abfss://lake@acct.dfs.core.windows.net/",
                    "--allow", "s3://exact/one.parquet?endpoint_override=127.0.0.1:1&scheme=http")
 

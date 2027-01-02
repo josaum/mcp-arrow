@@ -69,13 +69,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import pyarrow as pa  # noqa: E402
-import pyarrow.compute as pc  # noqa: E402
-import pyarrow.csv  # noqa: E402
-import pyarrow.flight as flight  # noqa: E402
-import pyarrow.ipc  # noqa: E402
-import pyarrow.parquet  # noqa: E402
-from conftest import BINARY, EXT, Raw, Warehouse, text_of  # noqa: E402
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.csv
+import pyarrow.flight as flight
+import pyarrow.ipc
+import pyarrow.parquet
+from conftest import BINARY, EXT, Raw, Warehouse
 
 MAX_RESULT, MAX_HELD = 100_000_000, 430_000_000
 LIMITS = ("--max-result-bytes", MAX_RESULT, "--max-held-bytes", MAX_HELD)
@@ -267,7 +267,7 @@ class Data:
         try:
             self.warehouse = Warehouse(1)
             threading.Thread(target=self.warehouse.serve, daemon=True).start()
-        except Exception:  # noqa: BLE001: what that driver costs is then not measured
+        except Exception:  # what that driver costs is then not measured
             pass
 
     @staticmethod

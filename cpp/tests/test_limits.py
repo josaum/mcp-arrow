@@ -216,10 +216,10 @@ def test_memory_of_handles_that_are_gone_goes_back(start, tmp_path, source, endi
     server = start("--max-result-bytes", 100_000_000, "--max-held-bytes", 400_000_000, "--lease-seconds", lease)
     if source == "a file":  # in the memory of Arrow's pool
         pa.parquet.write_table(numbers(3_600_000), tmp_path / "big.parquet", row_group_size=100_000)  # 86 MB once it is read
-        make = lambda rows: server.ok("scan_object_storage", {"uri": str(tmp_path / "big.parquet"), "maxRows": rows, "previewRows": 0})  # noqa: E731
+        make = lambda rows: server.ok("scan_object_storage", {"uri": str(tmp_path / "big.parquet"), "maxRows": rows, "previewRows": 0})
     else:  # in that of a driver, which Arrow's pool knows nothing about
         rows_of = "with recursive n(i) as (select 0 union all select i + 1 from n limit {}) select i, hex(randomblob(40)) as body from n"  # 95 MB of them
-        make = lambda rows: server.ok("query_database", {"uri": "sqlite://", "sql": rows_of.format(rows // 4), "previewRows": 0})  # noqa: E731
+        make = lambda rows: server.ok("query_database", {"uri": "sqlite://", "sql": rows_of.format(rows // 4), "previewRows": 0})
 
     def gone(made, ending="released"):
         if ending == "released":
@@ -450,7 +450,7 @@ def test_rows_in_a_message_count_until_it_is_sent(start, tmp_path):
     trace = tmp_path / "memory.trace"
     server = start("--max-result-bytes", 30_000_000, "--max-held-bytes", 30_000_000, env={"ARROW_MCP_MEMORY_TRACE": str(trace)}, stdout=writing)
     os.close(writing)
-    count = lambda: int(trace.read_text().split("\n")[-2].split("pool=")[1].split()[0]) if trace.exists() and "\n" in trace.read_text() else 0  # noqa: E731
+    count = lambda: int(trace.read_text().split("\n")[-2].split("pool=")[1].split()[0]) if trace.exists() and "\n" in trace.read_text() else 0
     for _ in range(3):
         server.post("tools/call", {"name": "query_database", "arguments": {"uri": "sqlite://", "sql": WORDY.format("x" * 200), "previewRows": 0}}, meta=NO_WAY)
     until(lambda: count() > 30_000_000)  # three answers of 10.5 MB
@@ -546,7 +546,7 @@ def test_claims_wait_for_descriptors(start):
 
 def test_the_server_takes_the_descriptors_it_may_have():
     """The limit that a login sets is a low one, which every process may raise for itself. Half of the descriptors are for handles."""
-    limits = lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (256, 4096))  # noqa: E731
+    limits = lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (256, 4096))
     with subprocess.Popen([str(BINARY)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, preexec_fn=limits) as process:
         process.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
         process.stdin.flush()
@@ -585,7 +585,7 @@ def test_a_call_keeps_the_handle_it_names(server):
 
 def test_a_table_that_is_being_fetched_is_not_dropped_for_a_scan(start, tmp_path):
     """Its memory is in use until the client has the rows. To drop the handle would give nothing back, and it would go before others that can."""
-    megabytes = lambda count: pa.table({"x": pa.array([b"x" * (1 << 20)] * count)})  # noqa: E731
+    megabytes = lambda count: pa.table({"x": pa.array([b"x" * (1 << 20)] * count)})
     for name, table, rows in (("held", megabytes(32), 1), ("whole", megabytes(60), 60)):
         with pa.ipc.new_file(tmp_path / f"{name}.arrow", table.schema) as writer:
             writer.write_table(table.combine_chunks(), max_chunksize=rows)
@@ -604,8 +604,8 @@ def test_a_table_that_is_being_fetched_is_the_last_to_go(start, tmp_path):
     with pa.ipc.new_file(tmp_path / "t.arrow", table.schema) as writer:
         writer.write_table(table.combine_chunks(), max_chunksize=1)
     server = start("--max-result-bytes", 60 << 20, "--max-held-bytes", 45 << 20)  # two of them
-    make = lambda: server.ok("scan_object_storage", {"uri": str(tmp_path / "t.arrow")})["structuredContent"]  # noqa: E731
-    there = lambda made: "error" not in server.request("io.github.josaum/arrow/extendLease", {"handleId": made["handleId"]})  # noqa: E731
+    make = lambda: server.ok("scan_object_storage", {"uri": str(tmp_path / "t.arrow")})["structuredContent"]
+    there = lambda made: "error" not in server.request("io.github.josaum/arrow/extendLease", {"handleId": made["handleId"]})
 
     def begin(made):  # with a window that does not grow, so that the rest stays with the server
         client = flight.connect(made["flightLocation"], generic_options=[("grpc.http2.bdp_probe", 0), ("grpc.http2.lookahead_bytes", 1 << 16)])
@@ -625,7 +625,7 @@ def test_a_table_that_is_being_fetched_is_the_last_to_go(start, tmp_path):
 
 def test_a_client_that_has_stopped_fetching(start, tmp_path):
     """The rows wait for it for as long as a lease lasts. After that they go when their memory is needed, and it is told so."""
-    megabytes = lambda count: pa.table({"x": pa.array([b"x" * (1 << 20)] * count)})  # noqa: E731
+    megabytes = lambda count: pa.table({"x": pa.array([b"x" * (1 << 20)] * count)})
     for name, table, rows in (("held", megabytes(32), 1), ("whole", megabytes(60), 60)):
         with pa.ipc.new_file(tmp_path / f"{name}.arrow", table.schema) as writer:
             writer.write_table(table.combine_chunks(), max_chunksize=rows)
@@ -818,7 +818,7 @@ def sleeping(database, name: str) -> int:
 def test_a_database_that_hangs_keeps_no_other_call_from_being_stopped(server, postgresql, door):  # noqa: F811
     """When a database does not answer, users press stop. It does not answer that either, and calls to others are told to stop all the same."""
     way, through = door(postgresql.uri)
-    asleep = lambda uri, name: server.post("tools/call", {"name": "query_database", "arguments": {"uri": uri, "sql": f"select pg_sleep(600) as {name}"}})  # noqa: E731
+    asleep = lambda uri, name: server.post("tools/call", {"name": "query_database", "arguments": {"uri": uri, "sql": f"select pg_sleep(600) as {name}"}})
     hanging = [asleep(through, "hanging") for _ in range(6)]
     until(lambda: sleeping(postgresql, "hanging") == 6)
     way.text = b""  # which every message has in it

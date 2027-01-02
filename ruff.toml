@@ -1,0 +1,33 @@
+# Ruff, for all the Python of this repository: python/, cpp/tests/, examples/ and scripts/.
+# It is here and not in python/pyproject.toml because a [tool.ruff] table there would not reach cpp/tests/.
+target-version = "py311"  # the oldest Python that python/pyproject.toml allows
+force-exclude = true      # so that [format] below also holds for a file that is named on the command line
+
+[lint]
+# The rules are listed, so that a new release of Ruff does not change what is checked: its own default is 413 rules in
+# 0.16.9 and 407 in 0.17.8.
+#   E4 E7 E9  imports, statements, syntax errors        F       names that are unused, undefined or defined twice
+#   W         whitespace and invalid escape sequences   B       likely bugs: a comparison that asserts nothing, a mutable default
+#   PLE       what Pylint calls an error                RUF100  a "noqa" that suppresses nothing
+select = ["E4", "E7", "E9", "F", "W", "B", "PLE", "RUF100"]
+# Ruff reports an unused import and never deletes it: an import that looks unused may be a pytest fixture.
+unfixable = ["F401"]
+ignore = [
+  "B905",  # zip() without strict=: it is used on sequences that are of one length by construction
+]
+
+[lint.per-file-ignores]
+# B023: a lambda that is made in a loop is called before the loop goes on, as in `until(lambda: ...)`.
+# B017: two tests mean "any exception" when they write pytest.raises(Exception).
+# E731: the tests give short lambdas a name, 33 times.
+"cpp/tests/*.py" = ["B017", "B023", "E731"]
+
+[lint.flake8-bugbear]
+# A frozen dataclass: the one instance that is a default argument can be shared.
+extend-immutable-calls = ["mcp_arrow.fetch.FetchPolicy"]
+
+[format]
+# `ruff format` is not used: this code keeps the line breaks of its authors. When this was written the formatter
+# would have rewritten 3,004 of 13,416 lines at its own width, and 517 at the width that fits best. Excluding
+# everything makes the command do nothing, so that nobody reformats the tests by accident.
+exclude = ["*.py", "*.pyi", "*.md"]

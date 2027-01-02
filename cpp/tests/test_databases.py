@@ -332,7 +332,7 @@ def test_a_copy_has_the_types_of_the_original(server, tmp_path, postgresql, duck
 
 def test_an_end_that_never_comes_is_not_a_date_in_the_past(server, postgresql):
     """PostgreSQL's driver overflows on 'infinity', and hands out a date that is 290,000 years ago. The answer says so."""
-    ask = lambda values: text_of(server.ok("query_database", {"uri": postgresql.uri, "sql": f"select {values}"}))  # noqa: E731
+    ask = lambda values: text_of(server.ok("query_database", {"uri": postgresql.uri, "sql": f"select {values}"}))
     said = ask("'infinity'::timestamptz as valid_to, '-infinity'::timestamp as valid_from, 'infinity'::date as day, now() as made, null::date as gone")
     assert "Dates before 4713 BC are wrong here" in said and "They are in: valid_to, valid_from, day." in said, said
     assert "They are in: late." in ask("'294276-12-31'::timestamp as late, '4713-11-24 BC'::date as first, '4713-11-24 BC'::timestamp as earliest")
@@ -341,7 +341,7 @@ def test_an_end_that_never_comes_is_not_a_date_in_the_past(server, postgresql):
 
 def test_an_array_of_arrays(server, postgresql):
     """PostgreSQL's driver gives one list of all items. The answer says which columns that can be, and to_json() keeps the shape."""
-    ask = lambda values: server.ok("query_database", {"uri": postgresql.uri, "sql": f"select {values}"})  # noqa: E731
+    ask = lambda values: server.ok("query_database", {"uri": postgresql.uri, "sql": f"select {values}"})
     assert "in grid, to_json() in the SQL keeps the dimensions" in text_of(ask("array[[1,2],[3,4]] as grid, 1 as n"))
     assert "[[1,2],[3,4]]" in text_of(ask("to_json(array[[1,2],[3,4]]) as grid")) and "dimensions" not in text_of(ask("1 as n"))
 
@@ -349,7 +349,7 @@ def test_an_array_of_arrays(server, postgresql):
 def test_the_largest_numbers_of_duckdb(server, need):
     """Its driver gives a UHUGEINT from 2^127 on as a negative number. That is refused, and smaller ones and negative ones of other types are not."""
     need("duckdb")
-    ask = lambda sql: {"uri": "duckdb://", "sql": sql}  # noqa: E731
+    ask = lambda sql: {"uri": "duckdb://", "sql": sql}
     for sql in (f"select {2**127}::uhugeint as big, 1 as n", f"select [{2**128 - 1}::uhugeint] as big -- all of it", f"set threads = 1; select {{'x': {2**127}::uhugeint}} as big;"):
         said = server.refused("query_database", ask(sql))
         assert "UHUGEINT" in said and "(big)" in said and "CAST(... AS VARCHAR)" in said, said
@@ -477,8 +477,8 @@ def test_a_duckdb_file_by_any_other_name(start, tmp_path, monkeypatch, need, pro
     monkeypatch.chdir(tmp_path)  # so that a relative path is a bare name, of which no part is there yet
     server = start()
     handle = hold(server, numbers(1000), tmp_path / "n.arrow")
-    ingest = lambda name, uri, **more: server.post("tools/call", {"name": "ingest_arrow_handle", "arguments": {"handleId": name, "uri": uri, "table": "b" if name == handle else "a"}}, **more)  # noqa: E731
-    query = lambda uri, sql: server.post("tools/call", {"name": "query_database", "arguments": {"uri": uri, "sql": sql}})  # noqa: E731
+    ingest = lambda name, uri, **more: server.post("tools/call", {"name": "ingest_arrow_handle", "arguments": {"handleId": name, "uri": uri, "table": "b" if name == handle else "a"}}, **more)
+    query = lambda uri, sql: server.post("tools/call", {"name": "query_database", "arguments": {"uri": uri, "sql": sql}})
 
     def by_link(file):
         return ingest(handle, f"duckdb://{file}.link")
@@ -617,7 +617,7 @@ def test_mysql_does_not_put_a_table_in_place_that_nobody_waits_for(server, tmp_p
     maria.run("insert into prices values (1, 'old')")
     arguments = {"handleId": hold(server, numbers(10), tmp_path / "n.arrow"), "uri": maria.uri.replace(f":{port}/", f":{relay.port}/"), "table": "prices", "mode": "replace"}
     own = maria.uri.rsplit("/", 1)[1]
-    waiting = lambda: [row for row in maria.run("show full processlist") if row[3] == own and str(row[7]).startswith("RENAME") and "metadata lock" in str(row[6])]  # noqa: E731
+    waiting = lambda: [row for row in maria.run("show full processlist") if row[3] == own and str(row[7]).startswith("RENAME") and "metadata lock" in str(row[6])]
     with mysql_database[1](autocommit=False) as reader, reader.cursor() as cursor:
         cursor.execute("select * from prices")
         load = server.post("tools/call", {"name": "ingest_arrow_handle", "arguments": arguments})
@@ -645,7 +645,7 @@ def test_mysql_does_not_make_a_table_that_nobody_waits_for(server, tmp_path, mar
     maria.run("drop table if exists fresh")
     arguments = {"handleId": hold(server, numbers(10), tmp_path / "n.arrow"), "uri": maria.uri.replace(f":{port}/", f":{relay.port}/"), "table": "fresh", "mode": "create"}
     own = maria.uri.rsplit("/", 1)[1]
-    doing = lambda sql, state: [row for row in maria.run("show full processlist") if row[3] == own and str(row[7]).startswith(sql) and state in str(row[6])]  # noqa: E731
+    doing = lambda sql, state: [row for row in maria.run("show full processlist") if row[3] == own and str(row[7]).startswith(sql) and state in str(row[6])]
     with mysql_database[1]() as other, other.cursor() as cursor, ThreadPoolExecutor(1) as beside:
         making = beside.submit(cursor.execute, "create table fresh (n tinyint) as select 1000 * sleep(60) as n")  # an interrupted sleep gives 1, and 1000 is too much
         until(lambda: doing("create table fresh", "User sleep"))
@@ -837,7 +837,7 @@ def test_a_load_into_sqlite_waits_for_another(server, tmp_path, producer, mode, 
             connection.execute("rollback")
             return False
 
-    load = lambda handle, table, **more: server.post("tools/call", {"name": "ingest_arrow_handle", "arguments": {"handleId": handle, "uri": f"sqlite:///{db}", "table": table, "mode": mode}}, **more)  # noqa: E731
+    load = lambda handle, table, **more: server.post("tools/call", {"name": "ingest_arrow_handle", "arguments": {"handleId": handle, "uri": f"sqlite:///{db}", "table": table, "mode": mode}}, **more)
     handle = hold(server, numbers(10), tmp_path / "n.arrow")
     loads = [load(HANDED, "t", meta=other.meta)]
     until(locked)
@@ -899,7 +899,7 @@ def test_a_change_over_flight_sql(server, need):
             return flight.RecordBatchStream(pa.table({"part": [part], "i": [part]}, schema=self.sent[part]))
 
     with Late(2) as source:
-        ask = lambda sql: server.tool("query_database", {"uri": f"flightsql://127.0.0.1:{source.port}", "sql": sql})  # noqa: E731
+        ask = lambda sql: server.tool("query_database", {"uri": f"flightsql://127.0.0.1:{source.port}", "sql": sql})
         question, change = "select part, i from t", "update t set x = 1 returning part, i"
         for source.said, source.sent in ((exact, (loose, loose)), (loose, (exact, exact)), (exact, (exact, loose))):
             for sql in (question, change):
@@ -924,7 +924,7 @@ def test_a_cut_result_is_not_read_to_its_end(server, maria):
     maria.run("create table digits (d int)")
     maria.run("insert into digits values (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)")
     many = "select a.d as updated_at, repeat('x', 200) as is_deleted from digits a, digits b, digits c, digits d, digits e, digits f"  # 1,000,000 rows, 200 MB
-    sent = lambda: int(maria.run("show global status like 'Bytes_sent'")[0][1])  # noqa: E731
+    sent = lambda: int(maria.run("show global status like 'Bytes_sent'")[0][1])
     for sql in (many, f"with recent as ({many}) select updated_at, replace(is_deleted, 'x', 'y') as t from recent"):  # these names are no changes
         before = sent()
         cut = server.ok("query_database", {"uri": maria.uri, "sql": sql, "maxRows": 10})
@@ -957,8 +957,8 @@ def test_a_question_that_changes_data_and_is_stopped(server, request, which):
         # MySQL does not check what a function says about itself. A server with a binary log wants to be told that it is deterministic.
         database.run("create function archive(n int) returns int deterministic begin update docs set state = 'done' where id = n; return n; end")
     database.run("insert into docs select id, 'open' from pages")
-    done = lambda: database.run("select count(*) from docs where state = 'done'")[0][0]  # noqa: E731
-    ask = lambda sql: text_of(server.ok("query_database", {"uri": database.uri, "sql": sql, "maxRows": 5}))  # noqa: E731
+    done = lambda: database.run("select count(*) from docs where state = 'done'")[0][0]
+    ask = lambda sql: text_of(server.ok("query_database", {"uri": database.uri, "sql": sql, "maxRows": 5}))
     for name in ("Archive", '"archive"' if which == "postgresql" else "`archive`"):
         said = ask(f"select {name}(id) as id, repeat('x', 50000) as body from pages")  # 300 MB, far more than can be on its way
         assert "The statement was stopped there. If a function in it changes data (archive), that was undone." in said and done() == 0, said
@@ -1040,7 +1040,7 @@ def test_sqlite_whole_numbers_beside_real_ones(server, tmp_path):
         connection.execute("create table pay (id integer primary key, amount numeric, fine numeric)")
         connection.executemany("insert into pay (amount, fine) values (?, ?)", [(9007199254740993, 1e300), (1234567890123456789, 2.5), (0.5, 3)])
         connection.executemany("insert into pay (amount, fine) values (?, ?)", [(n, n) for n in range(3000)])
-    ask = lambda sql: server.tool("query_database", {"uri": uri, "sql": sql, "previewRows": 3})  # noqa: E731
+    ask = lambda sql: server.tool("query_database", {"uri": uri, "sql": sql, "previewRows": 3})
     for sql in ("select amount from pay order by id", "select amount from pay order by id desc",
                 "select amount from pay order by id /* a /* b */; -- done"):  # the real one in the first rows, and after them
         said = text_of(ask(sql))
@@ -1088,7 +1088,7 @@ def test_sqlite_numbers_beside_texts(server, tmp_path):
     with sqlite3.connect(tmp_path / "sales.db") as connection:
         connection.execute("create table sales (id integer, amount)")
         connection.executemany("insert into sales values (?, ?)", [(n, "n/a" if n in (5, 1400) else n + 1234567.89) for n in range(1500)])
-    ask = lambda sql, **more: server.tool("query_database", {"uri": uri, "sql": sql, **more})  # noqa: E731
+    ask = lambda sql, **more: server.tool("query_database", {"uri": uri, "sql": sql, **more})
     for sql, more in (("select id, amount from sales order by id", {}), ("select amount from sales order by id; -- all", {"maxRows": 5}),  # here the text is the first that is not shown
                       ("select amount from sales order by id /* a /* b */;", {}),
                       ("select 'x' as v, amount as v from sales where id < 10 order by id", {})):
@@ -1216,7 +1216,7 @@ def test_a_load_that_is_cancelled_during_its_commit(server, tmp_path, postgresql
                 "create or replace function doze() returns trigger language plpgsql as 'begin perform pg_sleep(600); return null; end'",
                 "create constraint trigger late after insert on slowly deferrable initially deferred for each row execute function doze()"):
         postgresql.run(sql)
-    dozing = lambda: postgresql.run("select count(*) from pg_stat_activity where wait_event = 'PgSleep'")[0][0]  # noqa: E731
+    dozing = lambda: postgresql.run("select count(*) from pg_stat_activity where wait_event = 'PgSleep'")[0][0]
     handle = hold(server, numbers(1), tmp_path / "n.arrow")
     load = server.post("tools/call", {"name": "ingest_arrow_handle", "arguments": {"handleId": handle, "uri": postgresql.uri, "table": "slowly", "mode": "append"}})
     until(dozing)
