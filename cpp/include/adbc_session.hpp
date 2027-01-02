@@ -447,6 +447,8 @@ struct Target {
   std::string file = {};
   /// The database is made in memory, and is gone when the call is over.
   bool in_memory = false;
+  /// A DuckDB that is to have no file system at all. See Database::Open.
+  bool no_files = false;
   /// "profile://name", when the source is a connection profile of this machine.
   std::string profile = {};
   /// The SQL opens files of its own with ATTACH. See Database::Open.
@@ -1012,6 +1014,9 @@ class Connection {
     }
   }
 
+  /// Sets something for the whole database with a statement, and says whether the database has done so.
+  bool Set(const char* sql) { return Execute(sql); }
+
  private:
   explicit Connection(std::shared_ptr<Database> database) : database_(std::move(database)) {}
 
@@ -1121,6 +1126,15 @@ inline arrow::Result<std::shared_ptr<Database>> Database::Open(const Target& tar
   lock.unlock();  // from here on the place is held until `hold` is gone, on every way out
 
   ARROW_ASSIGN_OR_RAISE(auto opened, OpenOwn(target));
+  if (target.no_files) {
+    // DuckDB (2.0.1) takes this from no option that a database is opened with, and from a statement. Once it is set it
+    // holds for every connection of the database, and no statement can take it back. A database that did not take it
+    // is not used.
+    ARROW_ASSIGN_OR_RAISE(const auto connection, Connection::Open(std::shared_ptr<Database>(opened.get(), [](Database*) {}), target.check_dialect));
+    if (!connection->Set("SET disabled_filesystems = 'LocalFileSystem'")) {
+      return arrow::Status::Invalid("DuckDB could not be kept from the files of this machine, so the database was not opened");
+    }
+  }
   if (unknown) {
     detail::Places::Profile learnt;
     {

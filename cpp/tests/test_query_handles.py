@@ -71,6 +71,28 @@ def test_it_reaches_nothing_but_its_tables(start, tmp_path):
     assert "Table with name x does not exist" in refused("select * from x")
 
 
+def test_a_database_in_memory_has_no_files_beside_it(start, tmp_path):
+    """DuckDB lets a database write its own log beside itself, whatever else is closed to it. One in memory is named
+    ":memory:", and its log would be ":memory:.wal" in the directory that the server was started in: a file that SQL
+    could write, and that a later call could read."""
+    shows = {"io.modelcontextprotocol/clientCapabilities": {"extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}}}}
+    for server in (start(cwd=tmp_path), start(cwd=tmp_path, everything=False)):
+        tables = {"t": of_sql(server, "select 'kept for later' as s")}
+        calls = [("query_handles", {"tables": tables}, {}), ("query_table_view", {"tables": tables}, {"meta": shows})]
+        if server.process.args[1:3] != ["--allow", "*"]:  # a server that may open everything lets its DuckDB reach files, as it says
+            calls.append(("query_database", {"uri": "duckdb://"}, {}))
+        for tool, arguments, options in calls:
+            source = "t" if "tables" in arguments else "(select 1)"
+            for name in (":memory:.wal", ":memory:.wal.checkpoint", ":memory:.wal.recovery", ":memory:", f"{tmp_path}/:memory:.wal.checkpoint"):
+                for sql in (f"copy {source} to '{name}' (format csv)", f"select * from read_csv('{name}')", f"select * from read_text('{name}')"):
+                    said = server.refused(tool, {**arguments, "sql": sql}, **options)
+                    assert "disabled by configuration" in said, (tool, sql, said)
+            assert "cannot be re-enabled" in server.refused(tool, {**arguments, "sql": "set disabled_filesystems = ''; select 1"}, **options)
+            # What it is for still works: tables in memory, and what the engine brings for dates and text.
+            assert server.ok(tool, {**arguments, "sql": "create table made as select 1 as a; select timestamptz '2027-01-02 12:00:00+00' as at, count(*) as n from made"}, **options)
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_what_is_wrong_with_a_question(server):
     handle = of_sql(server, "select 1 as customer")
     refused = lambda **arguments: server.refused("query_handles", {"tables": {"t": handle}, "sql": "select 1", **arguments})

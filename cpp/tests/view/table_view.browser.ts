@@ -8,8 +8,11 @@
  *
  *   npx vitest run --config cpp/tests/view/vitest.config.ts      ARROW_MCP_SERVER=<binary> tries another build
  */
+import { Table, Utf8, tableToIPC, vectorFromArray } from 'apache-arrow';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { chromium, type Browser, type BrowserContext, type Frame, type Page } from 'playwright';
@@ -66,8 +69,8 @@ class Server {
   private readonly waiting = new Map<number, (message: Json) => void>();
   private asked = 0;
 
-  constructor() {
-    this.child = spawn(binary, [], { stdio: ['pipe', 'pipe', 'inherit'] });
+  constructor(options: string[] = [], env: Record<string, string> = {}) {
+    this.child = spawn(binary, options, { stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, ...env } });
     createInterface({ input: this.child.stdout! }).on('line', (line) => {
       const message = JSON.parse(line) as Json;
       this.waiting.get(message.id)?.(message);
@@ -112,6 +115,12 @@ interface Options {
   sandbox?: string;
   /** The page is in a frame of a document of another origin, as the reference host has it. */
   behindProxy?: boolean;
+  /** The host passes the page's calls of the server's tools on. */
+  tools?: boolean;
+  /** The server that the host passes the page's calls on to, where it is not the one of all tests. */
+  server?: Server;
+  /** The host answers a statement only once this is done. */
+  held?: (sql: string) => Promise<unknown> | undefined;
 }
 
 /** The hosts that a test opened. They are closed after it, whether or not the page got ready in them. */
@@ -120,6 +129,8 @@ const open: Shown[] = [];
 /** One host with the page in it. Everything that a test must not see happen is collected here. */
 class Shown {
   readonly requests: string[] = [];
+  /** The calls of tools that the page made, as the host passed them on. */
+  readonly calls: Json[] = [];
   readonly errors: string[] = [];
   /** The document of the page, inside its frame. */
   view!: Frame;
@@ -146,7 +157,14 @@ class Shown {
     shown.page.on('console', (message) => (message.type() === 'error' || message.type() === 'warning') && shown.errors.push(`console: ${message.text()}`));
     shown.page.on('dialog', (dialog) => (shown.errors.push(`dialog: ${dialog.message()}`), dialog.dismiss()));
     await shown.page.goto(HOST);
+    if (options.tools) {
+      await shown.page.exposeFunction('callServer', (name: string, args: Json) => {
+        shown.calls.push({ name, ...args });
+        return Promise.resolve(options.held?.(args.sql)).then(() => (options.server ?? server).call(name, args));
+      });
+    }
     await shown.page.addScriptTag({ content: bundle });
+    if (options.tools) await shown.page.evaluate(() => window.host.allowTools());
     await shown.page.evaluate(() => window.addEventListener('message', (event) => event.data === 'reached the host' && document.body.setAttribute('data-reached', '')));
     const ready = options.behindProxy
       ? shown.page.evaluate(([proxy, document, given]) => window.host.openBehind(proxy, document, given), [PROXY, html, hostContext] as const)
@@ -184,7 +202,7 @@ class Shown {
   /** The table as a person reads it: the names with their types, then the rows. */
   async table(): Promise<{ head: string[]; rows: string[][] }> {
     return this.view.evaluate(() => ({
-      head: [...document.querySelectorAll('thead th')].map((cell) => [...cell.children].map((part) => part.textContent).join(' : ')),
+      head: [...document.querySelectorAll('thead th')].map((cell) => [...cell.querySelectorAll('span')].map((part) => part.textContent).join(' : ')), // the spans: a name that sorts is in a button
       rows: [...document.querySelectorAll('tbody tr')].map((row) => [...row.children].map((cell) => cell.textContent ?? '')),
     }));
   }
@@ -580,7 +598,7 @@ describe('R1: the page asks no other site for anything', () => {
     expect(shown.requests).toEqual([HOST, 'https://other.test/from-a-stranger']);
   });
 
-  it('is the only thing that the tools name, and no tool can be called from it', () => {
+  it('is the only thing that the tools name, and one tool alone can be called from it', () => {
     // R5, as a host reads it: the SDK's own reading of what the server says of its tools.
     expect(tools.map((tool) => [tool.name, tool._meta.ui.visibility, typeof tool._meta.ui.resourceUri])).toEqual([
       ['query_database', ['model'], 'string'],
@@ -588,6 +606,7 @@ describe('R1: the page asks no other site for anything', () => {
       ['query_handles', ['model'], 'string'],
       ['ingest_arrow_handle', ['model'], 'undefined'],
       ['export_handle_jsonld', ['model'], 'undefined'],
+      ['query_table_view', ['app'], 'undefined'],
     ]);
   });
 });
@@ -661,6 +680,288 @@ describe('the page fits its host', () => {
     await shown.result(await server.sql(wide, { previewRows: 30 }));
     expect((await shown.state()).frameHeight).toBeLessThanOrEqual(260);
     expect(await shown.view.evaluate(() => [document.documentElement.scrollWidth <= innerWidth, document.querySelector('#frame')!.scrollWidth > document.querySelector('#frame')!.clientWidth])).toEqual([true, true]);
+    await shown.clean();
+  });
+});
+
+describe('R4: the page reads more rows, sorts and filters', () => {
+  const THOUSAND = "with recursive n(i) as (select 0 union all select i + 1 from n limit 1000) select i, 'row ' || i as label from n";
+
+  /** Waits until the status says what is wanted. A call goes to the server and back. */
+  const says = (shown: Shown, wanted: string) => expect.poll(() => shown.status(), { timeout: 10_000 }).toBe(wanted);
+  const first = async (shown: Shown, column = 0) => (await shown.table()).rows.map((row) => row[column]);
+  const button = (shown: Shown, name: string) => shown.view.getByRole('button', { name, exact: true });
+  const header = (shown: Shown, name: string) => shown.view.locator('thead th').filter({ hasText: name }).getByRole('button');
+
+  async function opened(sql: string, more: Json = {}, options: Options = {}): Promise<Shown> {
+    const shown = await show({}, { tools: true, ...options });
+    await shown.result(await server.sql(sql, more));
+    return shown;
+  }
+
+  async function filter(shown: Shown, column: string, how: string, value: string) {
+    await shown.view.locator('#column').selectOption({ label: column });
+    await shown.view.locator('#op').selectOption({ label: how });
+    if (value !== '') await shown.view.locator('#value').fill(value);
+    await button(shown, 'Filter').click();
+  }
+
+  it('has no controls where the host passes no calls on, and asks nothing before a person does', async () => {
+    const without = await show();
+    await without.result(await server.sql(THOUSAND));
+    expect(await without.view.locator('#bar').isHidden()).toBe(true);
+    const shown = await opened(THOUSAND);
+    expect(await shown.view.locator('#bar').isVisible()).toBe(true);
+    expect(await shown.status()).toBe('1,000 rows in 2 columns. These are the first 5.');
+    expect(shown.calls).toEqual([]);
+    await shown.clean();
+  });
+
+  it('goes on through the rows and back', async () => {
+    const shown = await opened(THOUSAND);
+    await button(shown, 'Show more rows').click();
+    await says(shown, 'Rows 1\u2013200 of 1,000 rows in 2 columns.');
+    expect((await first(shown)).slice(0, 3)).toEqual(['0', '1', '2']);
+    expect(await button(shown, 'Previous').isDisabled()).toBe(true);
+    await button(shown, 'Next').click();
+    await says(shown, 'Rows 201\u2013400 of 1,000 rows in 2 columns.');
+    expect((await first(shown))[0]).toBe('200');
+    await button(shown, 'Previous').click();
+    await says(shown, 'Rows 1\u2013200 of 1,000 rows in 2 columns.');
+    expect(shown.calls.map((call) => call.sql)).toEqual(['SELECT * FROM result', 'SELECT * FROM result OFFSET 200', 'SELECT * FROM result']);
+    expect(shown.calls.every((call) => call.name === 'query_table_view')).toBe(true);
+    await shown.clean();
+  });
+
+  it('sorts by a column, upwards, downwards and not at all, also from the keyboard', async () => {
+    const shown = await opened(THOUSAND);
+    await header(shown, 'i').first().click();
+    await says(shown, 'Rows 1\u2013200 of 1,000 rows in 2 columns.');
+    expect(await shown.view.locator('th[aria-sort="ascending"]').count()).toBe(1);
+    await header(shown, 'i').first().focus();
+    await shown.page.keyboard.press('Enter');
+    await expect.poll(async () => (await first(shown))[0], { timeout: 10_000 }).toBe('999');
+    expect(await shown.view.locator('th[aria-sort="descending"]').count()).toBe(1);
+    await header(shown, 'i').first().click();
+    await expect.poll(async () => (await first(shown))[0], { timeout: 10_000 }).toBe('0');
+    expect(await shown.view.locator('th[aria-sort]').count()).toBe(0);
+    await shown.clean();
+  });
+
+  it('filters by what a person types, as text and never as SQL', async () => {
+    const odd = `o'b"c; -- d`;
+    const shown = await opened(`select 'plain' as name, 1 as n union all select '${odd.replace(/'/g, "''")}', 2 union all select 'other', 3`);
+    await filter(shown, 'name', '=', odd);
+    await says(shown, 'Rows 1\u20131 of 1 row in 2 columns. Filtered.');
+    expect(await shown.table()).toMatchObject({ rows: [[odd, '2']] });
+    await filter(shown, 'name', '=', "x' OR 1=1 --");
+    await says(shown, '0 rows in 2 columns. Filtered.');
+    await filter(shown, 'name', 'contains', 'THE');
+    await says(shown, 'Rows 1\u20131 of 1 row in 2 columns. Filtered.');
+    expect(await first(shown)).toEqual(['other']);
+    await filter(shown, 'n', '\u2265', '2');
+    await says(shown, 'Rows 1\u20132 of 2 rows in 2 columns. Filtered.');
+    await button(shown, 'Clear filter').click();
+    await says(shown, 'Rows 1\u20133 of 3 rows in 2 columns.');
+    await filter(shown, 'n', 'is empty', '');
+    await says(shown, '0 rows in 2 columns. Filtered.');
+    await shown.clean();
+  });
+
+  it('keeps the rows and says why where the server refuses', async () => {
+    const shown = await opened(EIGHT);
+    await filter(shown, 'i', '=', 'not a number');
+    await expect.poll(() => shown.view.locator('#status').getAttribute('class'), { timeout: 10_000 }).toBe('failed');
+    expect(await shown.status()).toMatch(/Could not convert|Conversion Error/);
+    expect((await shown.table()).rows).toHaveLength(5);
+    await button(shown, 'Show more rows').click();
+    await says(shown, 'Rows 1\u20138 of 8 rows in 2 columns.');
+    await shown.clean();
+  });
+
+  it('asks for the names where two columns have one, and quotes every name', async () => {
+    const shown = await opened('select 2 as x, 1 as x, 3 as "a""b; drop" union all select 1, 2, 4');
+    await header(shown, 'a"b; drop').click();
+    await says(shown, 'Rows 1\u20132 of 2 rows in 3 columns. \'result\' has columns of one name, and they are called x, x_2, a"b; drop here.');
+    expect(await first(shown, 2)).toEqual(['3', '4']);
+    expect(shown.calls[0].sql).toBe('SELECT * FROM result LIMIT 0');
+    await shown.clean();
+  });
+
+  it('asks by what is shown, and not by what was clicked and never came', async () => {
+    let come = () => {};
+    const late = new Promise<void>((resolve) => (come = resolve));
+    const shown = await opened(THOUSAND, {}, { held: (sql) => (sql.includes('ORDER BY') ? late : undefined) });
+    await header(shown, 'i').first().click(); // a sort whose answer does not come
+    await filter(shown, 'i', '=', 'not a number'); // and meanwhile a statement that is refused
+    await expect.poll(() => shown.view.locator('#status').getAttribute('class'), { timeout: 10_000 }).toBe('failed');
+    come(); // the sort's answer, after all: nobody waits for it
+    await button(shown, 'Show more rows').click();
+    await says(shown, 'Rows 1\u2013200 of 1,000 rows in 2 columns.');
+    expect(shown.calls.at(-1)!.sql).toBe('SELECT * FROM result');
+    expect(await shown.view.locator('th[aria-sort]').count()).toBe(0);
+    await shown.clean();
+  });
+
+  it('keeps the column that a person chose, also when it has to ask for the names first', async () => {
+    const shown = await opened('select 2 as x, 1 as x, 3 as y');
+    await filter(shown, 'y', '=', '3');
+    await expect.poll(() => shown.view.locator('#status').innerText(), { timeout: 10_000 }).toContain('Filtered.');
+    expect(await shown.view.locator('#column').inputValue()).toBe('y');
+    await shown.clean();
+  });
+
+  it('shows every row once when rows that sort alike are more than one page', async () => {
+    // Found in review: the engine sorts again for every page, and it puts rows that are alike in another order each time.
+    const shown = await show({}, { tools: true });
+    await shown.result(await server.call('query_database', { uri: 'duckdb://', sql: 'select i, i % 100 as k from range(600000) t(i)' }));
+    await header(shown, 'k').click();
+    const seen: string[] = [];
+    for (let page = 0; page < 8; page++) {
+      if (page > 0) await button(shown, 'Next').click();
+      await expect.poll(() => shown.status(), { timeout: 10_000 }).toContain(`Rows ${(page * 200 + 1).toLocaleString('en-US')}\u2013`);
+      seen.push(...(await first(shown)));
+    }
+    expect(new Set(seen).size).toBe(1600);
+    await shown.clean();
+  }, 60_000);
+
+  it('sorts by every column where one of them has the name that the engine gives the place of a row', async () => {
+    const shown = await opened('select 2 as k, 1 as rowid union all select 1, 2');
+    await header(shown, 'k').click();
+    await says(shown, 'Rows 1\u20132 of 2 rows in 2 columns.');
+    expect(shown.calls.at(-1)!.sql).toBe('SELECT * FROM result ORDER BY "k" ASC NULLS LAST, "k", "rowid"');
+    await shown.clean();
+  });
+
+  it('compares a number as the number that was typed, and a day with a time as that moment', async () => {
+    const shown = await show({}, { tools: true });
+    await shown.result(await server.call('query_database', { uri: 'duckdb://', sql: "select i::bigint as i, (i + 0.01)::decimal(11,2) as d, date '2027-01-01' + i::integer as day from range(1, 4) t(i)" }));
+    await filter(shown, 'i', '>', '1.5'); // not rounded to 2
+    await expect.poll(() => first(shown), { timeout: 10_000 }).toEqual(['2', '3']);
+    await filter(shown, 'i', '=', ' 1.5 ');
+    await says(shown, '0 rows in 3 columns. Filtered.');
+    await filter(shown, 'd', '=', '1.005'); // not rounded to 1.01
+    await says(shown, '0 rows in 3 columns. Filtered.');
+    await filter(shown, 'd', '=', '1.01');
+    await expect.poll(() => first(shown), { timeout: 10_000 }).toEqual(['1']);
+    await filter(shown, 'day', '\u2265', '2027-01-02 12:00'); // the second of January begins before that
+    await expect.poll(() => first(shown), { timeout: 10_000 }).toEqual(['2', '3']);
+    await filter(shown, 'day', '=', '2027-01-02');
+    await expect.poll(() => first(shown), { timeout: 10_000 }).toEqual(['1']);
+    await shown.clean();
+  });
+
+  it('compares a number that the answer has as text as the number that it is where the statement runs', async () => {
+    // PostgreSQL's numeric as its driver gives it: text that says what it is. It is a decimal where a statement runs.
+    const directory = mkdtempSync(join(tmpdir(), 'table-view-'));
+    const table = new Table({ amount: vectorFromArray(['1.01', '2.50'], new Utf8()) });
+    table.schema.fields[0].metadata.set('ADBC:postgresql:typname', 'numeric');
+    writeFileSync(join(directory, 'n.arrow'), tableToIPC(table, 'file'));
+    const files = new Server(['--allow', `${directory}/`]);
+    try {
+      const shown = await show({}, { tools: true, server: files });
+      await shown.result(await files.call('scan_object_storage', { uri: join(directory, 'n.arrow') }));
+      expect((await shown.table()).head).toEqual(['amount : string']);
+      await filter(shown, 'amount', '=', '1.005'); // not rounded to 1.01
+      await says(shown, '0 rows in 1 column. Filtered.');
+      await filter(shown, 'amount', '>', '1.005');
+      await expect.poll(() => first(shown), { timeout: 10_000 }).toEqual(['1.01', '2.50']);
+      await shown.clean();
+    } finally {
+      expect(await files.close()).toBe(0);
+      rmSync(directory, { recursive: true });
+    }
+  });
+
+  it('reads a moment with a time zone as the page writes it, also on a server that is not in UTC', async () => {
+    const away = new Server([], { TZ: 'America/Sao_Paulo' });
+    try {
+      const shown = await show({}, { tools: true, server: away });
+      await shown.result(await away.call('query_database', { uri: 'duckdb://', sql: "select timestamptz '2020-01-02 12:00:00+00' as at union all select timestamptz '2021-05-05 08:30:00+00'" }));
+      const written = (await shown.table()).rows[0][0];
+      expect(written).toBe('2020-01-02T12:00:00.000000Z');
+      const one = 'Rows 1\u20131 of 1 row in 1 column. Filtered.';
+      const none = '0 rows in 1 column. Filtered.';
+      for (const [how, value, found] of [
+        ['contains', '2020-01-02T12', one],
+        ['=', written, one],
+        ['=', '2020-01-02 12:00:00', one], // no zone: as the page writes it, which is UTC
+        ['=', '2020-01-02 09:00:00', none], // and not the server's own time
+        ['contains', 'T09', none],
+        ['=', '2020-01-02 14:00:00+02', one], // an offset of one's own is taken at its word
+        ['>', '2021-05-05T08:29:59Z', one],
+      ]) {
+        await filter(shown, 'at', how, value);
+        await expect.poll(async () => [how, value, await shown.status()], { timeout: 10_000 }).toEqual([how, value, found]);
+        await button(shown, 'Clear filter').click();
+        await expect.poll(() => shown.status(), { timeout: 10_000 }).toBe('Rows 1\u20132 of 2 rows in 1 column.');
+      }
+      await shown.clean();
+    } finally {
+      expect(await away.close()).toBe(0);
+    }
+  }, 60_000);
+
+  it('finds a timestamp of any unit by the whole of what its cell shows', async () => {
+    const shown = await show({}, { tools: true });
+    const value = (kind: string, text: string) => `'${text}'::${kind}`;
+    const columns = { ns: value('timestamp_ns', '2020-01-02 12:00:00.123456789'), whole: value('timestamp_ns', '2020-01-02 12:00:00'), ms: value('timestamp_ms', '2020-01-02 12:00:00'), s: value('timestamp_s', '2020-01-02 12:00:00'), us: value('timestamp', '2020-01-02 12:00:00.5') };
+    await shown.result(await server.call('query_database', { uri: 'duckdb://', sql: `select ${Object.entries(columns).map(([name, is]) => `${is} as "${name}"`).join(', ')}` }));
+    const cells = (await shown.table()).rows[0];
+    for (const [at, name] of Object.keys(columns).entries()) {
+      for (const how of ['contains', '=']) {
+        await filter(shown, name, how, cells[at]);
+        await expect.poll(async () => [name, how, await shown.status()], { timeout: 10_000 }).toEqual([name, how, 'Rows 1\u20131 of 1 row in 5 columns. Filtered.']);
+        await button(shown, 'Clear filter').click();
+        await expect.poll(() => shown.status(), { timeout: 10_000 }).toBe('Rows 1\u20131 of 1 row in 5 columns.');
+      }
+    }
+    await shown.clean();
+  }, 60_000);
+
+  it('offers on each column only what finds a value by the text of its cell', async () => {
+    // What the engine writes of bytes, lists and the like is not what the cell has: such a filter would find nothing.
+    const kinds: Record<string, string> = {
+      whole: '(-5)::tinyint', huge: "12345678901234567890123456::hugeint", exact: '1.10::decimal(11,2)', four: '0.1::float', eight: '1e20::double', low: "'-inf'::double", none: "'nan'::double",
+      yes: 'true', day: "date '2027-01-02'", clock: "time '12:00:00'", text: "'Hello'", bytes: "'ab'::blob", span: "interval '1 day 2 hours'", list: '[1,2]', both: "{'a': 1, 'b': 'x'}",
+    };
+    const all = ['=', '\u2260', '<', '\u2264', '>', '\u2265', 'contains', 'is empty', 'is not empty'];
+    const compared = all.filter((how) => how !== 'contains');
+    const empty = ['is empty', 'is not empty'];
+    const may: Record<string, string[]> = { whole: all, huge: all, exact: all, four: compared, eight: compared, low: compared, none: compared, yes: compared, day: all, clock: compared, text: all, bytes: empty, span: empty, list: empty, both: empty };
+    const shown = await show({}, { tools: true });
+    await shown.result(await server.call('query_database', { uri: 'duckdb://', sql: `select ${Object.entries(kinds).map(([name, is]) => `${is} as "${name}"`).join(', ')}` }));
+    const cells = (await shown.table()).rows[0];
+    const one = `Rows 1\u20131 of 1 row in ${cells.length} columns. Filtered.`;
+    for (const [at, name] of Object.keys(kinds).entries()) {
+      await shown.view.locator('#column').selectOption({ label: name });
+      expect([name, await shown.view.locator('#op option:enabled').allInnerTexts()]).toEqual([name, may[name]]);
+      for (const how of ['=', 'contains'].filter((how) => may[name].includes(how))) {
+        await filter(shown, name, how, cells[at]);
+        await expect.poll(async () => [name, how, await shown.status()], { timeout: 10_000 }).toEqual([name, how, one]);
+        await button(shown, 'Clear filter').click();
+        await expect.poll(() => shown.status(), { timeout: 10_000 }).toBe(`Rows 1\u20131 of 1 row in ${cells.length} columns.`);
+      }
+    }
+    await shown.clean();
+  }, 120_000);
+
+  it('finds a timestamp by the way the page writes it', async () => {
+    const shown = await show({}, { tools: true });
+    await shown.result(await server.call('query_database', { uri: 'duckdb://', sql: "select timestamp '2020-01-02 12:00:00' as at union all select timestamp '2021-05-05 08:30:00'" }));
+    const written = (await shown.table()).rows[0][0];
+    await filter(shown, 'at', 'contains', written.slice(0, 13)); // 2020-01-02T12
+    await says(shown, 'Rows 1\u20131 of 1 row in 1 column. Filtered.');
+    await shown.clean();
+  });
+
+  it('shows a value that reads like markup as its characters, in the rows it reads itself', async () => {
+    const shown = await opened("select '<img src=x onerror=alert(1)>' as \"<b>\" union all select '2'", { previewRows: 0 });
+    await button(shown, 'Show more rows').click();
+    await says(shown, 'Rows 1\u20132 of 2 rows in 1 column.');
+    expect(await first(shown)).toEqual(['<img src=x onerror=alert(1)>', '2']);
+    expect(await shown.view.locator('img, b').count()).toBe(0);
     await shown.clean();
   });
 });

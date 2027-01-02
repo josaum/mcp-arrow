@@ -185,7 +185,8 @@ class Probe:
             assert "more memory than the server allows" in said or "This server gave DuckDB" in said or "Out of Memory Error" in said, said
             self.refused += 1
             return result
-        self.handles.append(result["structuredContent"]["handleId"])
+        if "handleId" in result["structuredContent"]:  # the page's own tool makes none
+            self.handles.append(result["structuredContent"]["handleId"])
         return result
 
     def call(self, name: str, arguments: dict, meta=None) -> dict:
@@ -376,6 +377,14 @@ def questions(probe, data):
     probe.together([("query_handles", {"tables": {"a": one, "b": other}, "sql": sql, "previewRows": 0})] * 10)
 
 
+def page_sorts(probe, data):
+    """Ten pages at once that sort the table they show, with the page's own tool. DuckDB has its own copy for each."""
+    tool, whole = data.scan(data.parquet)
+    handle = probe.call(tool, {**whole, "maxRows": 300_000, "columns": ["id", "x", "k"]})["structuredContent"]["handleId"]
+    shows = {"io.modelcontextprotocol/clientCapabilities": {"extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}}}}
+    probe.together([("query_table_view", {"tables": {"t": handle}, "sql": 'SELECT * FROM t ORDER BY "x" DESC NULLS LAST'})] * 10, meta=shows)
+
+
 def while_fetched(call_of):
     """Four results are on their way to clients that have stopped reading while five more are made."""
 
@@ -445,6 +454,7 @@ SCENARIOS = [
     ("full, 10 at once csv", full(ten(csv)), ONE, False),
     ("full, 10 long answers", full(ten(wordy, ROWS)), ONE, False),
     ("10 at once query handles", questions, ONE, False),
+    ("10 at once page sorts", page_sorts, ONE, False),
     ("10 at once sqlite", ten(sqlite), BOTH, False),
     ("10 at once duckdb", ten(duckdb), BOTH, False),
     ("shm parquet x5", five(parquet, map_shared, SHM), FILES, False),

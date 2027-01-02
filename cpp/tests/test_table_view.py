@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 
 import mcp_types
+import pyarrow.flight as flight
 import pytest
 from conftest import BINARY, EXT, text_of
 from test_protocol import TOOLS
@@ -124,7 +125,7 @@ def test_the_page_brings_all_that_it_needs():
     assert len(page) <= 64_000
     text = page.decode("utf-8")
     assert text.startswith("<!doctype html>") and "\r" not in text
-    # Its own policy lets it load nothing and reach nothing, whatever the host allows, and has the browser refuse to make
+    # Its own policy lets it load nothing and send no request, whatever the host allows, and has the browser refuse to make
     # markup or script out of text. It comes before everything that it is about.
     (policy,) = re.findall(r'<meta http-equiv="Content-Security-Policy" content="([^"]*)">', text)
     assert policy.split("; ") == [
@@ -137,7 +138,8 @@ def test_the_page_brings_all_that_it_needs():
     for pattern in [
         r"\b(https?|wss?|ftp|file|data|blob|javascript|about):", r"//[\w\[]", r"\b(src|href|srcset|action|formaction|poster|ping)\s*=", r"url\(", r"@import", r"@font-face",
         r"\bfetch\b", r"XMLHttpRequest", r"WebSocket", r"EventSource", r"sendBeacon", r"importScripts", r"\bimport\b", r"Worker", r"\.open\(", r"\blocation\b",
-        r"<(link|iframe|frame|img|image|picture|audio|video|source|track|object|embed|form|base|a|area|svg|use|input|button)\b",
+        r"<(link|iframe|frame|img|image|picture|audio|video|source|track|object|embed|form|base|a|area|svg|use)\b",  # its controls are buttons and inputs, in no form
+        r"""\btype\s*=\s*["'](image|file|password|submit)""",
         r"innerHTML", r"outerHTML", r"insertAdjacentHTML", r"document\.write", r"\beval\b", r"\bFunction\b", r"setTimeout|setInterval", r"createContextualFragment|DOMParser|srcdoc",
         r"localStorage|sessionStorage|\bcookie|indexedDB|caches\b", r"\bnavigator\b",
     ]:  # fmt: skip
@@ -154,7 +156,7 @@ def shown(server, version):
 
 @pytest.mark.parametrize("version", [None, "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"])
 def test_tools_say_that_they_have_the_page(start, version):
-    """R2 and R5. To a client that shows pages, the three tools that answer with a table name the page, and no tool can be called by a page."""
+    """R2 and R5. To a client that shows pages, the three tools that answer with a table name the page, and none of the five can be called by a page."""
     server, plain = start(), start()
     options = shown(server, version)
     uri = address(server, **options)
@@ -162,15 +164,17 @@ def test_tools_say_that_they_have_the_page(start, version):
     if version is None:
         mcp_types.ListToolsResult.model_validate(listed)
     tools = {tool["name"]: tool for tool in listed["tools"]}
-    assert list(tools) == TOOLS
+    assert list(tools) == TOOLS + [VIEW]
     for name, tool in tools.items():
+        if name == VIEW:
+            continue  # the page's own, which only the page may call: test_the_page_has_a_tool_of_its_own
         if name in TABLES:
             # The second key is the older spelling. The official SDK writes both, so hosts have been tried with both.
             assert tool["_meta"] == {"ui": {"resourceUri": uri, "visibility": ["model"]}, "ui/resourceUri": uri}, name
         else:
             assert tool["_meta"] == {"ui": {"visibility": ["model"]}}, name
     # Everything else about the tools is what every client is told.
-    assert [{key: value for key, value in tool.items() if key != "_meta"} for tool in listed["tools"]] == plain.result("tools/list")["tools"]
+    assert [{key: value for key, value in tool.items() if key != "_meta"} for tool in listed["tools"][:-1]] == plain.result("tools/list")["tools"]
     assert all("_meta" not in tool for tool in plain.result("tools/list")["tools"])
 
 
@@ -414,3 +418,109 @@ def test_the_page_can_be_turned_off(start):
     assert "resources" not in hello(old, capable())["capabilities"]
     assert all("_meta" not in tool for tool in old.result("tools/list", modern=False)["tools"])
     assert "_meta" not in old.ok("query_database", {"uri": "sqlite://", "sql": EIGHT}, modern=False)
+
+
+# ---- R4: the page's own tool
+
+VIEW = "query_table_view"
+
+
+def view(server, tables, sql, **more):
+    return server.ok(VIEW, {"tables": tables, "sql": sql, **more}, meta=SHOWS)
+
+
+def numbered(server, count, **more) -> str:
+    sql = f"with recursive n(i) as (select 0 union all select i + 1 from n limit {count}) select i, 'row ' || i as label from n"
+    return server.ok("query_database", {"uri": "sqlite://", "sql": sql, **more}, meta=SHOWS)["structuredContent"]["handleId"]
+
+
+def test_the_page_has_a_tool_of_its_own(server):
+    """R4. It is there for a client that shows pages, and only a page may call it."""
+    assert [tool["name"] for tool in server.result("tools/list")["tools"]] == TOOLS
+    listed = server.result("tools/list", meta=SHOWS)
+    mcp_types.ListToolsResult.model_validate(listed)
+    *others, own = listed["tools"]
+    assert [tool["name"] for tool in others] == TOOLS and own["name"] == VIEW
+    assert own["_meta"] == {"ui": {"visibility": ["app"]}} and own["annotations"]["readOnlyHint"] is True
+    # A client that shows no page has no such tool, also when it asks for it by name.
+    assert server.error("tools/call", {"name": VIEW, "arguments": {"tables": {"t": "x"}, "sql": "select 1"}})["code"] == -32602
+
+
+def test_the_page_reads_more_rows(server):
+    handle = numbered(server, 1000)
+    got = view(server, {"t": handle}, "select * from t order by i desc")
+    assert got["isError"] is False and [column["name"] for column in got["structuredContent"]["columns"]] == ["i", "label"]
+    assert got["structuredContent"]["rowCount"] == 1000 and got["structuredContent"]["truncated"] is False
+    assert got["_meta"][PREVIEW]["rows"] == [[i, f"row {i}"] for i in range(999, 799, -1)]
+    # It makes no handle, and the model is told of none.
+    assert "handleId" not in got["structuredContent"] and EXT not in got["_meta"]
+    # A page of them, as a page writes it: the statement says which.
+    middle = view(server, {"t": handle}, "select i from t order by i desc limit 50 offset 50")
+    assert middle["_meta"][PREVIEW]["rows"] == [[i] for i in range(949, 899, -1)] and middle["structuredContent"]["rowCount"] == 50
+    # The same rows as the statement gives with query_handles, read with Arrow Flight.
+    sql = "select label, i * 2 as twice from t where i % 7 = 3 order by twice"
+    made = server.ok("query_handles", {"tables": {"t": handle}, "sql": sql})["structuredContent"]
+    every = flight.connect(made["flightLocation"]).do_get(flight.Ticket(made["handleId"].encode())).read_all().to_pylist()
+    got = view(server, {"t": handle}, sql)
+    assert got["structuredContent"]["rowCount"] == len(every) > 100 and got["_meta"][PREVIEW]["rows"] == [[row["label"], row["twice"]] for row in every[:200]]
+    # Nothing is said of a table that was whole. Of one that was cut, what is counted in it is not all, and that is said.
+    assert "remark" not in got["_meta"][PREVIEW]
+    cut = view(server, {"t": numbered(server, 100, maxRows=7)}, "select count(*) as n from t")
+    assert cut["_meta"][PREVIEW] == {"rows": [[7]], "remark": "'t' does not have all rows of its source: it was cut when it was made."}
+
+
+def test_one_answer_for_the_page_has_its_limits(server):
+    """200 rows and 256 kB, whichever is less, and whole rows only."""
+    handle = numbered(server, 1000)
+    wide = "select i, " + ", ".join(f"repeat('x', 150) as c{n}" for n in range(12)) + " from t order by i"
+    got = view(server, {"t": handle}, wide)
+    rows = got["_meta"][PREVIEW]["rows"]
+    assert got["structuredContent"]["rowCount"] == 1000 and 100 < len(rows) < 200 and rows[-1][0] == len(rows) - 1
+    assert 240_000 < len(json.dumps(got, separators=(",", ":"))) <= 256_000
+    # The columns alone can be too much for one answer. That is said, and is no crash.
+    many = "select " + ", ".join(f"i as column_with_a_rather_long_name_{n:05}" for n in range(4000)) + " from t"
+    assert "too many columns" in server.refused(VIEW, {"tables": {"t": handle}, "sql": many}, meta=SHOWS)
+
+
+def test_what_is_said_of_the_rows_counts_as_it_is_written(server):
+    """The remark has the names that the statement gives its tables, and a name can take six times its length in JSON."""
+    odd = "\x01" * 3000
+    tables = {f"{odd}{n}": numbered(server, 100, maxRows=1) for n in range(9)}
+    sql = "select i, " + ", ".join(f"repeat('x', 150) as c{n}" for n in range(12)) + f' from "{odd}0", range(1000)'
+    got = view(server, tables, sql)
+    assert len(got["_meta"][PREVIEW]["remark"]) > 27_000 and len(json.dumps(got, separators=(",", ":"))) <= 256_000
+
+
+def test_the_rows_of_the_first_view_stay_under_their_limit(server):
+    """At exactly 5,462 columns of -inf the last name was written after the last look at the size (found on #34)."""
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    names = [a + b + c for a in letters for b in letters for c in letters][:5462]
+    sql = "select " + ", ".join(f"-'inf'::double as {name}" for name in names)
+    called = server.ok("query_database", {"uri": "duckdb://", "sql": sql}, meta=SHOWS)
+    assert len(json.dumps(called["_meta"][PREVIEW]["rows"], separators=(",", ":"))) <= 64 * 1024
+
+
+def test_the_page_can_reach_nothing_but_its_tables(server, tmp_path):
+    (tmp_path / "secret.csv").write_text("a\n1\n")
+    tables = {"t": numbered(server, 10)}
+    refused = lambda sql: server.refused(VIEW, {"tables": tables, "sql": sql}, meta=SHOWS)
+    for sql in (f"select * from '{tmp_path}/secret.csv'", f"copy t to '{tmp_path}/out.csv'", f"attach '{tmp_path}/other.db' as other", "install httpfs"):
+        assert "disabled by configuration" in refused(sql), sql
+    assert "is for this server to say" in refused("set memory_limit = '9GB'; select 1")
+    assert "Cannot enable external access" in refused("set enable_external_access = true")
+    assert "is for this server to say" in refused("set temp_directory = '/tmp'; select 1")
+    # A change whose rows cannot be handed out: the answer says why, and not that there was no table.
+    lost = view(server, tables, "insert into t select 1, 'x' returning 170141183460469231731687303715884105727::hugeint")
+    assert lost["_meta"][PREVIEW]["remark"].startswith("Its rows cannot be shown: ") and "It returned no table" not in lost["_meta"][PREVIEW]["remark"]
+    # A model's arguments of query_handles are not the page's.
+    assert "has no argument 'maxRows'" in server.refused(VIEW, {"tables": tables, "sql": "select 1", "maxRows": 5}, meta=SHOWS)
+    assert "Unknown or expired" in server.refused(VIEW, {"tables": {"t": "hdl_00000000000000000000000000"}, "sql": "select 1"}, meta=SHOWS)
+
+
+def test_a_sort_for_the_page_that_does_not_fit_is_refused(start):
+    server = start("--memory-limit", 600_000_000)
+    handle = server.ok("query_database", {"uri": "duckdb://", "sql": "select i from range(20000) r(i)", "previewRows": 0}, meta=SHOWS)["structuredContent"]["handleId"]
+    # 400 million rows to put in order: far past what the server may hold, whatever the machine.
+    got = server.tool(VIEW, {"tables": {"t": handle}, "sql": "select a.i, b.i as j from t a, t b order by a.i + b.i desc"}, meta=SHOWS, timeout=120)
+    assert got["isError"] is True and "memory" in got["content"][0]["text"].lower()
+    assert view(server, {"t": handle}, "select count(*) as n from t")["_meta"][PREVIEW]["rows"] == [[20000]]
